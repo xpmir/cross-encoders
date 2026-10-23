@@ -9,11 +9,13 @@ pre_experiment: pre_experiment
 #First stage: splade-v3
 retriever: naver/splade-v3-distilbert
 
-from_experiment: VictorMorand/MiceV2-l10p4-ettin-68m
-scorer_type: miceV2
+scorer_type: stCrossEncoder
+scorer_id:
+  - VictorMorand/Mice-P-130m
+  - VictorMorand/Mice-P-61m
 
 evaluation:
   #just for debugging
-  in_domain: true
-  beir13: true
-  beir13_decontaminated: false
+  in_domain: false
+  beir13: false
+  beir13_decontaminated: true
