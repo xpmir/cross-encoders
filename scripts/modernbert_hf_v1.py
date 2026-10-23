@@ -1,14 +1,19 @@
 """
-ModernBERT MICE HuggingFace Implementation.
+ModernBERT MICE (v1) HuggingFace Implementation.
 Custom PreTrainedModel and Modules supporting SDPA, Flash Attention 2, and ST export.
+Without token utility prediction/gating (pure contextualized compressed Cross-Encoder).
 """
 
 import copy
+from dataclasses import dataclass
 import logging
-from typing import Any, Optional, Tuple, Union
+import math
+from collections import OrderedDict
+from typing import Any, List, Optional, Tuple, Union
 import torch
 import torch.nn as nn
 
+from sentence_transformers.models import Dense, LayerNorm
 from transformers import AutoConfig, AutoModel, AutoModelForSequenceClassification
 from transformers.models.modernbert.configuration_modernbert import ModernBertConfig
 
@@ -17,9 +22,13 @@ from transformers.models.modernbert.modeling_modernbert import (
     ModernBertMLP,
     ModernBertAttention,
     ModernBertPreTrainedModel,
+    ModernBertRotaryEmbedding,
     eager_attention_forward,
 )
-from transformers.masking_utils import create_bidirectional_mask
+from transformers.masking_utils import (
+    create_bidirectional_mask,
+    create_bidirectional_sliding_window_mask,
+)
 from transformers.modeling_outputs import SequenceClassifierOutput
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.utils import is_flash_attn_2_available
@@ -30,6 +39,25 @@ except ImportError:
     _unpad_input, _pad_input = None, None
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ModernBertMiceOutput(SequenceClassifierOutput):
+    """Output dataclass for ModernBertMiceForSequenceClassification.
+
+    Attributes:
+        loss (Optional[torch.FloatTensor]): Classification loss if labels provided.
+        logits (torch.FloatTensor): Classification logits of shape (batch_size, num_labels).
+        hidden_states (Optional[Tuple[torch.FloatTensor, ...]]): Hidden-states if requested.
+        attentions (Optional[Tuple[torch.FloatTensor, ...]]): Attentions if requested.
+        doc_hidden (Optional[torch.FloatTensor]): Pre-gating uncompressed document hidden states [B, L, D].
+    """
+
+    loss: Optional[torch.FloatTensor] = None
+    logits: torch.FloatTensor = None
+    hidden_states: Optional[Tuple[torch.FloatTensor, ...]] = None
+    attentions: Optional[Tuple[torch.FloatTensor, ...]] = None
+    doc_hidden: Optional[torch.FloatTensor] = None
 
 
 def is_fa2_available() -> bool:
@@ -101,6 +129,325 @@ def _unpad_input_with_posids(
     return unpadded_hidden, cu_seqlens, max_seqlen, indices, position_ids
 
 
+def _concat_query_doc_unpadded_old(
+    q_hidden: torch.Tensor,
+    d_hidden: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_d: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, int, torch.Tensor]:
+    """Reference loop-based implementation of unpadded query-doc concatenation (kept for output comparison)."""
+    batch_size = cu_seqlens_q.shape[0] - 1
+    device = q_hidden.device
+    hidden_dim = q_hidden.shape[-1]
+
+    q_lens = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
+    d_lens = cu_seqlens_d[1:] - cu_seqlens_d[:-1]
+    d_kept_lens = torch.clamp(d_lens - 1, min=0)
+    joint_lens = q_lens + d_kept_lens
+
+    cu_seqlens_joint = torch.zeros(batch_size + 1, dtype=torch.int32, device=device)
+    cu_seqlens_joint[1:] = torch.cumsum(joint_lens, dim=0, dtype=torch.int32)
+    max_seqlen_joint = int(joint_lens.max().item()) if len(joint_lens) > 0 else 0
+    total_joint = int(cu_seqlens_joint[-1].item())
+
+    joint_hidden = torch.empty(
+        (1, total_joint, hidden_dim), dtype=q_hidden.dtype, device=device
+    )
+    pos_ids_joint = torch.empty((1, total_joint), dtype=torch.long, device=device)
+
+    cu_q = cu_seqlens_q.cpu().tolist()
+    cu_d = cu_seqlens_d.cpu().tolist()
+    cu_j = cu_seqlens_joint.cpu().tolist()
+
+    for i in range(batch_size):
+        js, je = cu_j[i], cu_j[i + 1]
+        qs, qe = cu_q[i], cu_q[i + 1]
+        ds, de = cu_d[i], cu_d[i + 1]
+
+        q_part = q_hidden[0, qs:qe]
+        d_part = (
+            d_hidden[0, ds + 1 : de]
+            if de > ds + 1
+            else q_hidden.new_empty((0, hidden_dim))
+        )
+        joint_hidden[0, js:je] = torch.cat([q_part, d_part], dim=0)
+        pos_ids_joint[0, js:je] = torch.arange(je - js, device=device)
+
+    return joint_hidden, cu_seqlens_joint, max_seqlen_joint, pos_ids_joint
+
+
+def _concat_query_doc_unpadded(
+    q_hidden: torch.Tensor,
+    d_hidden: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_d: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, int, torch.Tensor]:
+    """Concatenates unpadded query and document representations along the sequence dimension
+    for FlashAttention-2 execution using fully vectorized tensor operations (no CPU syncs or loops).
+
+    Architecture context:
+    - In MICE bottom layers, query and document are encoded independently:
+        Query sequence: [CLS] q_1 ... q_m [SEP]
+        Document sequence: [CLS] d_1 ... d_k [SEP]
+    - To perform joint self-attention in top interaction layers without a duplicate [CLS],
+      we drop the document's leading [CLS] (token index 0 of each doc sequence).
+      The resulting concatenated sequence is exactly:
+        [CLS] q_1 ... q_m [SEP] d_1 ... d_k [SEP]
+      matching ModernBERT's native pair pretraining format.
+    - FlashAttention-2 requires all tokens in sequence `i` to be contiguous in memory:
+      [q_seq_0, d_seq_0, q_seq_1, d_seq_1, ...], with updated cumulative sequence lengths
+      `cu_seqlens_joint` and 1D position IDs `0 .. len_i - 1` for RoPE embeddings.
+
+    Returns:
+        (joint_hidden, cu_seqlens_joint, max_seqlen_joint, pos_ids_joint)
+    """
+    batch_size = cu_seqlens_q.shape[0] - 1
+    device = q_hidden.device
+    hidden_dim = q_hidden.shape[-1]
+
+    # Calculate token counts per sequence; drop document CLS (-1)
+    q_lens = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
+    d_lens = cu_seqlens_d[1:] - cu_seqlens_d[:-1]
+    d_kept_lens = torch.clamp(d_lens - 1, min=0)
+    joint_lens = q_lens + d_kept_lens
+
+    # Build new cumulative sequence lengths for the combined sequence
+    cu_seqlens_joint = torch.zeros(batch_size + 1, dtype=torch.int32, device=device)
+    cu_seqlens_joint[1:] = torch.cumsum(joint_lens, dim=0, dtype=torch.int32)
+    max_seqlen_joint = int(joint_lens.max().item()) if len(joint_lens) > 0 else 0
+    total_joint = int(cu_seqlens_joint[-1].item())
+
+    joint_hidden = torch.empty(
+        (1, total_joint, hidden_dim), dtype=q_hidden.dtype, device=device
+    )
+
+    # 1. Vectorized mapping for query tokens
+    seq_ids_q = torch.repeat_interleave(torch.arange(batch_size, device=device), q_lens)
+    offsets_q = torch.arange(q_hidden.shape[1], device=device) - cu_seqlens_q[seq_ids_q]
+    dest_indices_q = cu_seqlens_joint[seq_ids_q] + offsets_q
+    joint_hidden[0, dest_indices_q] = q_hidden[0]
+
+    # 2. Vectorized mapping for document tokens (dropping leading [CLS] at offset 0)
+    if d_hidden.shape[1] > 0:
+        seq_ids_d_all = torch.repeat_interleave(
+            torch.arange(batch_size, device=device), d_lens
+        )
+        offsets_d_all = (
+            torch.arange(d_hidden.shape[1], device=device) - cu_seqlens_d[seq_ids_d_all]
+        )
+        valid_d_mask = offsets_d_all > 0
+        if valid_d_mask.any():
+            seq_ids_d = seq_ids_d_all[valid_d_mask]
+            offsets_d = (
+                offsets_d_all[valid_d_mask] - 1
+            )  # 0-indexed within kept doc tokens
+            dest_indices_d = cu_seqlens_joint[seq_ids_d] + q_lens[seq_ids_d] + offsets_d
+            joint_hidden[0, dest_indices_d] = d_hidden[0, valid_d_mask]
+
+    # 3. Vectorized position IDs: 0 .. joint_lens[i]-1 for each sequence (for RoPE)
+    seq_ids_joint = torch.repeat_interleave(
+        torch.arange(batch_size, device=device), joint_lens
+    )
+    pos_ids_joint = (
+        torch.arange(total_joint, device=device) - cu_seqlens_joint[seq_ids_joint]
+    ).unsqueeze(0)
+
+    return joint_hidden, cu_seqlens_joint, max_seqlen_joint, pos_ids_joint
+
+
+def _concat_query_doc_padded(
+    q_hidden: torch.Tensor,
+    d_hidden: torch.Tensor,
+    query_mask: Optional[torch.Tensor],
+    doc_mask: Optional[torch.Tensor],
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Concatenates padded query and document representations along sequence dimension for
+    standard SDPA / eager attention execution using fully vectorized tensor operations.
+
+    Why repacking is necessary:
+    - Naively calling `torch.cat([q_hidden, d_hidden[:, 1:]], dim=1)` would leave query padding
+      tokens in the *middle* of the sequence between query tokens and document tokens.
+    - Padding tokens in the middle enlarge and distort relative positional distances in RoPE,
+      violating the contiguous [CLS] q [SEP] d [SEP] pretraining layout.
+    - This helper repacks each sequence so valid query tokens are immediately followed by valid
+      document tokens (minus doc [CLS]), ensuring all padding is contiguous at the end of the row.
+
+    Returns:
+        (joint_hidden, joint_mask) where joint_hidden has shape [B, max_joint_len, D]
+    """
+    batch_size, _, hidden_dim = q_hidden.shape
+    device = q_hidden.device
+
+    if query_mask is None:
+        query_mask = torch.ones(q_hidden.shape[:2], dtype=torch.long, device=device)
+    if doc_mask is None:
+        doc_mask = torch.ones(d_hidden.shape[:2], dtype=torch.long, device=device)
+
+    # Compute valid lengths per sequence
+    q_lens = query_mask.sum(dim=1)
+    d_lens = doc_mask.sum(dim=1)
+    # Drop doc [CLS] (token index 0)
+    d_kept_lens = torch.clamp(d_lens - 1, min=0)
+    joint_lens = q_lens + d_kept_lens
+    max_joint_len = int(joint_lens.max().item()) if len(joint_lens) > 0 else 0
+
+    joint_hidden = torch.zeros(
+        (batch_size, max_joint_len, hidden_dim), dtype=q_hidden.dtype, device=device
+    )
+    joint_mask = (
+        torch.arange(max_joint_len, device=device).unsqueeze(0)
+        < joint_lens.unsqueeze(1)
+    ).long()
+
+    # Vectorized placement of valid query tokens
+    q_valid = query_mask.bool()
+    if q_valid.any():
+        b_idx_q = (
+            torch.arange(batch_size, device=device)
+            .unsqueeze(1)
+            .expand_as(query_mask)[q_valid]
+        )
+        c_idx_q = (
+            torch.arange(q_hidden.shape[1], device=device)
+            .unsqueeze(0)
+            .expand_as(query_mask)[q_valid]
+        )
+        joint_hidden[b_idx_q, c_idx_q] = q_hidden[q_valid]
+
+    # Vectorized placement of valid document tokens (excluding doc CLS at col 0)
+    if d_hidden.shape[1] > 1:
+        d_valid = doc_mask[:, 1:].bool()
+        if d_valid.any():
+            b_idx_d = (
+                torch.arange(batch_size, device=device)
+                .unsqueeze(1)
+                .expand_as(doc_mask[:, 1:])[d_valid]
+            )
+            c_offset = (
+                torch.arange(doc_mask.shape[1] - 1, device=device)
+                .unsqueeze(0)
+                .expand_as(doc_mask[:, 1:])[d_valid]
+            )
+            dest_col_d = q_lens[b_idx_d] + c_offset
+            joint_hidden[b_idx_d, dest_col_d] = d_hidden[:, 1:][d_valid]
+
+    return joint_hidden, joint_mask
+
+
+def _pack_pair_inputs_padded(
+    query_ids: torch.Tensor,
+    query_mask: torch.Tensor,
+    doc_ids: torch.Tensor,
+    doc_mask: torch.Tensor,
+    pad_token_id: int = 50283,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Packs valid query and doc tokens contiguously per batch row without middle padding:
+    [CLS] q ... [SEP] [CLS] d ... [SEP] [PAD] ...
+    Fully vectorized across batch dimensions.
+    Returns:
+        (unified_ids, q_lens, d_lens, max_joint_len)
+    """
+    B = query_ids.shape[0]
+    device = query_ids.device
+    q_lens = query_mask.sum(dim=1)
+    d_lens = doc_mask.sum(dim=1)
+    joint_lens = q_lens + d_lens
+    max_joint_len = int(joint_lens.max().item()) if len(joint_lens) > 0 else 0
+
+    unified_ids = torch.full(
+        (B, max_joint_len), pad_token_id, dtype=query_ids.dtype, device=device
+    )
+
+    # Vectorized query token placement
+    valid_q = query_mask.bool()
+    if valid_q.any():
+        batch_idx_q = torch.arange(B, device=device).unsqueeze(1).expand_as(query_ids)
+        dest_cols_q = (
+            torch.arange(query_ids.shape[1], device=device)
+            .unsqueeze(0)
+            .expand_as(query_ids)
+        )
+        unified_ids[batch_idx_q[valid_q], dest_cols_q[valid_q]] = query_ids[valid_q]
+
+    # Vectorized doc token placement immediately following query tokens
+    valid_d = doc_mask.bool()
+    if valid_d.any():
+        batch_idx_d = torch.arange(B, device=device).unsqueeze(1).expand_as(doc_ids)
+        dest_cols_d = q_lens.unsqueeze(1) + torch.arange(
+            doc_ids.shape[1], device=device
+        ).unsqueeze(0)
+        unified_ids[batch_idx_d[valid_d], dest_cols_d[valid_d]] = doc_ids[valid_d]
+
+    return unified_ids, q_lens, d_lens, max_joint_len
+
+
+def _create_mice_block_masks(
+    q_lens: torch.Tensor,
+    d_lens: torch.Tensor,
+    seq_len: int,
+    local_attention: Optional[int] = 128,
+    device: Optional[torch.device] = None,
+) -> dict:
+    """Constructs 4D block-diagonal attention masks isolating Query and Document tokens:
+    - Query tokens (col < q_len) attend ONLY to Query tokens.
+    - Doc tokens (q_len <= col < q_len + d_len) attend ONLY to Doc tokens.
+    - Padding rows (row >= q_len + d_len) attend to their own diagonal position to prevent NaN in softmax.
+    Returns:
+        {"full_attention": 4D boolean mask [B, 1, S, S], "sliding_attention": 4D boolean mask [B, 1, S, S]}
+    """
+    if device is None:
+        device = q_lens.device
+    B = q_lens.shape[0]
+    row_idx = torch.arange(seq_len, device=device).view(1, seq_len, 1)  # [1, S, 1]
+    col_idx = torch.arange(seq_len, device=device).view(1, 1, seq_len)  # [1, 1, S]
+    q_l = q_lens.view(B, 1, 1)
+    d_l = d_lens.view(B, 1, 1)
+
+    is_row_q = row_idx < q_l
+    is_col_q = col_idx < q_l
+    is_row_d = (row_idx >= q_l) & (row_idx < (q_l + d_l))
+    is_col_d = (col_idx >= q_l) & (col_idx < (q_l + d_l))
+
+    block_mask = (is_row_q & is_col_q) | (is_row_d & is_col_d)
+    is_row_pad = ~(is_row_q | is_row_d)
+    diag = row_idx == col_idx
+    full_mask = (block_mask | (is_row_pad & diag)).unsqueeze(1)
+
+    if local_attention is not None and local_attention > 0:
+        half_window = local_attention // 2
+        band_mask = (row_idx - col_idx).abs() <= half_window
+        sw_mask = ((block_mask & band_mask) | (is_row_pad & diag)).unsqueeze(1)
+    else:
+        sw_mask = full_mask
+
+    return {"full_attention": full_mask, "sliding_attention": sw_mask}
+
+
+def _create_block_position_ids(
+    q_lens: torch.Tensor,
+    d_lens: torch.Tensor,
+    seq_len: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Computes Rotary Position IDs resetting to 0 at the document boundary:
+    - Query tokens: 0 .. q_lens[b] - 1
+    - Doc tokens:   0 .. d_lens[b] - 1
+    - Padding tokens: 0
+    Returns: [B, seq_len] int64 tensor.
+    """
+    col_idx = torch.arange(seq_len, device=device).unsqueeze(0)  # [1, S]
+    q_l = q_lens.unsqueeze(1)  # [B, 1]
+    d_l = d_lens.unsqueeze(1)  # [B, 1]
+
+    is_q = col_idx < q_l
+    is_d = (col_idx >= q_l) & (col_idx < (q_l + d_l))
+
+    pos_q = col_idx
+    pos_d = col_idx - q_l
+
+    return torch.where(is_q, pos_q, torch.where(is_d, pos_d, torch.zeros_like(col_idx)))
+
+
 class ModernBertMiceConfig(ModernBertConfig):
     model_type = "modernbert_mice"
 
@@ -111,6 +458,17 @@ class ModernBertMiceConfig(ModernBertConfig):
         n_interaction_layers: Optional[int] = None,
         bound_bottom_layers: bool = True,
         cross_attn_first: bool = True,
+        normalize_doc_embeds: bool = False,
+        use_upper_rope: bool = True,
+        top_layers_doc_ln: bool = False,
+        bottom_final_norm: bool = True,
+        top_final_norm: bool = False,
+        unified_bottom_pass: bool = True,
+        compress_dim: float = 1.0,
+        compress_init_option: str = "seed",
+        doc_bottleneck_dim: Optional[int] = None,
+        use_cross_attn: bool = True,
+        head_type: str = "linear",
         num_labels: int = 1,
         **kwargs,
     ):
@@ -125,6 +483,29 @@ class ModernBertMiceConfig(ModernBertConfig):
         self.n_interaction_layers = n_interaction_layers
         self.bound_bottom_layers = bound_bottom_layers
         self.cross_attn_first = cross_attn_first
+        self.normalize_doc_embeds = normalize_doc_embeds
+        self.use_upper_rope = use_upper_rope
+        self.top_layers_doc_ln = top_layers_doc_ln
+        self.bottom_final_norm = bottom_final_norm
+        self.top_final_norm = top_final_norm
+        self.unified_bottom_pass = unified_bottom_pass
+        assert compress_dim >= 1.0, f"compress_dim must be >= 1.0, got {compress_dim}"
+        self.compress_dim = compress_dim
+        self.compress_init_option = compress_init_option
+        if doc_bottleneck_dim is not None:
+            assert doc_bottleneck_dim > 0, (
+                f"doc_bottleneck_dim must be > 0, got {doc_bottleneck_dim}"
+            )
+        self.doc_bottleneck_dim = doc_bottleneck_dim
+        if self.doc_bottleneck_dim is not None and not self.normalize_doc_embeds:
+            logger.warning(
+                "⚠️ [MICE V2 CONFIG WARNING] `doc_bottleneck_dim` is enabled (%s) but "
+                "`normalize_doc_embeds` is False! Document vectors stored in the index "
+                "will not have unit L2 norm, which can severely degrade PLAID indexing/retrieval.",
+                self.doc_bottleneck_dim,
+            )
+        self.use_cross_attn = use_cross_attn
+        self.head_type = head_type
 
 
 class ModernBertMiceCrossAttention(nn.Module):
@@ -181,6 +562,7 @@ class ModernBertMiceCrossAttention(nn.Module):
             and cu_seqlens_d is not None
             and is_flash_impl
             and q_hidden.is_cuda
+            and is_fa2_available()
         ):
             # Unpadded FlashAttention 2 path
             total_q = q_hidden.shape[1]
@@ -200,6 +582,18 @@ class ModernBertMiceCrossAttention(nn.Module):
             value_states = d_qkv[:, :, 2].transpose(
                 1, 2
             )  # [1, heads, total_d, head_dim]
+
+            if (
+                query_states.dtype != value_states.dtype
+                or query_states.dtype != key_states.dtype
+            ):
+                logger.warning(
+                    f"[ModernBertMiceCrossAttention] Attention dtype mismatch in varlen path: "
+                    f"query={query_states.dtype}, key={key_states.dtype}, value={value_states.dtype}. "
+                    f"Casting key and value to {query_states.dtype} to prevent FlashAttention kernel failure."
+                )
+                key_states = key_states.to(query_states.dtype)
+                value_states = value_states.to(query_states.dtype)
 
             attn_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
                 attn_impl, eager_attention_forward
@@ -253,6 +647,7 @@ class ModernBertMiceCrossAttention(nn.Module):
 
         if (
             is_flash_impl
+            and is_fa2_available()
             and q_hidden.is_cuda
             and _unpad_input is not None
             and _pad_input is not None
@@ -271,6 +666,15 @@ class ModernBertMiceCrossAttention(nn.Module):
             d_un_qkv = self.Wqkv(d_unpadded).view(-1, 3, self.num_heads, self.head_dim)
             K_un = d_un_qkv[:, 1].unsqueeze(0)
             V_un = d_un_qkv[:, 2].unsqueeze(0)
+
+            if Q_un.dtype != V_un.dtype or Q_un.dtype != K_un.dtype:
+                logger.warning(
+                    f"[ModernBertMiceCrossAttention] Attention dtype mismatch in 3D unpad fallback path: "
+                    f"query={Q_un.dtype}, key={K_un.dtype}, value={V_un.dtype}. "
+                    f"Casting key and value to {Q_un.dtype} to prevent FlashAttention kernel failure."
+                )
+                K_un = K_un.to(Q_un.dtype)
+                V_un = V_un.to(Q_un.dtype)
 
             attn_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
                 attn_impl, eager_attention_forward
@@ -309,6 +713,18 @@ class ModernBertMiceCrossAttention(nn.Module):
             attn_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
                 fallback_impl, eager_attention_forward
             )
+            if (
+                query_states.dtype != value_states.dtype
+                or query_states.dtype != key_states.dtype
+            ):
+                logger.warning(
+                    f"[ModernBertMiceCrossAttention] Attention dtype mismatch in SDPA fallback path: "
+                    f"query={query_states.dtype}, key={key_states.dtype}, value={value_states.dtype}. "
+                    f"Casting key and value to {query_states.dtype}."
+                )
+                key_states = key_states.to(query_states.dtype)
+                value_states = value_states.to(query_states.dtype)
+
             attn_output, _ = attn_interface(
                 self,
                 query_states,
@@ -348,10 +764,22 @@ class ModernBertMiceTopLayer(nn.Module):
         self.config = config
         self.layer_idx = layer_idx
 
-        self.cross_attn_norm = nn.LayerNorm(
-            config.hidden_size, eps=config.norm_eps, bias=config.norm_bias
-        )
-        self.cross_attn = ModernBertMiceCrossAttention(config, layer_idx=layer_idx)
+        if getattr(config, "use_cross_attn", True):
+            self.cross_attn_norm = nn.LayerNorm(
+                config.hidden_size, eps=config.norm_eps, bias=config.norm_bias
+            )
+            if getattr(config, "top_layers_doc_ln", False):
+                self.doc_cross_attn_norm = nn.LayerNorm(
+                    config.hidden_size, eps=config.norm_eps, bias=config.norm_bias
+                )
+            else:
+                self.doc_cross_attn_norm = nn.Identity()
+
+            self.cross_attn = ModernBertMiceCrossAttention(config, layer_idx=layer_idx)
+        else:
+            self.cross_attn_norm = None
+            self.doc_cross_attn_norm = None
+            self.cross_attn = None
 
         self.self_attn_norm = nn.LayerNorm(
             config.hidden_size, eps=config.norm_eps, bias=config.norm_bias
@@ -366,7 +794,7 @@ class ModernBertMiceTopLayer(nn.Module):
     def forward(
         self,
         q_hidden: torch.Tensor,
-        d_hidden: torch.Tensor,
+        d_hidden: Optional[torch.Tensor] = None,
         q_mask: Optional[torch.Tensor] = None,
         d_mask: Optional[torch.Tensor] = None,
         q_attn_mask: Optional[torch.Tensor] = None,
@@ -379,21 +807,34 @@ class ModernBertMiceTopLayer(nn.Module):
         max_seqlen_d: Optional[int] = None,
         **kwargs,
     ) -> torch.Tensor:
-        # 1. Cross Attention
-        cross_out = self.cross_attn(
-            self.cross_attn_norm(q_hidden),
-            d_hidden,
-            q_mask=q_mask,
-            d_mask=d_mask,
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_d=cu_seqlens_d,
-            max_seqlen_q=max_seqlen_q,
-            max_seqlen_d=max_seqlen_d,
-            **kwargs,
-        )
-        q_hidden = q_hidden + cross_out
+        # Cross Attention
+        if self.cross_attn is not None and d_hidden is not None:
+            norm_d_hidden = self.doc_cross_attn_norm(d_hidden)
+            cross_out = self.cross_attn(
+                self.cross_attn_norm(q_hidden),
+                norm_d_hidden,
+                q_mask=q_mask,
+                d_mask=d_mask,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_d=cu_seqlens_d,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_d=max_seqlen_d,
+                **kwargs,
+            )
+            q_hidden = q_hidden + cross_out
 
         # 2. Self Attention
+        if q_position_embeddings is None:
+            head_dim = self.config.hidden_size // self.config.num_attention_heads
+            seq_len = q_hidden.shape[1]
+            cos = torch.ones(
+                (1, seq_len, head_dim), dtype=q_hidden.dtype, device=q_hidden.device
+            )
+            sin = torch.zeros(
+                (1, seq_len, head_dim), dtype=q_hidden.dtype, device=q_hidden.device
+            )
+            q_position_embeddings = (cos, sin)
+
         if cu_seqlens_q is not None:
             # Unpadded Flash Attention 2 query self-attention
             self_out, _ = self.self_attn(
@@ -402,12 +843,12 @@ class ModernBertMiceTopLayer(nn.Module):
                 attention_mask=None,
                 cu_seq_lens_q=cu_seqlens_q.to(torch.int32),
                 cu_seq_lens_k=cu_seqlens_q.to(torch.int32),
-                max_length_q=int(max_seqlen_q)
-                if max_seqlen_q is not None
-                else q_hidden.shape[1],
-                max_length_k=int(max_seqlen_q)
-                if max_seqlen_q is not None
-                else q_hidden.shape[1],
+                max_length_q=(
+                    int(max_seqlen_q) if max_seqlen_q is not None else q_hidden.shape[1]
+                ),
+                max_length_k=(
+                    int(max_seqlen_q) if max_seqlen_q is not None else q_hidden.shape[1]
+                ),
                 **kwargs,
             )
         else:
@@ -448,26 +889,67 @@ def _split_input_ids_vectorized(
     attention_mask: Optional[torch.Tensor],
     sep_token_id: int = 50282,
     pad_token_id: int = 50283,
+    cls_token_id: int = 50281,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Vectorized GPU splitting of concatenated pair input_ids [B, S] into query and doc tensors."""
+    """Dynamically splits concatenated pair input_ids [B, S] into query and doc tensors.
+
+    Respects exact tokenized sequence lengths without forcing arbitrary truncation/padding:
+    - query_ids: [B, max_q_len_in_batch] starting with [CLS] ... [SEP]
+    - doc_ids:   [B, max_d_len_in_batch] starting with [CLS] ... [SEP]
+    """
     device = input_ids.device
     batch_size, seq_len = input_ids.shape
 
-    first_sep_idx = (input_ids == sep_token_id).long().argmax(dim=1, keepdim=True)
+    is_sep = input_ids == sep_token_id
+    first_sep_idx = is_sep.long().argmax(dim=1, keepdim=True)
+
     seq_pos = torch.arange(seq_len, device=device).unsqueeze(0)
     attn_bool = (
         attention_mask.bool()
         if attention_mask is not None
-        else torch.ones_like(input_ids, dtype=torch.bool)
+        else (input_ids != pad_token_id)
     )
 
-    q_mask = (seq_pos <= first_sep_idx) & attn_bool
-    d_mask = (seq_pos > first_sep_idx) & attn_bool
+    q_mask_raw = (seq_pos <= first_sep_idx) & attn_bool
+    d_mask_raw = (seq_pos > first_sep_idx) & attn_bool
 
-    q_ids = torch.where(q_mask, input_ids, pad_token_id)
-    d_ids = torch.where(d_mask, input_ids, pad_token_id)
+    # Compute dynamic max batch lengths
+    q_lens = q_mask_raw.sum(dim=1)
+    d_lens = d_mask_raw.sum(dim=1) + 1  # +1 for prepended CLS token
 
-    return q_ids, q_mask.long(), d_ids, d_mask.long()
+    max_q_len = int(q_lens.max().item())
+    max_d_len = int(d_lens.max().item())
+
+    # 1. Query extraction
+    q_ids_raw = torch.where(q_mask_raw, input_ids, pad_token_id)
+    q_ids = q_ids_raw[:, :max_q_len]
+    q_mask = q_mask_raw[:, :max_q_len].long()
+
+    # 2. Document extraction
+    doc_offsets = seq_pos - (first_sep_idx + 1)
+
+    d_ids = torch.full(
+        (batch_size, max_d_len),
+        pad_token_id,
+        device=device,
+        dtype=input_ids.dtype,
+    )
+    d_mask = torch.zeros((batch_size, max_d_len), device=device, dtype=torch.long)
+
+    d_ids[:, 0] = cls_token_id
+    d_mask[:, 0] = 1
+
+    valid_doc_token_mask = (
+        d_mask_raw & (doc_offsets >= 0) & (doc_offsets < (max_d_len - 1))
+    )
+
+    batch_indices, seq_indices = torch.where(valid_doc_token_mask)
+    target_doc_indices = doc_offsets[batch_indices, seq_indices] + 1
+
+    d_ids[batch_indices, target_doc_indices] = input_ids[batch_indices, seq_indices]
+    d_mask[batch_indices, target_doc_indices] = 1
+
+    return q_ids, q_mask, d_ids, d_mask
 
 
 class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
@@ -523,20 +1005,248 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
 
         self.model = ModernBertModel(bottom_config)
 
-        # 3. Top interaction layers
+        # 3. Top interaction layers, adapter, and classification head
+        self.build_top_layers()
+        self.post_init()
+
+    def build_top_layers(
+        self,
+        compress_dim: Optional[float] = None,
+        compress_init_option: Optional[str] = None,
+        n_interaction_layers: Optional[int] = None,
+        head_type: Optional[str] = None,
+        doc_bottleneck_dim: Optional[int] = None,
+    ):
+        """Builds (or rebuilds) the top interaction layers, adapter, top rotary embedding,
+        document bottleneck, and classification head matching the specified or configured compression ratio."""
+        if compress_dim is not None:
+            self.config.compress_dim = compress_dim
+        if compress_init_option is not None:
+            self.config.compress_init_option = compress_init_option
+        if n_interaction_layers is not None:
+            self.config.n_interaction_layers = n_interaction_layers
+        if head_type is not None:
+            self.config.head_type = head_type
+        if doc_bottleneck_dim is not None:
+            self.config.doc_bottleneck_dim = doc_bottleneck_dim
+
+        c_dim = getattr(self.config, "compress_dim", 1.0)
+        if c_dim > 1.0:
+            top_config = copy.deepcopy(self.config)
+            top_config.hidden_size = int(self.config.hidden_size / c_dim)
+            top_config.intermediate_size = int(self.config.intermediate_size / c_dim)
+            top_config.num_attention_heads = int(
+                self.config.num_attention_heads / c_dim
+            )
+            assert top_config.hidden_size % top_config.num_attention_heads == 0, (
+                f"compress_dim={c_dim} produces top hidden_size="
+                f"{top_config.hidden_size} not divisible by num_attention_heads="
+                f"{top_config.num_attention_heads} (native hidden_size="
+                f"{self.config.hidden_size}, native num_attention_heads="
+                f"{self.config.num_attention_heads}). Choose a compress_dim that divides "
+                f"evenly."
+            )
+        else:
+            top_config = self.config
+        self.top_config = top_config
+
+        n_context = self.config.n_contextualization_layers
+        num_top = self.config.n_interaction_layers
+        if num_top is None:
+            num_top = self.config.num_hidden_layers - n_context
+
         layer_offset = n_context
         self.top_layers = nn.ModuleList(
             [
-                ModernBertMiceTopLayer(config, layer_idx=layer_offset + i)
+                ModernBertMiceTopLayer(top_config, layer_idx=layer_offset + i)
                 for i in range(num_top)
             ]
         )
 
-        self.classifier = nn.Linear(
-            config.hidden_size,
-            config.num_labels if hasattr(config, "num_labels") else 1,
+        if top_config is not self.config:
+            self.top_rotary_emb = ModernBertRotaryEmbedding(top_config)
+            self.adapter = nn.Linear(self.config.hidden_size, top_config.hidden_size)
+        else:
+            self.top_rotary_emb = None
+            self.adapter = None
+
+        doc_bot_dim = getattr(self.config, "doc_bottleneck_dim", None)
+        if doc_bot_dim is not None and doc_bot_dim > 0:
+            self.doc_compress = nn.Linear(
+                self.config.hidden_size, doc_bot_dim, bias=False
+            )
+            self.doc_decompress = nn.Linear(
+                doc_bot_dim, top_config.hidden_size, bias=False
+            )
+        else:
+            self.doc_compress = None
+            self.doc_decompress = None
+
+        head_dim = top_config.hidden_size
+        num_labels = self.config.num_labels if hasattr(self.config, "num_labels") else 1
+        head_type_val = getattr(self.config, "head_type", "linear")
+
+        if head_type_val == "st_reranker":
+            dense_inner = Dense(
+                in_features=head_dim,
+                out_features=head_dim,
+                bias=False,
+                activation_function=nn.GELU(),
+                module_input_name="sentence_embedding",
+                module_output_name="sentence_embedding",
+            )
+            norm = LayerNorm(dimension=head_dim)
+            dense_score = Dense(
+                in_features=head_dim,
+                out_features=num_labels,
+                bias=True,
+                activation_function=nn.Identity(),
+                module_input_name="sentence_embedding",
+                module_output_name="scores",
+            )
+            self.output_modules = nn.Sequential(
+                OrderedDict(
+                    [
+                        ("dense_inner", dense_inner),
+                        ("norm", norm),
+                        ("dense_score", dense_score),
+                    ]
+                )
+            )
+        else:
+            modules = []
+            if getattr(self.config, "top_final_norm", False):
+                norm = LayerNorm(dimension=head_dim)
+                norm.norm = nn.LayerNorm(
+                    head_dim,
+                    eps=getattr(self.config, "norm_eps", 1e-5),
+                    bias=getattr(self.config, "norm_bias", False),
+                )
+                modules.append(("norm", norm))
+            dense_score = Dense(
+                in_features=head_dim,
+                out_features=num_labels,
+                bias=True,
+                activation_function=nn.Identity(),
+                module_input_name="sentence_embedding",
+                module_output_name="scores",
+            )
+            modules.append(("dense_score", dense_score))
+            self.output_modules = nn.Sequential(OrderedDict(modules))
+
+        # Align device & dtype with bottom model if it exists
+        if hasattr(self, "model") and hasattr(self.model, "parameters"):
+            try:
+                p = next(self.model.parameters())
+                self.top_layers.to(device=p.device, dtype=p.dtype)
+                if self.top_rotary_emb is not None:
+                    self.top_rotary_emb.to(device=p.device, dtype=p.dtype)
+                if self.adapter is not None:
+                    self.adapter.to(device=p.device, dtype=p.dtype)
+                if self.doc_compress is not None:
+                    self.doc_compress.to(device=p.device, dtype=p.dtype)
+                if self.doc_decompress is not None:
+                    self.doc_decompress.to(device=p.device, dtype=p.dtype)
+                self.output_modules.to(device=p.device, dtype=p.dtype)
+            except StopIteration:
+                pass
+
+        # Initialize weights
+        for layer in self.top_layers:
+            self._init_weights(layer)
+        if self.adapter is not None:
+            self._init_weights(self.adapter)
+        if self.doc_compress is not None:
+            self._init_weights(self.doc_compress)
+        if self.doc_decompress is not None:
+            self._init_weights(self.doc_decompress)
+        for m in self.output_modules.modules():
+            if isinstance(m, nn.Linear):
+                self._init_weights(m)
+
+    def get_wv_matrices(self) -> List[torch.Tensor]:
+        """Extract W_V weight matrices from top cross-attention (or self-attention) layers."""
+        wv_list = []
+        for top_layer in self.top_layers:
+            attn_module = (
+                top_layer.cross_attn
+                if top_layer.cross_attn is not None
+                else top_layer.self_attn
+            )
+            Wqkv = attn_module.Wqkv
+            hidden_size = attn_module.config.hidden_size
+            W_V = Wqkv.weight[2 * hidden_size : 3 * hidden_size, :]
+            wv_list.append(W_V)
+        return wv_list
+
+    def get_wo_matrices(self) -> List[torch.Tensor]:
+        """Extract W_O weight matrices from top cross-attention (or self-attention) layers."""
+        return [
+            (
+                top_layer.cross_attn.Wo.weight
+                if top_layer.cross_attn is not None
+                else top_layer.self_attn.Wo.weight
+            )
+            for top_layer in self.top_layers
+        ]
+
+    @property
+    def classifier(self):
+        """Compatibility property returning the linear layer of dense_score."""
+        if (
+            hasattr(self, "output_modules")
+            and "dense_score" in self.output_modules._modules
+        ):
+            return self.output_modules.dense_score.linear
+        return None
+
+    @property
+    def top_final_norm(self):
+        """Compatibility property returning the top final LayerNorm if top_final_norm is enabled."""
+        if (
+            getattr(self.config, "top_final_norm", False)
+            and getattr(self.config, "head_type", "linear") == "linear"
+        ):
+            if (
+                hasattr(self, "output_modules")
+                and "norm" in self.output_modules._modules
+            ):
+                return self.output_modules.norm.norm
+        return None
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        """Remap legacy classifier.* and top_final_norm.* keys to output_modules for backward compatibility."""
+        for old_suffix, new_suffix in [
+            ("classifier.weight", "output_modules.dense_score.linear.weight"),
+            ("classifier.bias", "output_modules.dense_score.linear.bias"),
+            ("top_final_norm.weight", "output_modules.norm.norm.weight"),
+            ("top_final_norm.bias", "output_modules.norm.norm.bias"),
+        ]:
+            old_key = prefix + old_suffix
+            new_key = prefix + new_suffix
+            if old_key in state_dict and new_key not in state_dict:
+                state_dict[new_key] = state_dict.pop(old_key)
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
         )
-        self.post_init()
+
+    def _init_weights(self, module):
+        super()._init_weights(module)
 
     def _forward_bottom(
         self,
@@ -560,6 +1270,14 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
         Returns:
             Tuple of (hidden_state, pos_emb_top)
         """
+        # Top interaction layers may run at a compressed head_dim (compress_dim>1),
+        # so pos_emb_top must come from a rotary module sized for top_config, not the
+        # bottom backbone's own rotary_emb which stays at the native head_dim.
+        rotary_for_top = (
+            self.top_rotary_emb
+            if self.top_rotary_emb is not None
+            else self.model.rotary_emb
+        )
         if cu_seqlens is not None:
             # Unpadded FlashAttention 2 Path
             position_embeddings = {
@@ -585,42 +1303,385 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
                     max_length_k=int(max_seqlen),
                     **kwargs,
                 )
-            if hasattr(self.model, "final_norm") and self.model.final_norm is not None:
+            if getattr(self.config, "bottom_final_norm", True):
                 hidden = self.model.final_norm(hidden)
 
-            pos_emb_top = position_embeddings.get(
-                "full_attention", list(position_embeddings.values())[0]
+            pos_emb_top = rotary_for_top(
+                sequence_input, pos_ids, layer_type="full_attention"
             )
             return hidden, pos_emb_top
         else:
             # Standard 3D Padded Path
-            if sequence_input.dtype in (torch.int32, torch.int64, torch.long):
-                outputs = self.model(
-                    input_ids=sequence_input, attention_mask=mask, **kwargs
-                )
-            else:
-                outputs = self.model(
-                    inputs_embeds=sequence_input, attention_mask=mask, **kwargs
-                )
+            if getattr(self.config, "bottom_final_norm", True):
+                if sequence_input.dtype in (torch.int32, torch.int64, torch.long):
+                    outputs = self.model(
+                        input_ids=sequence_input, attention_mask=mask, **kwargs
+                    )
+                else:
+                    outputs = self.model(
+                        inputs_embeds=sequence_input, attention_mask=mask, **kwargs
+                    )
 
-            last_hidden = outputs.last_hidden_state
+                last_hidden = outputs.last_hidden_state
+            else:
+                if sequence_input.dtype in (torch.int32, torch.int64, torch.long):
+                    inputs_embeds = self.model.embeddings(input_ids=sequence_input)
+                else:
+                    inputs_embeds = sequence_input
+
+                mask_kwargs = {
+                    "config": self.config,
+                    "inputs_embeds": inputs_embeds,
+                    "attention_mask": mask,
+                }
+                attention_mask_mapping = {
+                    "full_attention": create_bidirectional_mask(**mask_kwargs),
+                    "sliding_attention": create_bidirectional_sliding_window_mask(
+                        **mask_kwargs
+                    ),
+                }
+
+                position_ids = torch.arange(
+                    inputs_embeds.shape[1], device=inputs_embeds.device
+                ).unsqueeze(0)
+                position_embeddings = {}
+                for layer_type in set(self.config.layer_types):
+                    position_embeddings[layer_type] = self.model.rotary_emb(
+                        inputs_embeds, position_ids, layer_type
+                    )
+
+                hidden = inputs_embeds
+                for encoder_layer in self.model.layers:
+                    layer_type = getattr(
+                        encoder_layer,
+                        "attention_type",
+                        getattr(encoder_layer.attn, "layer_type", "full_attention"),
+                    )
+                    hidden = encoder_layer(
+                        hidden,
+                        attention_mask=attention_mask_mapping[layer_type],
+                        position_embeddings=position_embeddings[layer_type],
+                        **kwargs,
+                    )
+                last_hidden = hidden
+
             position_ids = torch.arange(
                 last_hidden.shape[1], device=last_hidden.device
             ).unsqueeze(0)
-            pos_emb_top = self.model.rotary_emb(
+            pos_emb_top = rotary_for_top(
                 last_hidden, position_ids, layer_type="full_attention"
             )
             return last_hidden, pos_emb_top
+
+    def _forward_bottom_unified(
+        self,
+        query_ids: torch.LongTensor,
+        query_mask: torch.Tensor,
+        doc_ids: torch.LongTensor,
+        doc_mask: torch.Tensor,
+        use_unpadded: bool = False,
+        **kwargs,
+    ) -> Tuple[
+        torch.Tensor,
+        torch.Tensor,
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[int],
+        Optional[int],
+        torch.Tensor,
+        torch.Tensor,
+        Optional[torch.Tensor],
+        Any,
+    ]:
+        """Process both query and document tokens simultaneously through bottom encoder layers
+        using a block-diagonal attention mask (for SDPA / Eager) or 2B-sequence varlen batch (for FA2).
+
+        Returns:
+            (q_hidden, d_hidden, cu_seqlens_q, cu_seqlens_d, max_seqlen_q, max_seqlen_d, q_mask, doc_mask, d_pos_ids, q_pos_emb_top)
+        """
+        rotary_for_top = (
+            self.top_rotary_emb
+            if self.top_rotary_emb is not None
+            else self.model.rotary_emb
+        )
+
+        if use_unpadded:
+            # 1. Unpadded FlashAttention-2 Path: concatenate 1D varlen sequences into 2B total sequences
+            q_embeds = self.model.embeddings(input_ids=query_ids)
+            (
+                q_unpadded,
+                cu_seqlens_q,
+                max_seqlen_q,
+                indices_q,
+                q_pos_ids,
+            ) = _unpad_input_with_posids(q_embeds, query_mask)
+
+            d_embeds = self.model.embeddings(input_ids=doc_ids)
+            (
+                d_unpadded,
+                cu_seqlens_d,
+                max_seqlen_d,
+                indices_d,
+                d_pos_ids,
+            ) = _unpad_input_with_posids(d_embeds, doc_mask)
+
+            total_q = q_unpadded.shape[1]
+
+            unified_tokens = torch.cat([q_unpadded, d_unpadded], dim=1)
+            unified_pos_ids = torch.cat([q_pos_ids, d_pos_ids], dim=1)
+            cu_seqlens_unified = torch.cat([cu_seqlens_q, cu_seqlens_d[1:] + total_q])
+            max_seqlen = max(max_seqlen_q, max_seqlen_d)
+
+            unified_hidden, _ = self._forward_bottom(
+                unified_tokens,
+                cu_seqlens=cu_seqlens_unified,
+                max_seqlen=max_seqlen,
+                pos_ids=unified_pos_ids,
+                **kwargs,
+            )
+
+            q_hidden = unified_hidden[:, :total_q, :]
+            d_hidden = unified_hidden[:, total_q:, :]
+
+            if getattr(self.config, "use_upper_rope", True):
+                q_pos_emb_top = rotary_for_top(
+                    q_hidden, q_pos_ids, layer_type="full_attention"
+                )
+            else:
+                q_pos_emb_top = None
+
+            return (
+                q_hidden,
+                d_hidden,
+                cu_seqlens_q,
+                cu_seqlens_d,
+                max_seqlen_q,
+                max_seqlen_d,
+                query_mask,
+                doc_mask,
+                d_pos_ids,
+                q_pos_emb_top,
+            )
+
+        else:
+            # 2. Padded SDPA / Eager Path: pack contiguously, compute block mask and block position IDs
+            pad_id = getattr(self.config, "pad_token_id", 50283)
+            unified_ids, q_lens, d_lens, max_joint_len = _pack_pair_inputs_padded(
+                query_ids, query_mask, doc_ids, doc_mask, pad_token_id=pad_id
+            )
+
+            local_attn = getattr(self.config, "local_attention", 128)
+            attn_mask_mapping = _create_mice_block_masks(
+                q_lens=q_lens,
+                d_lens=d_lens,
+                seq_len=max_joint_len,
+                local_attention=local_attn,
+                device=unified_ids.device,
+            )
+
+            pos_ids = _create_block_position_ids(
+                q_lens=q_lens,
+                d_lens=d_lens,
+                seq_len=max_joint_len,
+                device=unified_ids.device,
+            )
+
+            if getattr(self.config, "bottom_final_norm", True):
+                outputs = self.model(
+                    input_ids=unified_ids,
+                    attention_mask=attn_mask_mapping,
+                    position_ids=pos_ids,
+                    **kwargs,
+                )
+                unified_hidden = outputs.last_hidden_state
+            else:
+                inputs_embeds = self.model.embeddings(input_ids=unified_ids)
+                position_embeddings = {}
+                for layer_type in set(self.config.layer_types):
+                    position_embeddings[layer_type] = self.model.rotary_emb(
+                        inputs_embeds, pos_ids, layer_type
+                    )
+                hidden = inputs_embeds
+                for encoder_layer in self.model.layers:
+                    layer_type = getattr(
+                        encoder_layer,
+                        "attention_type",
+                        getattr(encoder_layer.attn, "layer_type", "full_attention"),
+                    )
+                    hidden = encoder_layer(
+                        hidden,
+                        attention_mask=attn_mask_mapping[layer_type],
+                        position_embeddings=position_embeddings[layer_type],
+                        **kwargs,
+                    )
+                unified_hidden = hidden
+
+            B = unified_ids.shape[0]
+            max_q_len = int(q_lens.max().item())
+            max_d_len = int(d_lens.max().item())
+
+            col_idx_q = torch.arange(max_q_len, device=unified_ids.device).unsqueeze(0)
+            new_q_mask = (col_idx_q < q_lens.unsqueeze(1)).long()
+            q_hidden = unified_hidden[:, :max_q_len, :] * new_q_mask.unsqueeze(-1)
+
+            col_idx_d = torch.arange(max_d_len, device=unified_ids.device).unsqueeze(0)
+            new_d_mask = (col_idx_d < d_lens.unsqueeze(1)).long()
+            source_cols = q_lens.unsqueeze(1) + col_idx_d
+            valid_d = new_d_mask.bool()
+            batch_idx = (
+                torch.arange(B, device=unified_ids.device)
+                .unsqueeze(1)
+                .expand_as(source_cols)
+            )
+
+            d_hidden = torch.zeros(
+                (B, max_d_len, unified_hidden.shape[-1]),
+                dtype=unified_hidden.dtype,
+                device=unified_hidden.device,
+            )
+            d_hidden[valid_d] = unified_hidden[batch_idx[valid_d], source_cols[valid_d]]
+
+            if getattr(self.config, "use_upper_rope", True):
+                q_position_ids = torch.arange(
+                    q_hidden.shape[1], device=q_hidden.device
+                ).unsqueeze(0)
+                q_pos_emb_top = rotary_for_top(
+                    q_hidden, q_position_ids, layer_type="full_attention"
+                )
+            else:
+                q_pos_emb_top = None
+
+            return (
+                q_hidden,
+                d_hidden,
+                None,
+                None,
+                None,
+                None,
+                new_q_mask,
+                new_d_mask,
+                None,
+                q_pos_emb_top,
+            )
+
+    def freeze_bottom_layers(self):
+        """Freezes bottom contextualization layers, embeddings, and rotary embeddings."""
+        for param in self.model.embeddings.parameters():
+            param.requires_grad = False
+
+        for param in self.model.layers.parameters():
+            param.requires_grad = False
+
+        if hasattr(self.model, "rotary_emb"):
+            for param in self.model.rotary_emb.parameters():
+                param.requires_grad = False
+
+        if hasattr(self.model, "final_norm") and self.model.final_norm is not None:
+            for param in self.model.final_norm.parameters():
+                param.requires_grad = False
+
+        logger.info("[MICE v2] Frozen embeddings and bottom contextualization layers.")
+
+    def freeze_top_layers(self):
+        """Freezes top interaction layers, rotary embeddings, adapter, and classification head,
+        leaving document compression/decompression bottleneck parameters trainable."""
+        for param in self.top_layers.parameters():
+            param.requires_grad = False
+        if self.top_rotary_emb is not None:
+            for param in self.top_rotary_emb.parameters():
+                param.requires_grad = False
+        if self.adapter is not None:
+            for param in self.adapter.parameters():
+                param.requires_grad = False
+        for param in self.output_modules.parameters():
+            param.requires_grad = False
+        logger.info("[MICE v2] Frozen top layers and classification head.")
+
+    def _document_embed_post_process(
+        self,
+        d_hidden: torch.Tensor,
+        doc_mask: Optional[torch.Tensor] = None,
+        use_unpadded: bool = False,
+        cu_seqlens_d: Optional[torch.Tensor] = None,
+        max_seqlen_d: Optional[int] = None,
+        d_pos_ids: Optional[torch.Tensor] = None,
+    ) -> Tuple[
+        torch.Tensor,
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[int],
+        Optional[torch.Tensor],
+        torch.Tensor,
+    ]:
+        """Postprocessing of the contextualized token representations:
+        First centering the hs and L2 norm for FastPLAID index, then applying
+        bottleneck projection if configured.
+        Returns (d_hidden, doc_mask, cu_seqlens_d, max_seqlen_d, d_pos_ids, d_hidden_pre_gate).
+        """
+        if getattr(self.config, "normalize_doc_embeds", False):
+            d_hidden = d_hidden - torch.mean(d_hidden, dim=-1, keepdim=True)
+            d_hidden = torch.nn.functional.normalize(d_hidden, p=2, dim=-1)
+
+        d_hidden_pre_gate = d_hidden
+
+        if self.doc_compress is not None:
+            d_hidden = self.doc_compress(d_hidden)
+        elif self.adapter is not None:
+            d_hidden = self.adapter(d_hidden)
+
+        return (
+            d_hidden,
+            doc_mask,
+            cu_seqlens_d,
+            max_seqlen_d,
+            d_pos_ids,
+            d_hidden_pre_gate,
+        )
 
     def encode_documents(
         self,
         doc_ids: torch.LongTensor,
         doc_mask: Optional[torch.Tensor] = None,
         **kwargs,
-    ) -> torch.Tensor:
-        """Encode documents through bottom contextualization layers."""
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Encode documents through bottom contextualization layers.
+
+        Returns (d_hidden, doc_mask).
+        """
         d_hidden, _ = self._forward_bottom(doc_ids, mask=doc_mask, **kwargs)
-        return d_hidden
+        d_hidden, doc_mask, _, _, _, _ = self._document_embed_post_process(
+            d_hidden, doc_mask, use_unpadded=False
+        )
+        return d_hidden, doc_mask
+
+    def _query_embed_post_process(self, q_hidden: torch.Tensor) -> torch.Tensor:
+        """Mirrors `_document_embed_post_process`'s normalization + adapter
+        projection, but never applies pruning/utility-gating -- those only
+        ever make sense for documents, regardless of the pruning strategy."""
+        if getattr(self.config, "normalize_doc_embeds", False):
+            q_hidden = q_hidden - torch.mean(q_hidden, dim=-1, keepdim=True)
+            q_hidden = torch.nn.functional.normalize(q_hidden, p=2, dim=-1)
+
+        if self.adapter is not None:
+            q_hidden = self.adapter(q_hidden)
+
+        return q_hidden
+
+    def encode_queries(
+        self,
+        query_ids: torch.LongTensor,
+        query_mask: Optional[torch.Tensor] = None,
+        **kwargs,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Encode queries through bottom contextualization layers.
+
+        Returns (q_hidden, query_mask): query_mask is simply passed through
+        unchanged (queries are never pruned, unlike documents) -- kept for
+        interface symmetry with `encode_documents`.
+        """
+        q_hidden, _ = self._forward_bottom(query_ids, mask=query_mask, **kwargs)
+        q_hidden = self._query_embed_post_process(q_hidden)
+        return q_hidden, query_mask
 
     def forward(
         self,
@@ -645,62 +1706,68 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
         if (
             query_ids is None or (doc_ids is None and doc_hidden is None)
         ) and input_ids is not None:
-            sep_token_id = getattr(
-                self.config, "sep_token_id", getattr(self.config, "eos_token_id", 50282)
-            )
-            pad_token_id = getattr(
-                self.config, "pad_token_id", getattr(self.config, "pad_token_id", 50283)
-            )
             query_ids, query_mask, doc_ids, doc_mask = _split_input_ids_vectorized(
                 input_ids,
                 attention_mask,
-                sep_token_id=sep_token_id,
-                pad_token_id=pad_token_id,
+                sep_token_id=self.config.sep_token_id,
+                pad_token_id=self.config.pad_token_id,
+                cls_token_id=self.config.cls_token_id,
             )
+
+        if query_mask is None and query_ids is not None:
+            query_mask = torch.ones_like(query_ids, dtype=torch.long)
+        if doc_mask is None and doc_ids is not None:
+            doc_mask = torch.ones_like(doc_ids, dtype=torch.long)
 
         attn_impl = getattr(self.config, "_attn_implementation", "sdpa")
         is_flash_impl = "flash" in str(attn_impl).lower()
         use_unpadded = (
             is_flash_impl
-            and query_ids.is_cuda
+            and (query_ids.is_cuda if query_ids is not None else False)
             and is_fa2_available()
             and _unpad_input is not None
         )
 
-        # 1. Query Bottom Layers
-        if use_unpadded:
-            q_embeds = self.model.embeddings(input_ids=query_ids)
-            (
-                q_unpadded,
-                cu_seqlens_q,
-                max_seqlen_q,
-                indices_q,
-                q_pos_ids,
-            ) = _unpad_input_with_posids(q_embeds, query_mask)
-            q_hidden, q_pos_emb_top = self._forward_bottom(
-                q_unpadded,
-                cu_seqlens=cu_seqlens_q,
-                max_seqlen=max_seqlen_q,
-                pos_ids=q_pos_ids,
-                **kwargs,
-            )
-        else:
-            if (
-                getattr(self.config, "_attn_implementation", "sdpa")
-                == "flash_attention_2"
-                and not query_ids.is_cuda
-            ):
-                logger.warning(
-                    "[MICE v2] Flash Attention 2 requested but inputs are not on CUDA. "
-                    "Falling back to standard 3D padded pipeline."
-                )
-            q_hidden, q_pos_emb_top = self._forward_bottom(
-                query_ids, mask=query_mask, **kwargs
-            )
-            cu_seqlens_q = max_seqlen_q = None
+        d_hidden_pre_gate = None
 
-        # 2. Document Bottom Layers (Bypassed if doc_hidden is given)
         if doc_hidden is not None:
+            # Path A: Pre-encoded document embeddings (from index / cache / encode_documents).
+            # 1. Query Bottom Layers
+            if use_unpadded:
+                q_embeds = self.model.embeddings(input_ids=query_ids)
+                (
+                    q_unpadded,
+                    cu_seqlens_q,
+                    max_seqlen_q,
+                    indices_q,
+                    q_pos_ids,
+                ) = _unpad_input_with_posids(q_embeds, query_mask)
+                q_hidden, q_pos_emb_top = self._forward_bottom(
+                    q_unpadded,
+                    cu_seqlens=cu_seqlens_q,
+                    max_seqlen=max_seqlen_q,
+                    pos_ids=q_pos_ids,
+                    **kwargs,
+                )
+            else:
+                if (
+                    getattr(self.config, "_attn_implementation", "sdpa")
+                    == "flash_attention_2"
+                    and not query_ids.is_cuda
+                ):
+                    logger.warning(
+                        "[MICE v2] Flash Attention 2 requested but inputs are not on CUDA. "
+                        "Falling back to standard 3D padded pipeline."
+                    )
+                q_hidden, q_pos_emb_top = self._forward_bottom(
+                    query_ids, mask=query_mask, **kwargs
+                )
+                cu_seqlens_q = max_seqlen_q = None
+
+            if not getattr(self.config, "use_upper_rope", True):
+                q_pos_emb_top = None
+
+            # 2. Document Representation Pipeline
             if doc_mask is None:
                 doc_mask = torch.ones(
                     (doc_hidden.shape[0], doc_hidden.shape[1]),
@@ -709,32 +1776,168 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
                 )
 
             if use_unpadded:
-                d_hidden, _, cu_seqlens_d, max_seqlen_d, _ = _unpad_input(
-                    doc_hidden, doc_mask
-                )
+                (
+                    d_hidden,
+                    cu_seqlens_d,
+                    max_seqlen_d,
+                    _,
+                    d_pos_ids,
+                ) = _unpad_input_with_posids(doc_hidden, doc_mask)
             else:
                 d_hidden = doc_hidden
                 cu_seqlens_d = max_seqlen_d = None
+                d_pos_ids = None
+
+            if self.doc_decompress is not None:
+                d_hidden = self.doc_decompress(d_hidden)
         else:
-            if use_unpadded:
-                d_embeds = self.model.embeddings(input_ids=doc_ids)
+            # Path B: Raw text token IDs (end-to-end training or standard inference without cache).
+            if getattr(self.config, "unified_bottom_pass", True):
                 (
-                    d_unpadded,
+                    q_hidden,
+                    d_hidden,
+                    cu_seqlens_q,
                     cu_seqlens_d,
+                    max_seqlen_q,
                     max_seqlen_d,
-                    indices_d,
+                    query_mask,
+                    doc_mask,
                     d_pos_ids,
-                ) = _unpad_input_with_posids(d_embeds, doc_mask)
-                d_hidden, _ = self._forward_bottom(
-                    d_unpadded,
-                    cu_seqlens=cu_seqlens_d,
-                    max_seqlen=max_seqlen_d,
-                    pos_ids=d_pos_ids,
+                    q_pos_emb_top,
+                ) = self._forward_bottom_unified(
+                    query_ids=query_ids,
+                    query_mask=query_mask,
+                    doc_ids=doc_ids,
+                    doc_mask=doc_mask,
+                    use_unpadded=use_unpadded,
                     **kwargs,
                 )
             else:
-                d_hidden, _ = self._forward_bottom(doc_ids, mask=doc_mask, **kwargs)
-                cu_seqlens_d = max_seqlen_d = None
+                # Legacy separate bottom passes
+                if use_unpadded:
+                    q_embeds = self.model.embeddings(input_ids=query_ids)
+                    (
+                        q_unpadded,
+                        cu_seqlens_q,
+                        max_seqlen_q,
+                        indices_q,
+                        q_pos_ids,
+                    ) = _unpad_input_with_posids(q_embeds, query_mask)
+                    q_hidden, q_pos_emb_top = self._forward_bottom(
+                        q_unpadded,
+                        cu_seqlens=cu_seqlens_q,
+                        max_seqlen=max_seqlen_q,
+                        pos_ids=q_pos_ids,
+                        **kwargs,
+                    )
+
+                    d_embeds = self.model.embeddings(input_ids=doc_ids)
+                    (
+                        d_unpadded,
+                        cu_seqlens_d,
+                        max_seqlen_d,
+                        indices_d,
+                        d_pos_ids,
+                    ) = _unpad_input_with_posids(d_embeds, doc_mask)
+                    d_hidden, _ = self._forward_bottom(
+                        d_unpadded,
+                        cu_seqlens=cu_seqlens_d,
+                        max_seqlen=max_seqlen_d,
+                        pos_ids=d_pos_ids,
+                        **kwargs,
+                    )
+                else:
+                    if (
+                        getattr(self.config, "_attn_implementation", "sdpa")
+                        == "flash_attention_2"
+                        and not query_ids.is_cuda
+                    ):
+                        logger.warning(
+                            "[MICE v2] Flash Attention 2 requested but inputs are not on CUDA. "
+                            "Falling back to standard 3D padded pipeline."
+                        )
+                    q_hidden, q_pos_emb_top = self._forward_bottom(
+                        query_ids, mask=query_mask, **kwargs
+                    )
+                    cu_seqlens_q = max_seqlen_q = None
+                    d_hidden, _ = self._forward_bottom(doc_ids, mask=doc_mask, **kwargs)
+                    cu_seqlens_d = max_seqlen_d = None
+                    d_pos_ids = None
+
+            if not getattr(self.config, "use_upper_rope", True):
+                q_pos_emb_top = None
+
+            # 2b. Full Document Post-Processing:
+            (
+                d_hidden,
+                doc_mask,
+                cu_seqlens_d,
+                max_seqlen_d,
+                d_pos_ids,
+                d_hidden_pre_gate,
+            ) = self._document_embed_post_process(
+                d_hidden,
+                doc_mask,
+                use_unpadded=use_unpadded,
+                cu_seqlens_d=cu_seqlens_d,
+                max_seqlen_d=max_seqlen_d,
+                d_pos_ids=d_pos_ids if use_unpadded else None,
+            )
+
+            # 2c. If bottleneck is active, decompress from storage dim d to interaction dim H_top.
+            if self.doc_decompress is not None:
+                d_hidden = self.doc_decompress(d_hidden)
+
+        # apply the projection for the query.
+        # document are done in the post processing.
+        if self.adapter is not None:
+            q_hidden = self.adapter(q_hidden)
+
+        rotary_for_top = (
+            self.top_rotary_emb
+            if self.top_rotary_emb is not None
+            else self.model.rotary_emb
+        )
+        if not self.config.use_cross_attn:
+            # When use_cross_attn is False (Concat-Self Attention mode):
+            # Concatenate [query, doc] into a single joint sequence [CLS] q [SEP] d [SEP]
+            #    and recompute RoPE embeddings across the entire concatenated sequence.
+            if use_unpadded:
+                (
+                    q_hidden,
+                    cu_seqlens_q,
+                    max_seqlen_q,
+                    pos_ids_joint,
+                ) = _concat_query_doc_unpadded(
+                    q_hidden, d_hidden, cu_seqlens_q, cu_seqlens_d
+                )
+                if getattr(self.config, "use_upper_rope", True):
+                    q_pos_emb_top = rotary_for_top(
+                        q_hidden, pos_ids_joint, layer_type="full_attention"
+                    )
+                else:
+                    q_pos_emb_top = None
+                # Set d_hidden to None: signals top_layer to skip cross-attention and run
+                # self-attention exclusively over the concatenated sequence in q_hidden.
+                d_hidden = None
+                cu_seqlens_d = None
+                max_seqlen_d = None
+            else:
+                q_hidden, query_mask = _concat_query_doc_padded(
+                    q_hidden, d_hidden, query_mask, doc_mask
+                )
+                joint_position_ids = torch.arange(
+                    q_hidden.shape[1], device=q_hidden.device
+                ).unsqueeze(0)
+                if getattr(self.config, "use_upper_rope", True):
+                    q_pos_emb_top = rotary_for_top(
+                        q_hidden, joint_position_ids, layer_type="full_attention"
+                    )
+                else:
+                    q_pos_emb_top = None
+                # Set d_hidden to None to skip cross-attention in top_layer
+                d_hidden = None
+                doc_mask = None
 
         if use_unpadded:
             num_top = len(self.top_layers)
@@ -750,7 +1953,6 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
                     max_seqlen_d=max_seqlen_d,
                     **kwargs,
                 )
-            cls_hidden = q_hidden.squeeze(0)
         else:
             q_attn_mask = None
             q_sw_attn_mask = None
@@ -779,9 +1981,15 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
                     q_position_embeddings=q_pos_emb_top,
                     is_last_layer=(i == num_top - 1),
                 )
-            cls_hidden = q_hidden[:, 0]
 
-        logits = self.classifier(cls_hidden)
+        if use_unpadded:
+            cls_hidden = q_hidden.squeeze(0)  # Shape: [batch_size, D]
+        else:
+            cls_hidden = q_hidden[:, 0]  # Shape: [batch_size, D]
+
+        features = {"sentence_embedding": cls_hidden}
+        output_features = self.output_modules(features)
+        logits = output_features["scores"]
 
         loss = None
         if labels is not None:
@@ -798,9 +2006,10 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
             output = (logits,)
             return ((loss,) + output) if loss is not None else output
 
-        return SequenceClassifierOutput(
+        return ModernBertMiceOutput(
             loss=loss,
             logits=logits,
+            doc_hidden=d_hidden_pre_gate,
         )
 
 
@@ -810,8 +2019,13 @@ AutoModelForSequenceClassification.register(
     ModernBertMiceConfig, ModernBertMiceForSequenceClassification
 )
 
-ModernBertMiceConfig.register_for_auto_class("AutoConfig")
-ModernBertMiceForSequenceClassification.register_for_auto_class("AutoModel")
-ModernBertMiceForSequenceClassification.register_for_auto_class(
-    "AutoModelForSequenceClassification"
-)
+try:
+    ModernBertMiceConfig.register_for_auto_class("AutoConfig")
+    ModernBertMiceForSequenceClassification.register_for_auto_class("AutoModel")
+    ModernBertMiceForSequenceClassification.register_for_auto_class(
+        "AutoModelForSequenceClassification"
+    )
+except AttributeError:
+    # When transformers is mocked in pre_experiment during experiment orchestration,
+    # base classes are replaced with _FakeBaseClass which lacks register_for_auto_class
+    pass
