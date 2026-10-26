@@ -7,7 +7,6 @@ Without token utility prediction/gating (pure contextualized compressed Cross-En
 import copy
 from dataclasses import dataclass
 import logging
-import math
 from collections import OrderedDict
 from typing import Any, List, Optional, Tuple, Union
 import torch
