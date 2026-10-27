@@ -11,11 +11,12 @@ retriever: naver/splade-v3-distilbert
 
 scorer_type: stCrossEncoder
 scorer_id:
-  - VictorMorand/Mice-P-130m
-  - VictorMorand/Mice-P-61m
+  # - xpmir/Mice-P-130m
+  - xpmir/Mice-P-61m
 
 evaluation:
   #just for debugging
   in_domain: false
   beir13: false
-  beir13_decontaminated: true
+  beir13_decontaminated: false
+  lotte_search: true

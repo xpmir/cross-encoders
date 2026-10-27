@@ -114,8 +114,8 @@ class MiceV2_FineTuning(CE_FineTuning):
     normalize_doc_embeds: GridSearch[bool] = False
     """Whether to L2-normalize document hidden states before utility prediction and upper interaction layers"""
 
-    phase2_max_epochs: GridSearch[int] = 3
-    """Number of training epochs for Phase 2 top layer fine-tuning"""
+    phase2_max_epochs: GridSearch[int] = 100
+    """Number of training epochs for Phase 2 top layer fine-tuning (subtracted from learner.optimization.max_epochs: total epochs overall)"""
 
     freeze_bottom_layers: GridSearch[bool] = True
     """Whether to freeze bottom contextualization layers during Phase 2 training (utility predictor is always frozen)"""
@@ -368,7 +368,7 @@ def get_name_from_tags(model_tags: dict, cfg: MiceV2_FineTuning) -> str:
 
 def TrainEvaluateMiceV2(
     helper: LearningExperimentHelper,
-    cfg: CE_FineTuning,
+    cfg: MiceV2_FineTuning,
     get_model_name_fn: Callable,
 ) -> PaperResults:
     """Generic training and evaluation experiment for late interaction models."""
@@ -585,15 +585,23 @@ def TrainEvaluateMiceV2(
                 retriever_tag,
             )
 
-            optimizers = cfg.learner.optimization.optimizer
             if cfg.phase2_training:
-                total_epochs = (
-                    cfg.learner.optimization.max_epochs + cfg.phase2_max_epochs
-                )
+                if cfg.learner.optimization.max_epochs <= cfg.phase2_max_epochs:
+                    raise ValueError(
+                        f"When phase2_training=True, total epochs "
+                        f"(cfg.learner.optimization.max_epochs={cfg.learner.optimization.max_epochs}) "
+                        f"must be strictly greater than phase2_max_epochs={cfg.phase2_max_epochs}. "
+                        f"Phase 1 epochs would be {cfg.learner.optimization.max_epochs - cfg.phase2_max_epochs}."
+                    )
+                total_epochs = cfg.learner.optimization.max_epochs
+                learner_total_epochs = total_epochs - cfg.phase2_max_epochs
                 total_steps = total_epochs * cfg.learner.optimization.steps_per_epoch
                 optimizers = cfg.learner.optimization.get_optimizers_with_total_steps(
                     total_steps
                 )
+            else:
+                learner_total_epochs = cfg.learner.optimization.max_epochs
+                optimizers = cfg.learner.optimization.optimizer
 
             # The learner trains the model
             learner = Learner.C(
@@ -604,7 +612,7 @@ def TrainEvaluateMiceV2(
                 # Optimization settings
                 steps_per_epoch=cfg.learner.optimization.steps_per_epoch,
                 optimizers=optimizers,
-                max_epochs=cfg.learner.optimization.max_epochs,
+                max_epochs=learner_total_epochs,
                 checkpoint_interval=cfg.learner.checkpoint_interval,
                 # The listeners (here, for validation)
                 listeners=stop_tags(validations),  # don't grab tags for validation
@@ -628,12 +636,10 @@ def TrainEvaluateMiceV2(
                 helper.tensorboard_service.add(learner, learner.logpath)
 
             if cfg.phase2_training:
-                total_epochs = (
-                    cfg.learner.optimization.max_epochs + cfg.phase2_max_epochs
-                )
-
+                # Phase 2: (Optional) Hard Pruning Fine-Tuning
                 logging.info(
-                    f"[Phase 2] Launching Hard Pruning Fine-Tuning (threshold={cfg.hard_prune_threshold}, max_epochs={cfg.phase2_max_epochs}, total_epochs={total_epochs})"
+                    f"[Phase 2] Launching Phase 2 (Hard Pruning Fine-Tuning, threshold={cfg.hard_prune_threshold}, "
+                    f"phase1_epochs={learner_total_epochs}, phase2_epochs={cfg.phase2_max_epochs}, total_epochs={total_epochs})"
                 )
                 # Build the Phase 2 model for hard pruning fine-tuning
                 model_phase2, _ = build_mice_v2(cfg, phase_2=True)
