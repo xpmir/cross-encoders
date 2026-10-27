@@ -437,8 +437,56 @@ class InitMiceFromSlideOn(LightweightTask):
                         model.bottleneck.compress.b_pre.data.copy_(b_dec)
                     if getattr(model.bottleneck.decompress, "b_dec", None) is not None:
                         model.bottleneck.decompress.b_dec.data.copy_(b_dec)
+                w_dec = None
                 if "head.W_dec" in all_keys:
                     w_dec = f.get_tensor("head.W_dec")  # (32768, 768)
+                else:
+                    sae_path = None
+                    try:
+                        cfg_path = Path(source_path) / "config.json"
+                        if cfg_path.is_file():
+                            with open(cfg_path) as cf:
+                                sae_path = json.load(cf).get("sae_path")
+                        else:
+                            cfg_file = hf_hub_download(
+                                self.slideon_source,
+                                "config.json",
+                                local_files_only=is_local_files_only(),
+                            )
+                            with open(cfg_file) as cf:
+                                sae_path = json.load(cf).get("sae_path")
+                    except Exception as e:
+                        logger.debug(
+                            f"[InitMiceFromSlideOn] Could not read sae_path from config: {e}"
+                        )
+
+                    if sae_path:
+                        try:
+                            logger.info(
+                                f"[InitMiceFromSlideOn] Loading SAE decoder weights from sae_path '{sae_path}'"
+                            )
+                            sae_file = hf_hub_download(
+                                sae_path,
+                                "model.safetensors",
+                                local_files_only=is_local_files_only(),
+                            )
+                            with safetensors.torch.safe_open(
+                                sae_file, framework="pt"
+                            ) as sae_f:
+                                if "head.W_dec" in sae_f.keys():
+                                    w_dec = sae_f.get_tensor("head.W_dec")
+                        except Exception as e:
+                            logger.warning(
+                                f"[InitMiceFromSlideOn] Failed loading W_dec from sae_path '{sae_path}': {e}"
+                            )
+
+                    if w_dec is None and "head.W_enc" in all_keys:
+                        logger.info(
+                            "[InitMiceFromSlideOn] W_dec not found; using tied transpose of W_enc as decoder codebook."
+                        )
+                        w_dec = w_enc.t().contiguous()
+
+                if w_dec is not None:
                     if hasattr(model.bottleneck.decompress, "codebook"):
                         model.bottleneck.decompress.codebook.weight.data.copy_(w_dec)
                     elif hasattr(model.bottleneck.decompress, "W_dec_T"):

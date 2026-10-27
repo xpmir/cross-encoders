@@ -83,31 +83,31 @@ def parse_args():
     parser.add_argument(
         "--n_samples",
         type=int,
-        default=50,
-        help="Number of document samples to evaluate (default: 50 for quick MPS test, 200 for full)",
+        default=20,
+        help="Number of document samples to evaluate (default: 20 for quick RAM-friendly test, 200 for full)",
     )
     parser.add_argument(
         "--batch_size",
         type=int,
-        default=4,
-        help="Batch size for model inference (default: 4 for MPS, 32 for H100)",
+        default=2,
+        help="Batch size for model inference (default: 2 for low RAM, 32 for H100)",
     )
     parser.add_argument(
         "--max_length",
         type=int,
-        default=256,
-        help="Max sequence length for tokenization (default: 256 for MPS, 512 for H100)",
+        default=128,
+        help="Max sequence length for tokenization (default: 128 for low RAM, 512 for H100)",
     )
     parser.add_argument(
         "--token_chunk_size",
         type=int,
-        default=512,
-        help="Token chunk size for SAE projection/reconstruction to cap peak memory (default: 512)",
+        default=256,
+        help="Token chunk size for SAE projection/reconstruction to cap peak memory (default: 256)",
     )
     parser.add_argument(
         "--k_values",
         type=str,
-        default="8,16,32,64,128,256,512",
+        default="8,16,32,64,128",
         help="Comma-separated list of k values to test",
     )
     parser.add_argument(
@@ -308,10 +308,34 @@ def evaluate_reconstruction_slideon(
         f"Evaluating SlideOn-SAE (22 layers) across k={k_values} (chunk_size={token_chunk_size})..."
     )
     head = slideon_model.head
-    w_dec = head.W_dec.to(device)  # (32768, 768)
     b_dec = head.b_dec.to(device)  # (768,)
     w_enc = head.W_enc.to(device)  # (768, 32768)
     b_enc = head.b_enc.to(device)  # (32768,)
+
+    if hasattr(head, "W_dec") and head.W_dec is not None:
+        w_dec = head.W_dec.to(device)  # (32768, 768)
+    else:
+        sae_path = getattr(slideon_model.config, "sae_path", None)
+        w_dec = None
+        if sae_path:
+            logger.info(f"Loading W_dec from sae_path '{sae_path}'...")
+            try:
+                from huggingface_hub import hf_hub_download
+                import safetensors.torch
+                sae_file = hf_hub_download(
+                    sae_path,
+                    "model.safetensors",
+                    local_files_only=is_local_files_only(),
+                )
+                with safetensors.torch.safe_open(sae_file, framework="pt") as f:
+                    if "head.W_dec" in f.keys():
+                        w_dec = f.get_tensor("head.W_dec").to(device)
+            except Exception as e:
+                logger.warning(f"Could not load W_dec from sae_path '{sae_path}': {e}")
+
+        if w_dec is None:
+            logger.info("Using tied W_enc.t() as decoder codebook...")
+            w_dec = w_enc.t().contiguous()
 
     k_stats = {
         k: {
