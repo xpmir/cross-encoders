@@ -1,6 +1,7 @@
 """Utility functions for training and result processing."""
 
 import logging
+import os
 import shutil
 import json
 from typing import Callable, Optional, Any, Dict, Tuple, List
@@ -1549,3 +1550,34 @@ def validate_and_align_config(
                 tags["from_run_id"] = run_id
             if hasattr(xp_config, "from_run_id") and run_id:
                 xp_config.from_run_id = run_id
+
+
+def is_rank_zero() -> bool:
+    """Returns True if this is global rank 0 or running in a single-process environment."""
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        return torch.distributed.get_rank() == 0
+
+    for env_var in ("RANK", "LOCAL_RANK", "SLURM_PROCID"):
+        val = os.environ.get(env_var)
+        if val is not None:
+            try:
+                return int(val) == 0
+            except ValueError:
+                pass
+    return True
+
+
+def get_rank(fabric=None) -> int:
+    """Returns global rank integer (0 if single-process or uninitialized)."""
+    if fabric is not None and getattr(fabric, "global_rank", None) is not None:
+        return int(fabric.global_rank)
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        return int(torch.distributed.get_rank())
+    for env_var in ("RANK", "LOCAL_RANK", "SLURM_PROCID"):
+        val = os.environ.get(env_var)
+        if val is not None:
+            try:
+                return int(val)
+            except ValueError:
+                pass
+    return 0
