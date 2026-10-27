@@ -745,11 +745,14 @@ class TopKSAEEncoder(nn.Module):
         if self.b_pre is not None:
             nn.init.zeros_(self.b_pre)
 
-    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self, x: torch.Tensor, k: Optional[int] = None
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         if self.b_pre is not None:
             x = x - self.b_pre
         pre_acts = torch.relu(self.W_enc(x))  # (..., num_features)
-        top_mags, top_indices = torch.topk(pre_acts, k=self.k, dim=-1, sorted=False)
+        eff_k = k if k is not None else self.k
+        top_mags, top_indices = torch.topk(pre_acts, k=eff_k, dim=-1, sorted=False)
         return top_indices, top_mags
 
 
@@ -876,7 +879,7 @@ class BaseDocumentBottleneck(nn.Module):
         """Token embedding dimension when serialized / stored in index (e.g. PLAID)."""
         raise NotImplementedError
 
-    def encode(self, h: torch.Tensor) -> Any:
+    def encode(self, h: torch.Tensor, **kwargs) -> Any:
         """Compress contextualized document embeddings prior to caching/storage."""
         raise NotImplementedError
 
@@ -974,8 +977,10 @@ class SparseTopKSAEDocumentBottleneck(BaseDocumentBottleneck):
     def storage_dim(self) -> int:
         return 2 * self.k
 
-    def encode(self, h: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        return self.compress(h)
+    def encode(
+        self, h: torch.Tensor, k: Optional[int] = None
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return self.compress(h, k=k)
 
     def decode(
         self, compressed: Union[Tuple[torch.Tensor, torch.Tensor], torch.Tensor]
