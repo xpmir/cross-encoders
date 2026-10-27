@@ -846,6 +846,156 @@ def get_rank(fabric=None) -> int:
     return 0
 
 
+def is_slideon_checkpoint(source: Optional[str]) -> bool:
+    """Check if source refers to a SlideOn SAE checkpoint."""
+    if not source:
+        return False
+    source_str = str(source).lower()
+    if "slideon" in source_str:
+        return True
+    try:
+        from huggingface_hub import hf_hub_download
+        import json
+
+        source_p = Path(str(source)).expanduser()
+        if source_p.is_file() and source_p.name == "config.json":
+            cfg_path = str(source_p)
+        elif source_p.is_dir() and (source_p / "config.json").is_file():
+            cfg_path = str(source_p / "config.json")
+        else:
+            cfg_path = hf_hub_download(str(source), "config.json")
+        with open(cfg_path) as f:
+            cfg = json.load(f)
+            return cfg.get("model_type") == "slideon" or "head_config" in cfg
+    except Exception:
+        return False
+
+
+class InitMiceFromSlideOn(LightweightTask):
+    """Initializes ModernBertMiceScorer backbone and SAE bottleneck from SlideOn-SAE."""
+
+    scorer: Param["ModernBertMiceScorer"]
+    slideon_source: Param[str] = "lightonai/SlideOn-SAE"
+    freeze_bottom_layers: Param[bool] = field(default=False, ignore_default=True)
+    freeze_top_layers: Param[bool] = field(default=False, ignore_default=True)
+    freeze_sae: Param[bool] = field(default=False, ignore_default=True)
+
+    def execute(self):
+        from huggingface_hub import hf_hub_download
+        import safetensors.torch
+
+        scorer = self.scorer
+        scorer.initialize()
+        model = scorer.hf_model
+
+        source_path = Path(self.slideon_source).expanduser()
+        if source_path.is_file():
+            weights_path = str(source_path)
+        elif source_path.is_dir() and (source_path / "model.safetensors").is_file():
+            weights_path = str(source_path / "model.safetensors")
+        else:
+            weights_path = hf_hub_download(self.slideon_source, "model.safetensors")
+
+        logger.info(
+            f"[InitMiceFromSlideOn] Loading SlideOn weights from {weights_path}"
+        )
+        with safetensors.torch.safe_open(weights_path, framework="pt") as f:
+            all_keys = set(f.keys())
+
+            # 1. Embeddings
+            for key in ["tok_embeddings.weight", "norm.weight"]:
+                backbone_key = f"backbone.embeddings.{key}"
+                if backbone_key in all_keys:
+                    model.model.embeddings.state_dict()[key].copy_(
+                        f.get_tensor(backbone_key)
+                    )
+
+            # 2. Bottom contextualization layers
+            n_ctx = model.config.n_contextualization_layers
+            for i in range(n_ctx):
+                layer = model.model.layers[i]
+                for p_name, param in layer.named_parameters():
+                    b_key = f"backbone.layers.{i}.{p_name}"
+                    if b_key in all_keys:
+                        param.data.copy_(f.get_tensor(b_key))
+
+            # 3. Top interaction layers
+            num_top = len(model.top_layers)
+            for idx in range(num_top):
+                src_i = n_ctx + idx
+                top_layer = model.top_layers[idx]
+                for p_name, param in top_layer.self_attn.named_parameters():
+                    b_key = f"backbone.layers.{src_i}.attn.{p_name}"
+                    if b_key in all_keys:
+                        param.data.copy_(f.get_tensor(b_key))
+                for p_name, param in top_layer.mlp.named_parameters():
+                    b_key = f"backbone.layers.{src_i}.mlp.{p_name}"
+                    if b_key in all_keys:
+                        param.data.copy_(f.get_tensor(b_key))
+                for p_name, param in top_layer.self_attn_norm.named_parameters():
+                    b_key = f"backbone.layers.{src_i}.attn_norm.{p_name}"
+                    if b_key in all_keys:
+                        param.data.copy_(f.get_tensor(b_key))
+                for p_name, param in top_layer.mlp_norm.named_parameters():
+                    b_key = f"backbone.layers.{src_i}.mlp_norm.{p_name}"
+                    if b_key in all_keys:
+                        param.data.copy_(f.get_tensor(b_key))
+                if top_layer.cross_attn is not None:
+                    wqkv_key = f"backbone.layers.{src_i}.attn.Wqkv.weight"
+                    if wqkv_key in all_keys:
+                        top_layer.cross_attn.Wqkv.weight.data.copy_(
+                            f.get_tensor(wqkv_key)
+                        )
+                    wo_key = f"backbone.layers.{src_i}.attn.Wo.weight"
+                    if wo_key in all_keys:
+                        top_layer.cross_attn.Wo.weight.data.copy_(f.get_tensor(wo_key))
+                    if (
+                        hasattr(top_layer, "cross_attn_norm")
+                        and top_layer.cross_attn_norm is not None
+                    ):
+                        for (
+                            p_name,
+                            param,
+                        ) in top_layer.cross_attn_norm.named_parameters():
+                            b_key = f"backbone.layers.{src_i}.attn_norm.{p_name}"
+                            if b_key in all_keys:
+                                param.data.copy_(f.get_tensor(b_key))
+
+            # 4. SAE Head weights -> bottleneck.compress & bottleneck.decompress
+            if model.bottleneck is not None:
+                if "head.W_enc" in all_keys:
+                    w_enc = f.get_tensor("head.W_enc")  # (768, 32768)
+                    model.bottleneck.compress.W_enc.weight.data.copy_(
+                        w_enc.t().contiguous()
+                    )
+                if "head.b_enc" in all_keys:
+                    b_enc = f.get_tensor("head.b_enc")  # (32768,)
+                    model.bottleneck.compress.W_enc.bias.data.copy_(b_enc)
+                if "head.b_dec" in all_keys:
+                    b_dec = f.get_tensor("head.b_dec")  # (768,)
+                    if getattr(model.bottleneck.compress, "b_pre", None) is not None:
+                        model.bottleneck.compress.b_pre.data.copy_(b_dec)
+                    if getattr(model.bottleneck.decompress, "b_dec", None) is not None:
+                        model.bottleneck.decompress.b_dec.data.copy_(b_dec)
+                if "head.W_dec" in all_keys:
+                    w_dec = f.get_tensor("head.W_dec")  # (32768, 768)
+                    if hasattr(model.bottleneck.decompress, "codebook"):
+                        model.bottleneck.decompress.codebook.weight.data.copy_(w_dec)
+                    elif hasattr(model.bottleneck.decompress, "W_dec_T"):
+                        model.bottleneck.decompress.W_dec_T.data.copy_(
+                            w_dec.t().contiguous()
+                        )
+
+        # 5. Apply layer freezing flags
+        if self.freeze_bottom_layers:
+            scorer.freeze_bottom_layers()
+        if self.freeze_top_layers:
+            scorer.freeze_top_layers()
+        if self.freeze_sae and model.bottleneck is not None:
+            for p in model.bottleneck.parameters():
+                p.requires_grad = False
+
+
 class InitMICEV2FromCheckpoint(LightweightTask):
     """Initializes MICE V2 model from a trained Mice checkpoint path/loader, offers various other options e.g freezing bottom layers & utility predictor."""
 
@@ -1365,6 +1515,27 @@ class ModernBertMiceScorer(AbstractModuleScorer):
     doc_bottleneck_dim: Param[Optional[int]] = field(default=None, ignore_default=True)
     """Bottleneck dimension for document token embeddings (d). If set, compresses document embeddings to d dimensions before storage/cross-attention."""
 
+    doc_sae_features: Param[Optional[int]] = field(default=None, ignore_default=True)
+    """Number of dictionary features (M) for document Sparse Autoencoder bottleneck."""
+
+    doc_sae_k: Param[Optional[int]] = field(default=None, ignore_default=True)
+    """Top-k active features per document token in Sparse Autoencoder bottleneck."""
+
+    doc_sae_use_pre_bias: Param[bool] = field(default=True, ignore_default=True)
+    """Whether to use pre-centering bias in SAE encoder (tied with decoder bias)."""
+
+    doc_sae_backend: Param[str] = field(default="native", ignore_default=True)
+    """Decoder backend for SAE bottleneck: 'native' (EmbeddingBag) or 'sparsify' (Triton)."""
+
+    doc_sae_aux_loss_weight: Param[float] = field(default=0.0, ignore_default=True)
+    """Weight of auxiliary token reconstruction MSE loss during training."""
+
+    doc_sae_normalize_codebook: Param[bool] = field(default=True, ignore_default=True)
+    """Whether to enforce unit L2 norm on SAE dictionary vectors."""
+
+    doc_norm_mode: Param[str] = field(default="mean_l2", ignore_default=True)
+    """Document embedding normalization mode: 'mean_l2' (center then L2) or 'l2' (pure L2)."""
+
     _version: Constant[str] = "2.0.2"
 
     hf_model: nn.Module
@@ -1441,6 +1612,13 @@ class ModernBertMiceScorer(AbstractModuleScorer):
                 "compress_dim",
                 "compress_init_option",
                 "doc_bottleneck_dim",
+                "doc_sae_features",
+                "doc_sae_k",
+                "doc_sae_use_pre_bias",
+                "doc_sae_backend",
+                "doc_sae_aux_loss_weight",
+                "doc_sae_normalize_codebook",
+                "doc_norm_mode",
                 "use_cross_attn",
                 "head_type",
             ]
@@ -1517,6 +1695,13 @@ class ModernBertMiceScorer(AbstractModuleScorer):
                 compress_dim=self.compress_dim,
                 compress_init_option=self.compress_init_option,
                 doc_bottleneck_dim=self.doc_bottleneck_dim,
+                doc_sae_features=self.doc_sae_features,
+                doc_sae_k=self.doc_sae_k,
+                doc_sae_use_pre_bias=self.doc_sae_use_pre_bias,
+                doc_sae_backend=self.doc_sae_backend,
+                doc_sae_aux_loss_weight=self.doc_sae_aux_loss_weight,
+                doc_sae_normalize_codebook=self.doc_sae_normalize_codebook,
+                doc_norm_mode=self.doc_norm_mode,
                 use_cross_attn=self.use_cross_attn,
                 head_type=self.head_type,
                 **config_kwargs,
@@ -1576,6 +1761,9 @@ class ModernBertMiceScorer(AbstractModuleScorer):
     @property
     def dimension(self) -> int:
         """Token embedding dimension of bottom contextualization layers."""
+        bottleneck = getattr(self.hf_model, "bottleneck", None)
+        if bottleneck is not None:
+            return bottleneck.storage_dim
         doc_bot_dim = getattr(self.hf_model.config, "doc_bottleneck_dim", None)
         if doc_bot_dim is not None and doc_bot_dim > 0:
             return doc_bot_dim
@@ -1601,6 +1789,9 @@ class ModernBertMiceScorer(AbstractModuleScorer):
         if tokenized.ids.device != self.device:
             tokenized = tokenized.to(self.device)
         encoded, doc_mask = self.encode_documents(tokenized.ids, tokenized.mask)
+        bottleneck = getattr(self.hf_model, "bottleneck", None)
+        if bottleneck is not None:
+            encoded = bottleneck.pack(encoded)
         # Apply pruning mask if hard_pruning / utility gating is enabled and shapes differ
         if doc_mask is not None and doc_mask.shape[1] != encoded.shape[1]:
             mask = doc_mask.bool()
@@ -2169,6 +2360,7 @@ class ModernBertMiceScorer(AbstractModuleScorer):
                     "utility_predictor",
                     "doc_compress",
                     "doc_decompress",
+                    "bottleneck",
                 ]
                 if ignore_top:
                     ignored_prefixes.extend(
@@ -2219,6 +2411,9 @@ class MiceV2DocumentEncoder(TextEncoderBase):
 
     @property
     def dimension(self):
+        bottleneck = getattr(self.model.hf_model, "bottleneck", None)
+        if bottleneck is not None:
+            return bottleneck.storage_dim
         doc_bot_dim = getattr(self.model.hf_model.config, "doc_bottleneck_dim", None)
         if doc_bot_dim is not None and doc_bot_dim > 0:
             return doc_bot_dim
@@ -2270,6 +2465,9 @@ class MiceV2DocumentEncoder(TextEncoderBase):
         if tokenized.ids.device != self.model.device:
             tokenized = tokenized.to(self.model.device)
         encoded, doc_mask = self.model.encode_documents(tokenized.ids, tokenized.mask)
+        bottleneck = getattr(self.model.hf_model, "bottleneck", None)
+        if bottleneck is not None:
+            encoded = bottleneck.pack(encoded)
         # Hard pruning shortens encoded's sequence dimension, so the mask returned
         # downstream must reflect the post-pruning mask, not the original tokenizer mask.
         # NOTE: can't use `tokenized._replace(mask=...)` here -- TokenizedTexts overrides
@@ -2324,6 +2522,13 @@ def mice_v2_scorer(
     compress_dim: float = 1.0,
     compress_init_option: str = "seed",
     doc_bottleneck_dim: Optional[int] = None,
+    doc_sae_features: Optional[int] = None,
+    doc_sae_k: Optional[int] = None,
+    doc_sae_use_pre_bias: bool = True,
+    doc_sae_backend: str = "native",
+    doc_sae_aux_loss_weight: float = 0.0,
+    doc_sae_normalize_codebook: bool = True,
+    doc_norm_mode: str = "mean_l2",
     use_cross_attn: bool = True,
     head_type: str = "linear",
     max_query_length: Optional[int] = None,
@@ -2352,6 +2557,14 @@ def mice_v2_scorer(
 
     if hard_pruning is None:
         hard_pruning = True if use_hard_concrete else False
+
+    is_slideon = is_slideon_checkpoint(hf_id)
+    if is_slideon:
+        if doc_sae_features is None:
+            doc_sae_features = 32768
+        if doc_sae_k is None:
+            doc_sae_k = 32
+        doc_norm_mode = "l2"
 
     tokenizer = MICEQueryDocTokenizer.C(
         model_id=hf_id,
@@ -2387,13 +2600,27 @@ def mice_v2_scorer(
         compress_dim=compress_dim,
         compress_init_option=compress_init_option,
         doc_bottleneck_dim=doc_bottleneck_dim,
+        doc_sae_features=doc_sae_features,
+        doc_sae_k=doc_sae_k,
+        doc_sae_use_pre_bias=doc_sae_use_pre_bias,
+        doc_sae_backend=doc_sae_backend,
+        doc_sae_aux_loss_weight=doc_sae_aux_loss_weight,
+        doc_sae_normalize_codebook=doc_sae_normalize_codebook,
+        doc_norm_mode=doc_norm_mode,
         use_cross_attn=use_cross_attn,
         head_type=head_type,
     )
 
-    init_task = InitMICEV2ModernBERTFromHFID.C(
-        scorer=scorer,
-        freeze_bottom_layers=freeze_bottom_layers,
-    )
+    if is_slideon:
+        init_task = InitMiceFromSlideOn.C(
+            scorer=scorer,
+            slideon_source=hf_id,
+            freeze_bottom_layers=freeze_bottom_layers,
+        )
+    else:
+        init_task = InitMICEV2ModernBERTFromHFID.C(
+            scorer=scorer,
+            freeze_bottom_layers=freeze_bottom_layers,
+        )
 
     return scorer, [init_task]
