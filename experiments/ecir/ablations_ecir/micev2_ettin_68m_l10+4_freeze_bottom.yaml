@@ -52,5 +52,5 @@ temp_end: 0.1
 
 grid_search:
     config_dicts:
-        - {lambda_reg: 0.1, temp_end: 0.1, freeze_bottom_layers: true}
-        - {lambda_reg: 0.1, temp_end: 0.1, freeze_bottom_layers: false}
+        - {lambda_reg: 0.1, temp_end: 0.1, freeze_bottom_layers_phase2: true}
+        - {lambda_reg: 0.1, temp_end: 0.1, freeze_bottom_layers_phase2: false}

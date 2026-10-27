@@ -644,14 +644,14 @@ def test_get_name_from_tags_freeze_top():
     cfg = MiceV2_FineTuning()
     cfg.base = "jhu-clsp/ettin-encoder-17m"
     cfg.n_contextualization_layers = 10
-    cfg.freeze_bottom_layers_phase1 = True
+    cfg.freeze_bottom_layers = True
     cfg.freeze_top_layers = True
     cfg.doc_bottleneck_dim = 512
 
     model_tags = {
         "base": cfg.base,
         "n_contextualization_layers": 10,
-        "freeze_bottom_layers_phase1": True,
+        "freeze_bottom_layers": True,
         "freeze_top_layers": True,
         "doc_bottleneck_dim": 512,
     }
@@ -660,6 +660,36 @@ def test_get_name_from_tags_freeze_top():
     assert "-freezebottom" in name
     assert "-freezetop" in name
     assert "-dbot512" in name
+
+
+def test_build_mice_v2_freeze_bottom_phases():
+    """Verify build_mice_v2 selects freeze_bottom_layers for phase 1 and freeze_bottom_layers_phase2 for phase 2."""
+    from MICE.experiments.micev2_training import MiceV2_FineTuning, build_mice_v2
+
+    cfg = MiceV2_FineTuning()
+    cfg.base = "hf-internal-testing/tiny-random-ModernBertModel"
+    cfg.n_contextualization_layers = 1
+    cfg.freeze_bottom_layers = False
+    cfg.freeze_bottom_layers_phase2 = True
+
+    # Phase 1: freeze_bottom should be False
+    scorer_p1, init_tasks_p1 = build_mice_v2(cfg, phase_2=False)
+    assert init_tasks_p1[0].freeze_bottom_layers is False
+
+    # Phase 1 with freeze_bottom_layers=True
+    cfg.freeze_bottom_layers = True
+    scorer_p1_frozen, init_tasks_p1_frozen = build_mice_v2(cfg, phase_2=False)
+    assert init_tasks_p1_frozen[0].freeze_bottom_layers is True
+
+    # Phase 2: freeze_bottom should follow freeze_bottom_layers_phase2
+    cfg.freeze_bottom_layers = False
+    cfg.freeze_bottom_layers_phase2 = True
+    scorer_p2, init_tasks_p2 = build_mice_v2(cfg, phase_2=True)
+    assert init_tasks_p2[0].freeze_bottom_layers is True
+
+    cfg.freeze_bottom_layers_phase2 = False
+    scorer_p2_unfrozen, init_tasks_p2_unfrozen = build_mice_v2(cfg, phase_2=True)
+    assert init_tasks_p2_unfrozen[0].freeze_bottom_layers is False
 
 
 def test_parse_experiment_ref(monkeypatch, tmp_path):

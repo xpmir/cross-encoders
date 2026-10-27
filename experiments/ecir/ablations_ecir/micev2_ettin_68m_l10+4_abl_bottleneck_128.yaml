@@ -34,6 +34,6 @@ doc_bottleneck_dim: 128
 
 grid_search:
     config_dicts:
-        - {freeze_top_layers: true, freeze_bottom_layers_phase1: true}
-        - {freeze_top_layers: false, freeze_bottom_layers_phase1: true}
-        - {freeze_top_layers: false, freeze_bottom_layers_phase1: false}
+        - {freeze_top_layers: true, freeze_bottom_layers: true}
+        - {freeze_top_layers: false, freeze_bottom_layers: true}
+        - {freeze_top_layers: false, freeze_bottom_layers: false}

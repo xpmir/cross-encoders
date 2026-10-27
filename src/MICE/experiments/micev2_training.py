@@ -117,11 +117,11 @@ class MiceV2_FineTuning(CE_FineTuning):
     phase2_max_epochs: GridSearch[int] = 100
     """Number of training epochs for Phase 2 top layer fine-tuning (subtracted from learner.optimization.max_epochs: total epochs overall)"""
 
-    freeze_bottom_layers: GridSearch[bool] = True
-    """Whether to freeze bottom contextualization layers during Phase 2 training (utility predictor is always frozen)"""
+    freeze_bottom_layers: GridSearch[bool] = False
+    """Whether to freeze bottom contextualization layers during Phase 1 / single-phase training (embeddings and bottom layers frozen, leaving top layers, utility predictor, and head trainable)"""
 
-    freeze_bottom_layers_phase1: GridSearch[bool] = False
-    """Whether to freeze bottom contextualization layers during Phase 1 training (embeddings and bottom layers frozen, leaving top layers, utility predictor, and head trainable)"""
+    freeze_bottom_layers_phase2: GridSearch[bool] = True
+    """Whether to freeze bottom contextualization layers during Phase 2 training (utility predictor is always frozen)"""
 
     freeze_top_layers: GridSearch[bool] = False
     """Whether to freeze top interaction layers, adapter, rotary embeddings, and classification head (leaving bottleneck parameters trainable)"""
@@ -206,11 +206,8 @@ def build_mice_v2(
 
     attn_impl = cfg.attn_implementation or cfg.pref_attn_implementation
 
-    # TODO This is not clear
     freeze_bottom = (
-        cfg.freeze_bottom_layers
-        if (phase_2 or cfg.hard_pruning)
-        else cfg.freeze_bottom_layers_phase1
+        cfg.freeze_bottom_layers_phase2 if phase_2 else cfg.freeze_bottom_layers
     )
 
     kwargs = dict(
@@ -328,11 +325,11 @@ def get_name_from_tags(model_tags: dict, cfg: MiceV2_FineTuning) -> str:
     head_type = model_tags.get("head_type", getattr(cfg, "head_type", "linear"))
     head_suffix = f"-{head_type}" if head_type and head_type != "linear" else ""
 
-    freeze_bottom_phase1 = model_tags.get(
-        "freeze_bottom_layers_phase1",
-        getattr(cfg, "freeze_bottom_layers_phase1", False),
+    freeze_bottom = model_tags.get(
+        "freeze_bottom_layers",
+        getattr(cfg, "freeze_bottom_layers", False),
     )
-    freeze_bottom_suffix = "-freezebottom" if freeze_bottom_phase1 else ""
+    freeze_bottom_suffix = "-freezebottom" if freeze_bottom else ""
 
     freeze_top = model_tags.get(
         "freeze_top_layers",
@@ -672,7 +669,7 @@ def TrainEvaluateMiceV2(
                     checkpoint_loader=stop_tags(
                         outputs.learned_model
                     ),  # use outputs from phase 1 as init for phase 2
-                    freeze_bottom_layers=cfg.freeze_bottom_layers,
+                    freeze_bottom_layers=cfg.freeze_bottom_layers_phase2,
                     freeze_top_layers=cfg.freeze_top_layers,
                 )
 

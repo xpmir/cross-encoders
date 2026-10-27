@@ -12,7 +12,7 @@ pre_experiment: ""
 
 from_experiment: train_micev2_ettin68m_l10+4_v3
 doc_bottleneck_dim: 128
-freeze_bottom_layers_phase1: true
+freeze_bottom_layers: true
 freeze_top_layers: false
 
 learner:

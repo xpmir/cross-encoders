@@ -10,7 +10,7 @@ pre_experiment: ""
 
 from_experiment: train_micev2_ettin150m_l12+4_v3
 doc_bottleneck_dim: 128
-freeze_bottom_layers_phase1: true
+freeze_bottom_layers: true
 freeze_top_layers: false
 
 # This set of hyperparameters follows https://huggingface.co/blog/ettin-reranker

@@ -10,7 +10,7 @@ nb_repetitions: 1
 
 # Start ftom
 from_experiment: train_micev2_ettin150m_l12+4_v3
-freeze_bottom_layers_phase1: false
+freeze_bottom_layers: false
 freeze_top_layers: false
 
 learner:

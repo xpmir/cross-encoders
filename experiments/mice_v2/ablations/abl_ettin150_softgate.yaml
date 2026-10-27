@@ -23,11 +23,10 @@ utility_pred: true
 reg_target: u
 use_hard_concrete: false
 l2_reg: false
+# Phase 2 training settings
 phase2_training: true
 phase2_max_epochs: 1000
-
-eval_phase_1: false
-freeze_bottom_layers_phase1: false
+freeze_bottom_layers_phase2: true
 
 
 # Utility schedule - Best settings from xp_pareto_v1
@@ -42,14 +41,15 @@ grid_search:
         # Two phase soft gating tests
         - {lambda_reg: 0.5, gate_target: h, use_hard_concrete: false, utility_bias: 4.0}
         - {lambda_reg: 0.1, gate_target: h, use_hard_concrete: false, utility_bias: 3.0} # 2-phase soft gate h
-        - {lambda_reg: 0.1, gate_target: h, use_hard_concrete: false, utility_bias: 3.0} # 2-phase soft gate h
+        - {lambda_reg: 0.7, gate_target: h, use_hard_concrete: false, utility_bias: 3.0} # 2-phase soft gate h
 
 
 
 
 
-# Eval only on BEIR
+# Evaluation settings
 eval_sparsity: true
+eval_phase_1: false
 evaluation: #default = Minified tests
     eval_checkpoint: "last"
     all_datasets: false

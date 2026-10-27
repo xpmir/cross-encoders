@@ -23,8 +23,8 @@ evaluation: #default = Minified tests
 
 grid_search:
     config_dicts:
-        - {doc_bottleneck_dim: null, freeze_bottom_layers_phase1: true, freeze_top_layers: false}
-        - {doc_bottleneck_dim: 128, freeze_bottom_layers_phase1: true, freeze_top_layers: false}
-        - {doc_bottleneck_dim: 256, freeze_bottom_layers_phase1: true, freeze_top_layers: false}
-        - {doc_bottleneck_dim: 512, freeze_bottom_layers_phase1: true, freeze_top_layers: false}
-        - {doc_bottleneck_dim: 512, freeze_bottom_layers_phase1: true, freeze_top_layers: true}
+        - {doc_bottleneck_dim: null, freeze_bottom_layers: true, freeze_top_layers: false}
+        - {doc_bottleneck_dim: 128, freeze_bottom_layers: true, freeze_top_layers: false}
+        - {doc_bottleneck_dim: 256, freeze_bottom_layers: true, freeze_top_layers: false}
+        - {doc_bottleneck_dim: 512, freeze_bottom_layers: true, freeze_top_layers: false}
+        - {doc_bottleneck_dim: 512, freeze_bottom_layers: true, freeze_top_layers: true}
