@@ -173,8 +173,8 @@ class MiceV2_FineTuning(CE_FineTuning):
     doc_sae_features: GridSearch[Optional[int]] = None
     """Number of features / dictionary size for document Sparse Autoencoder (SAE) bottleneck (e.g. 32768). Mutually exclusive with doc_bottleneck_dim."""
 
-    doc_sae_k: GridSearch[int] = 32
-    """Top-k active features per document token in the SAE bottleneck."""
+    doc_sae_k: GridSearch[Optional[int]] = None
+    """Top-k active features per document token in the SAE bottleneck. Defaults to 32 when doc_sae_features is set."""
 
     doc_sae_use_pre_bias: GridSearch[bool] = True
     """Whether to use pre-encoder decoder bias centering in the SAE bottleneck."""
@@ -185,11 +185,11 @@ class MiceV2_FineTuning(CE_FineTuning):
     doc_sae_aux_loss_weight: GridSearch[float] = 0.0
     """Weight for auxiliary SAE reconstruction loss during fine-tuning (default: 0.0)."""
 
-    doc_sae_normalize_codebook: GridSearch[bool] = False
+    doc_sae_normalize_codebook: GridSearch[bool] = True
     """Whether to normalize SAE decoder codebook weights to unit norm after each optimizer step."""
 
-    doc_norm_mode: GridSearch[Optional[str]] = None
-    """Document embedding normalization mode: 'mean_l2' (LayerNorm-like centering + L2) or 'l2' (pure L2 norm, SlideOn). If None, inferred automatically."""
+    doc_norm_mode: GridSearch[str] = "mean_l2"
+    """Document embedding normalization mode: 'mean_l2' (LayerNorm-like centering + L2) or 'l2' (pure L2 norm, SlideOn)."""
 
     freeze_sae: GridSearch[bool] = False
     """Whether to freeze the SAE encoder and decoder weights (e.g. when evaluating or fine-tuning only interaction layers)."""
@@ -234,11 +234,16 @@ def build_mice_v2(
     # SlideOn defaults if loading from SlideOn
     doc_sae_features = cfg.doc_sae_features
     doc_norm_mode = cfg.doc_norm_mode
+    doc_sae_k = cfg.doc_sae_k
     if is_slideon_source is not None:
         if doc_sae_features is None and cfg.doc_bottleneck_dim is None:
             doc_sae_features = 32768
-        if doc_norm_mode is None:
+        if doc_norm_mode == "mean_l2" or doc_norm_mode is None:
             doc_norm_mode = "l2"
+        if doc_sae_k is None:
+            doc_sae_k = 32
+    elif doc_sae_features is not None and doc_sae_k is None:
+        doc_sae_k = 32
 
     default_max_len = get_default_max_len(cfg.base)
     if cfg.max_length and default_max_len > cfg.max_length:
@@ -275,7 +280,7 @@ def build_mice_v2(
         compress_init_option=cfg.compress_init_option,
         doc_bottleneck_dim=cfg.doc_bottleneck_dim,
         doc_sae_features=doc_sae_features,
-        doc_sae_k=cfg.doc_sae_k,
+        doc_sae_k=doc_sae_k,
         doc_sae_use_pre_bias=cfg.doc_sae_use_pre_bias,
         doc_sae_backend=cfg.doc_sae_backend,
         doc_sae_aux_loss_weight=cfg.doc_sae_aux_loss_weight,
