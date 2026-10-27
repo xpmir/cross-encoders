@@ -23,6 +23,7 @@ from MICE.modeling.mice_v2.modernbert_hf import (
 from MICE.modeling.mice_v2.modernbert_xpm import (
     mice_v2_scorer,
     ModernBertMiceScorer,
+    SaeConfig,
     InitMICEV2FromCheckpoint,
     InitMiceFromSlideOn,
     is_slideon_checkpoint,
@@ -416,8 +417,7 @@ def test_doc_bottleneck_slideon_weight_loading(tmp_path):
     scorer_cfg, _ = mice_v2_scorer(
         hf_id="jhu-clsp/ettin-encoder-17m",
         n_contextualization_layers=2,
-        doc_sae_features=M,
-        doc_sae_k=K,
+        sae_config=SaeConfig.C(features=M, k=K),
         doc_norm_mode="l2",
     )
 
@@ -456,8 +456,7 @@ def test_doc_bottleneck_sae_forward_parity():
     scorer_cfg, init_tasks = mice_v2_scorer(
         hf_id="jhu-clsp/ettin-encoder-17m",
         n_contextualization_layers=2,
-        doc_sae_features=M,
-        doc_sae_k=K,
+        sae_config=SaeConfig.C(features=M, k=K),
         doc_norm_mode="l2",
     )
     scorer = scorer_cfg.instance()
@@ -529,8 +528,7 @@ def test_doc_bottleneck_sae_persistence(tmp_path):
     scorer_cfg, init_tasks = mice_v2_scorer(
         hf_id="jhu-clsp/ettin-encoder-17m",
         n_contextualization_layers=2,
-        doc_sae_features=64,
-        doc_sae_k=8,
+        sae_config=SaeConfig.C(features=64, k=8),
         doc_norm_mode="l2",
     )
     scorer = scorer_cfg.instance()

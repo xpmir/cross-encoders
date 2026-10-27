@@ -36,7 +36,7 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoModel, AutoTokenizer
 
-from MICE.modeling.mice_v2.modernbert_xpm import InitMiceFromSlideOn, mice_v2_scorer
+from MICE.modeling.mice_v2.modernbert_xpm import InitMiceFromSlideOn, SaeConfig, mice_v2_scorer
 
 try:
     from xpmir.text.huggingface.base import is_local_files_only
@@ -281,8 +281,7 @@ def build_mice_v2_model(slideon_path: str, device: torch.device):
         hf_id=hf_id,
         n_contextualization_layers=18,
         n_interaction_layers=4,
-        doc_sae_features=32768,
-        doc_sae_k=32,
+        sae_config=SaeConfig.C(features=32768, k=32),
         doc_norm_mode="l2",
         normalize_doc_embeds=True,
     )

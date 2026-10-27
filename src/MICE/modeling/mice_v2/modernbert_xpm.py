@@ -13,7 +13,7 @@ from typing import Dict, List, Optional, Tuple, Union
 import torch
 import torch.nn as nn
 from datamaestro_ir.data.base import IDTextRecord
-from experimaestro import Constant, LightweightTask, Param, deprecate, field
+from experimaestro import Config, Constant, LightweightTask, Param, deprecate, field
 from transformers import AutoConfig, AutoModelForSequenceClassification
 from xpm_torch.module import ModuleLoader, ReadmeSection, SimpleModuleLoader
 from xpm_torch.trainers import TrainerContext
@@ -83,6 +83,7 @@ __all__ = [
     "UtilityRegularizer",
     "GatedValueRegularizer",
     # MICE V2 tasks and models
+    "SaeConfig",
     "InitMICEV2ModernBERTFromHFID",
     "is_slideon_checkpoint",
     "InitMiceFromSlideOn",
@@ -886,6 +887,28 @@ class InitEvalSparsityHook(LightweightTask):
         )
 
 
+class SaeConfig(Config):
+    """Configuration for document Sparse Autoencoder (SAE) bottleneck."""
+
+    features: Param[Optional[int]] = field(default=None, ignore_default=True)
+    """Number of dictionary features (M) for document Sparse Autoencoder bottleneck."""
+
+    k: Param[Optional[int]] = field(default=None, ignore_default=True)
+    """Top-k active features per document token in Sparse Autoencoder bottleneck."""
+
+    use_pre_bias: Param[bool] = field(default=True, ignore_default=True)
+    """Whether to use pre-centering bias in SAE encoder (tied with decoder bias)."""
+
+    backend: Param[str] = field(default="native", ignore_default=True)
+    """Decoder backend for SAE bottleneck: 'native' (EmbeddingBag) or 'sparsify' (Triton)."""
+
+    aux_loss_weight: Param[float] = field(default=0.0, ignore_default=True)
+    """Weight of auxiliary token reconstruction MSE loss during training."""
+
+    normalize_codebook: Param[bool] = field(default=True, ignore_default=True)
+    """Whether to enforce unit L2 norm on SAE dictionary vectors."""
+
+
 class ModernBertMiceScorer(AbstractModuleScorer):
     """
     Experimaestro wrapper for ModernBERT MICE V2 Architecture.
@@ -974,23 +997,8 @@ class ModernBertMiceScorer(AbstractModuleScorer):
     doc_bottleneck_dim: Param[Optional[int]] = field(default=None, ignore_default=True)
     """Bottleneck dimension for document token embeddings (d). If set, compresses document embeddings to d dimensions before storage/cross-attention."""
 
-    doc_sae_features: Param[Optional[int]] = field(default=None, ignore_default=True)
-    """Number of dictionary features (M) for document Sparse Autoencoder bottleneck."""
-
-    doc_sae_k: Param[Optional[int]] = field(default=None, ignore_default=True)
-    """Top-k active features per document token in Sparse Autoencoder bottleneck."""
-
-    doc_sae_use_pre_bias: Param[bool] = field(default=True, ignore_default=True)
-    """Whether to use pre-centering bias in SAE encoder (tied with decoder bias)."""
-
-    doc_sae_backend: Param[str] = field(default="native", ignore_default=True)
-    """Decoder backend for SAE bottleneck: 'native' (EmbeddingBag) or 'sparsify' (Triton)."""
-
-    doc_sae_aux_loss_weight: Param[float] = field(default=0.0, ignore_default=True)
-    """Weight of auxiliary token reconstruction MSE loss during training."""
-
-    doc_sae_normalize_codebook: Param[bool] = field(default=True, ignore_default=True)
-    """Whether to enforce unit L2 norm on SAE dictionary vectors."""
+    sae_config: Param[Optional[SaeConfig]] = field(default=None, ignore_default=True)
+    """Optional Sparse Autoencoder (SAE) configuration for document bottleneck."""
 
     doc_norm_mode: Param[str] = field(default="mean_l2", ignore_default=True)
     """Document embedding normalization mode: 'mean_l2' (center then L2) or 'l2' (pure L2)."""
@@ -998,6 +1006,10 @@ class ModernBertMiceScorer(AbstractModuleScorer):
     _version: Constant[str] = "2.0.2"
 
     hf_model: nn.Module
+
+    @property
+    def sae(self) -> Optional[SaeConfig]:
+        return self.sae_config
 
     def freeze_utility(self):
         """Freezes utility predictor."""
@@ -1071,12 +1083,6 @@ class ModernBertMiceScorer(AbstractModuleScorer):
                 "compress_dim",
                 "compress_init_option",
                 "doc_bottleneck_dim",
-                "doc_sae_features",
-                "doc_sae_k",
-                "doc_sae_use_pre_bias",
-                "doc_sae_backend",
-                "doc_sae_aux_loss_weight",
-                "doc_sae_normalize_codebook",
                 "doc_norm_mode",
                 "use_cross_attn",
                 "head_type",
@@ -1097,6 +1103,28 @@ class ModernBertMiceScorer(AbstractModuleScorer):
                     "This creates an architectural discrepancy with pre-trained weights and may require retraining!"
                 )
                 setattr(mice_config, attr, self_val)
+
+        if self.sae_config is not None:
+            for sae_attr in [
+                "features",
+                "k",
+                "use_pre_bias",
+                "backend",
+                "aux_loss_weight",
+                "normalize_codebook",
+            ]:
+                hf_attr = f"doc_sae_{sae_attr}"
+                if hasattr(mice_config, hf_attr):
+                    self_val = getattr(self.sae_config, sae_attr)
+                    ckpt_val = getattr(mice_config, hf_attr)
+                    if self_val is not None and self_val != ckpt_val:
+                        logger.warning(
+                            f"[MICE Config Override] Overriding checkpoint parameter '{hf_attr}' "
+                            f"from '{ckpt_val}' (saved in {source_path_or_id}/config.json) to '{self_val}' "
+                            f"(specified on {self.__class__.__name__}.sae_config). "
+                            "This creates an architectural discrepancy with pre-trained weights and may require retraining!"
+                        )
+                        setattr(mice_config, hf_attr, self_val)
 
         if self.attn_implementation is not None:
             ckpt_attn = getattr(mice_config, "_attn_implementation", None)
@@ -1160,12 +1188,20 @@ class ModernBertMiceScorer(AbstractModuleScorer):
                 compress_dim=self.compress_dim,
                 compress_init_option=self.compress_init_option,
                 doc_bottleneck_dim=self.doc_bottleneck_dim,
-                doc_sae_features=self.doc_sae_features,
-                doc_sae_k=self.doc_sae_k,
-                doc_sae_use_pre_bias=self.doc_sae_use_pre_bias,
-                doc_sae_backend=self.doc_sae_backend,
-                doc_sae_aux_loss_weight=self.doc_sae_aux_loss_weight,
-                doc_sae_normalize_codebook=self.doc_sae_normalize_codebook,
+                doc_sae_features=self.sae_config.features if self.sae_config else None,
+                doc_sae_k=self.sae_config.k if self.sae_config else None,
+                doc_sae_use_pre_bias=self.sae_config.use_pre_bias
+                if self.sae_config
+                else True,
+                doc_sae_backend=self.sae_config.backend
+                if self.sae_config
+                else "native",
+                doc_sae_aux_loss_weight=self.sae_config.aux_loss_weight
+                if self.sae_config
+                else 0.0,
+                doc_sae_normalize_codebook=self.sae_config.normalize_codebook
+                if self.sae_config
+                else True,
                 doc_norm_mode=self.doc_norm_mode,
                 use_cross_attn=self.use_cross_attn,
                 head_type=self.head_type,
@@ -1987,12 +2023,7 @@ def mice_v2_scorer(
     compress_dim: float = 1.0,
     compress_init_option: str = "seed",
     doc_bottleneck_dim: Optional[int] = None,
-    doc_sae_features: Optional[int] = None,
-    doc_sae_k: Optional[int] = None,
-    doc_sae_use_pre_bias: bool = True,
-    doc_sae_backend: str = "native",
-    doc_sae_aux_loss_weight: float = 0.0,
-    doc_sae_normalize_codebook: bool = True,
+    sae_config: Optional[SaeConfig] = None,
     doc_norm_mode: str = "mean_l2",
     use_cross_attn: bool = True,
     head_type: str = "linear",
@@ -2025,10 +2056,8 @@ def mice_v2_scorer(
 
     is_slideon = is_slideon_checkpoint(hf_id)
     if is_slideon:
-        if doc_sae_features is None:
-            doc_sae_features = 32768
-        if doc_sae_k is None:
-            doc_sae_k = 32
+        if sae_config is None:
+            sae_config = SaeConfig.C(features=32768, k=32)
         doc_norm_mode = "l2"
 
     tokenizer = MICEQueryDocTokenizer.C(
@@ -2065,12 +2094,7 @@ def mice_v2_scorer(
         compress_dim=compress_dim,
         compress_init_option=compress_init_option,
         doc_bottleneck_dim=doc_bottleneck_dim,
-        doc_sae_features=doc_sae_features,
-        doc_sae_k=doc_sae_k,
-        doc_sae_use_pre_bias=doc_sae_use_pre_bias,
-        doc_sae_backend=doc_sae_backend,
-        doc_sae_aux_loss_weight=doc_sae_aux_loss_weight,
-        doc_sae_normalize_codebook=doc_sae_normalize_codebook,
+        sae_config=sae_config,
         doc_norm_mode=doc_norm_mode,
         use_cross_attn=use_cross_attn,
         head_type=head_type,
