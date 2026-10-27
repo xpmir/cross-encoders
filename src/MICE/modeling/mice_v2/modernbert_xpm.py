@@ -855,6 +855,7 @@ def is_slideon_checkpoint(source: Optional[str]) -> bool:
         return True
     try:
         from huggingface_hub import hf_hub_download
+        from xpmir.text.huggingface.base import is_local_files_only
         import json
 
         source_p = Path(str(source)).expanduser()
@@ -863,7 +864,9 @@ def is_slideon_checkpoint(source: Optional[str]) -> bool:
         elif source_p.is_dir() and (source_p / "config.json").is_file():
             cfg_path = str(source_p / "config.json")
         else:
-            cfg_path = hf_hub_download(str(source), "config.json")
+            cfg_path = hf_hub_download(
+                str(source), "config.json", local_files_only=is_local_files_only()
+            )
         with open(cfg_path) as f:
             cfg = json.load(f)
             return cfg.get("model_type") == "slideon" or "head_config" in cfg
@@ -908,6 +911,7 @@ class InitMiceFromSlideOn(LightweightTask):
 
     def execute(self):
         from huggingface_hub import hf_hub_download
+        from xpmir.text.huggingface.base import is_local_files_only
         import safetensors.torch
 
         scorer = self.scorer
@@ -920,7 +924,11 @@ class InitMiceFromSlideOn(LightweightTask):
         elif source_path.is_dir() and (source_path / "model.safetensors").is_file():
             weights_path = str(source_path / "model.safetensors")
         else:
-            weights_path = hf_hub_download(self.slideon_source, "model.safetensors")
+            weights_path = hf_hub_download(
+                self.slideon_source,
+                "model.safetensors",
+                local_files_only=is_local_files_only(),
+            )
 
         logger.info(
             f"[InitMiceFromSlideOn] Loading SlideOn weights from {weights_path}"
@@ -1680,7 +1688,13 @@ class ModernBertMiceScorer(AbstractModuleScorer):
         self.eval_sparsity_tracker: Optional[EvalSparsityAccumulator] = None
         self.tokenizer.initialize()
 
-        loaded_config = AutoConfig.from_pretrained(self.hf_id)
+        from xpmir.text.huggingface.base import is_local_files_only
+
+        loaded_config = AutoConfig.from_pretrained(
+            self.hf_id,
+            trust_remote_code=True,
+            local_files_only=is_local_files_only(),
+        )
         is_mice_model = (
             isinstance(loaded_config, ModernBertMiceConfig)
             or getattr(loaded_config, "model_type", None) == "modernbert_mice"

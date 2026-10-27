@@ -4,30 +4,45 @@ as a function of Top-k active latents for:
 1. SlideOn-SAE (22 ModernBERT layers, full backbone)
 2. MICE V2 with InitMiceFromSlideOn (18 contextualization layers, 4 interaction layers)
 
-Optimized for low-memory execution on Apple Silicon (MPS) via token chunking,
-streaming accumulators, and native F.embedding_bag gather-sum.
-Scalable to high-end hardware (NVIDIA H100) via command-line arguments.
+Optimized for:
+- Low-memory execution on Apple Silicon (MPS) via token chunking & F.embedding_bag.
+- Offline cluster execution (Jean Zay / SLURM nodes without internet access):
+  supports direct paths to local parquet files, downloaded directories, or cached datasets.
+- Scalable to high-end hardware (NVIDIA H100) via command-line arguments.
 
 Usage:
+    # Online or local auto-detect:
     uv run python scripts/eval_sae_reconstruction.py --n_samples 50 --output_dir plots/sae_reconstruction
+
+    # Offline on cluster with local parquet file:
+    uv run python scripts/eval_sae_reconstruction.py \
+        --dataset /path/to/corpus.parquet \
+        --slideon_path /path/to/SlideOn-SAE \
+        --n_samples 100 \
+        --device cuda
 """
 
 import argparse
 import gc
 import json
 import logging
-from itertools import islice
+import os
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn.functional as F
-from datasets import load_dataset
 from transformers import AutoModel, AutoTokenizer
 
 from MICE.modeling.mice_v2.modernbert_xpm import InitMiceFromSlideOn, mice_v2_scorer
+
+try:
+    from xpmir.text.huggingface.base import is_local_files_only
+except ImportError:
+    def is_local_files_only() -> bool:
+        return os.environ.get("HF_HUB_OFFLINE", "").lower() in ["1", "true", "on"]
 
 logging.basicConfig(
     level=logging.INFO,
@@ -45,25 +60,31 @@ def parse_args():
         "--dataset",
         type=str,
         default="lightonai/arguana-decontaminated",
-        help="Hugging Face dataset repo name",
+        help="Hugging Face dataset repo name, or local directory / parquet file path",
     )
     parser.add_argument(
         "--dataset_config",
         type=str,
         default="corpus",
-        help="Dataset config/subset name",
+        help="Dataset config/subset name (default: corpus)",
     )
     parser.add_argument(
         "--split",
         type=str,
         default="corpus",
-        help="Dataset split name",
+        help="Dataset split name (default: corpus)",
+    )
+    parser.add_argument(
+        "--slideon_path",
+        type=str,
+        default="lightonai/SlideOn-SAE",
+        help="Hugging Face repo id or local path to SlideOn-SAE checkpoint",
     )
     parser.add_argument(
         "--n_samples",
         type=int,
         default=50,
-        help="Number of document samples to stream (default: 50 for quick MPS test, 200 for full)",
+        help="Number of document samples to evaluate (default: 50 for quick MPS test, 200 for full)",
     )
     parser.add_argument(
         "--batch_size",
@@ -128,43 +149,136 @@ def clear_memory(device: torch.device):
         torch.cuda.empty_cache()
 
 
-def stream_documents(
-    dataset_name: str, config: str, split: str, n_samples: int
-) -> List[str]:
-    logger.info(
-        f"Streaming {n_samples} documents from {dataset_name} ({config}/{split})..."
-    )
-    ds = load_dataset(dataset_name, config, split=split, streaming=True)
+def load_documents_from_parquet(parquet_file: Path, n_samples: int) -> List[str]:
+    import pyarrow.parquet as pq
+
+    logger.info(f"Loading up to {n_samples} documents from local parquet: {parquet_file}")
+    pf = pq.ParquetFile(str(parquet_file))
     texts = []
-    for sample in islice(ds, n_samples):
-        text = sample.get("text") or sample.get("document")
-        if not text and "title" in sample:
-            text = sample["title"]
-        elif text and sample.get("title"):
-            title = sample["title"].strip()
-            if title and not text.startswith(title):
-                text = f"{title} {text}"
-        if text:
-            texts.append(text.strip())
-    logger.info(f"Successfully streamed {len(texts)} document texts.")
+    for batch in pf.iter_batches(batch_size=min(n_samples * 2, 256)):
+        cols = {name: batch.column(name).to_pylist() for name in batch.schema.names}
+        text_col = next(
+            (c for c in ["text", "document", "passage", "body"] if c in cols), None
+        )
+        title_col = "title" if "title" in cols else None
+
+        if not text_col and not title_col:
+            continue
+
+        num_rows = len(next(iter(cols.values())))
+        for i in range(num_rows):
+            t = cols[text_col][i] if text_col else ""
+            title = cols[title_col][i] if title_col else ""
+            t_str = str(t).strip() if t is not None else ""
+            title_str = str(title).strip() if title is not None else ""
+            if title_str and t_str and not t_str.startswith(title_str):
+                combined = f"{title_str} {t_str}"
+            elif t_str:
+                combined = t_str
+            else:
+                combined = title_str
+            if combined:
+                texts.append(combined)
+                if len(texts) >= n_samples:
+                    break
+        if len(texts) >= n_samples:
+            break
+    logger.info(f"Loaded {len(texts)} document texts from local parquet.")
     return texts
 
 
-def build_slideon_model(device: torch.device):
-    logger.info("Loading SlideOn model ('lightonai/SlideOn-SAE')...")
+def load_documents(
+    dataset_name_or_path: str, n_samples: int
+) -> List[str]:
+    p = Path(dataset_name_or_path).expanduser()
+
+    # 1. Direct local file (e.g. .parquet, .jsonl, .txt)
+    if p.is_file():
+        if p.suffix == ".parquet":
+            return load_documents_from_parquet(p, n_samples)
+        texts = []
+        with open(p, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                if line.startswith("{"):
+                    d = json.loads(line)
+                    t = d.get("text") or d.get("document") or d.get("passage") or d.get("title")
+                    if t:
+                        texts.append(str(t).strip())
+                else:
+                    texts.append(line)
+                if len(texts) >= n_samples:
+                    break
+        return texts
+
+    # 2. Direct local directory
+    if p.is_dir():
+        parquets = list(p.glob("**/corpus*.parquet")) or list(p.glob("**/*.parquet"))
+        if parquets:
+            best = next((f for f in parquets if "corpus" in f.name.lower()), parquets[0])
+            return load_documents_from_parquet(best, n_samples)
+        raise FileNotFoundError(f"No parquet files found in directory '{p}'")
+
+    # 3. Hugging Face repo ID: try hf_hub_download for corpus.parquet or snapshot_download
+    from huggingface_hub import hf_hub_download, snapshot_download
+
+    logger.info(
+        f"Resolving dataset repo '{dataset_name_or_path}' (local_files_only={is_local_files_only()})..."
+    )
+    for filename in ["corpus.parquet", "data/corpus.parquet", "corpus/corpus.parquet"]:
+        try:
+            parquet_path = hf_hub_download(
+                repo_id=dataset_name_or_path,
+                filename=filename,
+                repo_type="dataset",
+                local_files_only=is_local_files_only(),
+            )
+            return load_documents_from_parquet(Path(parquet_path), n_samples)
+        except Exception:
+            continue
+
+    snapshot_dir = Path(
+        snapshot_download(
+            repo_id=dataset_name_or_path,
+            repo_type="dataset",
+            local_files_only=is_local_files_only(),
+        )
+    )
+    parquets = list(snapshot_dir.glob("**/corpus*.parquet")) or list(snapshot_dir.glob("**/*.parquet"))
+    if parquets:
+        best = next((f for f in parquets if "corpus" in f.name.lower()), parquets[0])
+        return load_documents_from_parquet(best, n_samples)
+
+    raise FileNotFoundError(
+        f"No parquet files found for dataset '{dataset_name_or_path}'"
+    )
+
+
+def build_slideon_model(slideon_path: str, device: torch.device):
+    logger.info(f"Loading SlideOn model from '{slideon_path}' (local_files_only={is_local_files_only()})...")
     model = AutoModel.from_pretrained(
-        "lightonai/SlideOn-SAE", trust_remote_code=True
+        slideon_path,
+        trust_remote_code=True,
+        local_files_only=is_local_files_only(),
     ).to(device)
     model.eval()
     return model
 
 
-def build_mice_v2_model(device: torch.device):
+def build_mice_v2_model(slideon_path: str, device: torch.device):
     logger.info(
-        "Building MICE V2 (18 contextualization layers, 4 interaction layers) with SlideOn Init..."
+        f"Building MICE V2 (18 contextualization layers, 4 interaction layers) with SlideOn Init from '{slideon_path}'..."
     )
+    hf_id = slideon_path
+    p = Path(slideon_path).expanduser()
+    if not p.is_dir() or not (p / "config.json").is_file():
+        # Hub id: use slideon_path directly (or answerdotai/ModernBERT-base)
+        hf_id = slideon_path
+
     scorer_cfg, _ = mice_v2_scorer(
-        hf_id="answerdotai/ModernBERT-base",
+        hf_id=hf_id,
         n_contextualization_layers=18,
         n_interaction_layers=4,
         doc_sae_features=32768,
@@ -174,7 +288,7 @@ def build_mice_v2_model(device: torch.device):
     )
     init_task = InitMiceFromSlideOn.C(
         scorer=scorer_cfg,
-        slideon_source="lightonai/SlideOn-SAE",
+        slideon_source=slideon_path,
     ).instance()
     init_task.execute()
 
@@ -210,7 +324,7 @@ def evaluate_reconstruction_slideon(
         for k in k_values
     }
 
-    for batch_idx, batch in enumerate(batches):
+    for batch in batches:
         input_ids = batch["input_ids"].to(device)
         attention_mask = batch["attention_mask"].to(device)
         mask = attention_mask.bool()
@@ -221,7 +335,6 @@ def evaluate_reconstruction_slideon(
         tokens = out.last_hidden_state[mask]  # (N_tokens, 768)
         x_target = F.normalize(tokens, p=2, dim=-1)  # (N_tokens, 768)
 
-        # Chunk active tokens to keep peak memory minimal
         n_total = x_target.size(0)
         for c_start in range(0, n_total, token_chunk_size):
             chunk = x_target[c_start : c_start + token_chunk_size]
@@ -292,19 +405,17 @@ def evaluate_reconstruction_mice_v2(
         for k in k_values
     }
 
-    for batch_idx, batch in enumerate(batches):
+    for batch in batches:
         input_ids = batch["input_ids"].to(device)
         attention_mask = batch["attention_mask"].to(device)
         mask = attention_mask.bool()
 
-        # Pass through 18 bottom layers
         out = mice_model.model(
             input_ids=input_ids, attention_mask=attention_mask
         )
         tokens_18 = out.last_hidden_state[mask]  # (N_tokens, 768)
         x_target_18 = F.normalize(tokens_18, p=2, dim=-1)  # (N_tokens, 768)
 
-        # Chunk active tokens
         n_total = x_target_18.size(0)
         for c_start in range(0, n_total, token_chunk_size):
             chunk = x_target_18[c_start : c_start + token_chunk_size]
@@ -354,9 +465,6 @@ def plot_results(
 
     s_cos = [slideon_res[k]["cos_sim"] for k in k_values]
     m_cos = [mice_res[k]["cos_sim"] for k in k_values]
-
-    s_r2 = [slideon_res[k]["r2"] * 100 for k in k_values]
-    m_r2 = [mice_res[k]["r2"] * 100 for k in k_values]
 
     plt.style.use(
         "seaborn-v0_8-whitegrid"
@@ -525,7 +633,6 @@ def plot_results(
     fig.savefig(p3)
     plt.close(fig)
 
-    # Optionally copy to artifact directory
     if artifact_dir:
         import shutil
 
@@ -570,7 +677,6 @@ def print_summary_table(
     output_text = "\n".join(lines)
     print("\n" + output_text + "\n")
 
-    # Save to JSON and Markdown
     with open(output_dir / "results.json", "w") as f:
         json.dump(table_data, f, indent=2)
 
@@ -587,17 +693,18 @@ def main():
     k_values = [int(k.strip()) for k in args.k_values.split(",") if k.strip()]
     logger.info(f"Target Top-k values: {k_values}")
 
-    # 1. Stream dataset
-    documents = stream_documents(
-        args.dataset, args.dataset_config, args.split, args.n_samples
-    )
+    # 1. Load document texts (supports local parquet, local dir, or HF repo)
+    documents = load_documents(args.dataset, args.n_samples)
     if not documents:
-        raise ValueError(f"No documents streamed from {args.dataset}!")
+        raise ValueError(f"No documents loaded from {args.dataset}!")
 
     # 2. Tokenize batches
     tokenizer = AutoTokenizer.from_pretrained(
-        "lightonai/SlideOn-SAE", trust_remote_code=True
+        args.slideon_path,
+        trust_remote_code=True,
+        local_files_only=is_local_files_only(),
     )
+
     batches = []
     for i in range(0, len(documents), args.batch_size):
         chunk = documents[i : i + args.batch_size]
@@ -615,7 +722,7 @@ def main():
     )
 
     # 3. Evaluate SlideOn (22 layers)
-    slideon_model = build_slideon_model(device)
+    slideon_model = build_slideon_model(args.slideon_path, device)
     slideon_results = evaluate_reconstruction_slideon(
         slideon_model,
         batches,
@@ -627,7 +734,7 @@ def main():
     clear_memory(device)
 
     # 4. Evaluate MICE V2 (18 contextualization layers, 4 interaction layers)
-    mice_model = build_mice_v2_model(device)
+    mice_model = build_mice_v2_model(args.slideon_path, device)
     mice_results = evaluate_reconstruction_mice_v2(
         mice_model,
         batches,
