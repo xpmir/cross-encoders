@@ -872,7 +872,31 @@ def is_slideon_checkpoint(source: Optional[str]) -> bool:
 
 
 class InitMiceFromSlideOn(LightweightTask):
-    """Initializes ModernBertMiceScorer backbone and SAE bottleneck from SlideOn-SAE."""
+    r"""Initializes ModernBertMiceScorer backbone and SAE bottleneck from SlideOn-SAE.
+
+    SlideOn (`lightonai/SlideOn-SAE`) consists of a 22-layer ModernBERT backbone and a
+    Top-32 Sparse Autoencoder (SAE) head trained on representations after the 22nd layer.
+
+    This task initializes MICE V2 components as follows:
+    1. **Embeddings**: `backbone.embeddings.*` -> `model.model.embeddings`
+    2. **Bottom Contextualization Layers**: For $i \in [0, N_{ctx}-1]$, layers are loaded
+       1-to-1 from `backbone.layers.{i}` (self-attention, MLP, and layer norms).
+    3. **Top Interaction Layers**: For $idx \in [0, N_{inter}-1]$, if source layer index
+       $src\_i = N_{ctx} + idx < 22$, self-attention, MLP, and layer norms are loaded from
+       `backbone.layers.{src_i}`. Furthermore, cross-attention projection weights (`Wqkv`, `Wo`)
+       and norms are seeded from `attn.Wqkv` and `attn.Wo`. If $src\_i \ge 22$ (e.g. when
+       $N_{ctx}=22$), interaction layers remain at default initialization.
+    4. **SAE Bottleneck**:
+       - `head.W_enc` (shape $d \times M$) is transposed to $(M \times d)$ and loaded into `W_enc.weight`.
+       - `head.b_enc` (shape $M$) is loaded into `W_enc.bias`.
+       - `head.b_dec` (shape $d$) is shared between encoder pre-bias `b_pre` and decoder bias `b_dec`.
+       - `head.W_dec` (shape $M \times d$) is loaded into `NativeSparseSAEDecoder.codebook.weight`
+         or transposed to `W_dec_T` for `SparsifyTritonSAEDecoder`.
+    5. **Freezing**:
+       - `freeze_bottom_layers`: freezes embeddings and bottom contextualization layers.
+       - `freeze_top_layers`: freezes top interaction layers and head.
+       - `freeze_sae`: freezes SAE bottleneck parameters.
+    """
 
     scorer: Param["ModernBertMiceScorer"]
     slideon_source: Param[str] = field(
