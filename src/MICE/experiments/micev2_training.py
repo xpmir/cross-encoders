@@ -206,6 +206,7 @@ def build_mice_v2(
 
     attn_impl = cfg.attn_implementation or cfg.pref_attn_implementation
 
+    # TODO This is not clear
     freeze_bottom = (
         cfg.freeze_bottom_layers
         if (phase_2 or cfg.hard_pruning)
@@ -258,7 +259,7 @@ def build_mice_v2(
             "[Single-Phase HC] Building MICE V2 model with Hard Concrete pruning"
         )
         kwargs.update(
-            hard_pruning=True if cfg.hard_pruning is None else cfg.hard_pruning,
+            hard_pruning=True,  # hard Pruning alwayes true when use_hard_concrete is true, as we want to physically drop tokens during training
             hard_prune_threshold=0.0,
         )
     elif cfg.hard_pruning:
@@ -314,9 +315,6 @@ def get_name_from_tags(model_tags: dict, cfg: MiceV2_FineTuning) -> str:
     top_final_norm = model_tags.get("top_final_norm", cfg.top_final_norm)
     topln_suffix = "-topln" if top_final_norm else ""
 
-    gate_target = model_tags.get("gate_target", getattr(cfg, "gate_target", "h"))
-    gate_suffix = "-gatev" if gate_target == "v" else ""
-
     use_hard_concrete = model_tags.get(
         "use_hard_concrete", getattr(cfg, "use_hard_concrete", False)
     )
@@ -363,7 +361,7 @@ def get_name_from_tags(model_tags: dict, cfg: MiceV2_FineTuning) -> str:
     if len(loss):
         loss = f"-{loss}"
 
-    return f"MiceV2-l{n_ctx_layers}{doc_suffix}{rope_suffix}{doc_ln_suffix}{nobottomln_suffix}{topln_suffix}{gate_suffix}{hc_suffix}{prune_suffix}{freeze_bottom_suffix}{freeze_top_suffix}{compress_suffix}{dbot_suffix}{head_suffix}{ubias_suffix}{attn_suffix}-{base}{loss}"
+    return f"MiceV2-l{n_ctx_layers}{doc_suffix}{rope_suffix}{doc_ln_suffix}{nobottomln_suffix}{topln_suffix}{hc_suffix}{prune_suffix}{freeze_bottom_suffix}{freeze_top_suffix}{compress_suffix}{dbot_suffix}{head_suffix}{ubias_suffix}{attn_suffix}-{base}{loss}"
 
 
 def TrainEvaluateMiceV2(

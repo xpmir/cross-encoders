@@ -1,0 +1,51 @@
+id: ablation_micev2_130m_l0reg
+title: "Debugging Mice V2 training"
+description:
+    💡 Debug config for ModernBERT Mice V2 training using ettin-encoder-17m
+
+module: MICE.experiments.micev2_training
+parent: ../micev2_ettin_150m_l12+4_v3.yaml
+export_trained_models: false
+nb_repetitions: 1
+
+# Start ftom
+from_experiment: train_micev2_ettin150m_l12+4_v3
+freeze_bottom_layers_phase1: false
+freeze_top_layers: false
+
+learner:
+    requirements: duration=10h & cpu(cores=8, mem=10G) & cuda(mem=40G) * 2
+
+
+# Eval only on BEIR
+eval_sparsity: true
+evaluation: #default = Minified tests
+    eval_checkpoint: "last"
+    all_datasets: false
+    in_domain: false
+    beir13: false
+    beir13_decontaminated: true
+
+#Utility settings for pruning - We use L0 Reg from Louizos et al, 2018
+utility_pred: true
+# Regularization settings for pruning
+reg_target: u
+use_hard_concrete: true
+l2_reg: false
+phase2_training: false
+
+# Utility schedule - Best settings from xp_pareto_v1
+temp_schedule: exp
+temp_start: 1.0
+utility_bias: 3.0
+temp_end: 0.1 # not ok with new LR = 7e-5, but ok with LR = 3e-5 (v1)
+
+
+grid_search:
+    config_dicts:
+        # Hard Concrete tests
+            # single-phase hard concrete L0 (temp 2.0 test)
+        - {lambda_reg: 1.0, temp_start: 2.0, utility_bias: 3.0} # 90% sparsity, but 3pts below baseline
+        - {lambda_reg: 1.0, temp_start: 1.0, utility_bias: 3.0}
+        - {lambda_reg: 0.5, temp_start: 2.0, utility_bias: 3.0}
+        - {lambda_reg: 0.3, temp_start: 2.0, utility_bias: 3.0}

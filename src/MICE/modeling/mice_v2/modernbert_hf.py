@@ -1112,13 +1112,15 @@ class ModernBertMiceTopLayer(nn.Module):
     ) -> torch.Tensor:
         # Cross Attention
         if self.cross_attn is not None and d_hidden is not None:
-            norm_d_hidden = self.doc_cross_attn_norm(d_hidden)
+            d_hidden = self.doc_cross_attn_norm(d_hidden)
             gate_target = getattr(self.config, "gate_target", "h")
             if gate_target == "h":
+                # Utilities are applied on the full hidden state.
                 if d_utilities is not None:
-                    norm_d_hidden = norm_d_hidden * d_utilities.to(norm_d_hidden.dtype)
+                    d_hidden = d_hidden * d_utilities.to(d_hidden.dtype)
                 cross_attn_utilities = None
             elif gate_target == "v":
+                # utilities are applied only on the values.
                 cross_attn_utilities = d_utilities
             else:
                 raise ValueError(
@@ -1127,7 +1129,7 @@ class ModernBertMiceTopLayer(nn.Module):
 
             cross_out = self.cross_attn(
                 self.cross_attn_norm(q_hidden),
-                norm_d_hidden,
+                d_hidden,
                 q_mask=q_mask,
                 d_mask=d_mask,
                 cu_seqlens_q=cu_seqlens_q,
