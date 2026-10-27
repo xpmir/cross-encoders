@@ -903,6 +903,14 @@ class DenseDocumentBottleneck(BaseDocumentBottleneck):
         self.bottleneck_dim = bottleneck_dim
 
     @property
+    def encoder(self):
+        return self.compress
+
+    @property
+    def decoder(self):
+        return self.decompress
+
+    @property
     def storage_dim(self) -> int:
         return self.bottleneck_dim
 
@@ -953,6 +961,14 @@ class SparseTopKSAEDocumentBottleneck(BaseDocumentBottleneck):
                 d_model=out_features,
                 dtype=dtype,
             )
+
+    @property
+    def encoder(self):
+        return self.compress
+
+    @property
+    def decoder(self):
+        return self.decompress
 
     @property
     def storage_dim(self) -> int:
@@ -1069,7 +1085,7 @@ class ModernBertMiceConfig(ModernBertConfig):
         # Mutual exclusion between dense and sparse SAE bottleneck
         assert not (doc_bottleneck_dim is not None and doc_sae_features is not None), (
             f"Cannot specify both doc_bottleneck_dim ({doc_bottleneck_dim}) and "
-            f"doc_sae_features ({doc_sae_features}). Choose either dense or sparse SAE bottleneck."
+            f"doc_sae_features ({doc_sae_features}) (mutually exclusive). Choose either dense or sparse SAE bottleneck."
         )
 
         if doc_bottleneck_dim is not None:

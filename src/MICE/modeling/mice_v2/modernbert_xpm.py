@@ -875,7 +875,9 @@ class InitMiceFromSlideOn(LightweightTask):
     """Initializes ModernBertMiceScorer backbone and SAE bottleneck from SlideOn-SAE."""
 
     scorer: Param["ModernBertMiceScorer"]
-    slideon_source: Param[str] = "lightonai/SlideOn-SAE"
+    slideon_source: Param[str] = field(
+        default="lightonai/SlideOn-SAE", ignore_default=True
+    )
     freeze_bottom_layers: Param[bool] = field(default=False, ignore_default=True)
     freeze_top_layers: Param[bool] = field(default=False, ignore_default=True)
     freeze_sae: Param[bool] = field(default=False, ignore_default=True)
