@@ -63,8 +63,8 @@ def stage_clean_v1_model():
     with open(staged_config_path, "w") as f:
         json.dump(config_data, f, indent=2)
 
-    # 2. Copy scripts/modernbert_hf_v1.py as modernbert_hf.py in staging dir
-    v1_source = Path("scripts/modernbert_hf_v1.py")
+    # 2. Copy src/MICE/modeling/mice_v2/modernbert_hf_v1.py as modernbert_hf.py in staging dir
+    v1_source = Path("src/MICE/modeling/mice_v2/modernbert_hf_v1.py")
     assert v1_source.exists(), f"Source file {v1_source} does not exist!"
     shutil.copyfile(v1_source, STAGE_DIR / "modernbert_hf.py")
     logger.info("Copied '%s' -> '%s/modernbert_hf.py'", v1_source, STAGE_DIR)

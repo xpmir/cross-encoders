@@ -918,7 +918,8 @@ class DenseDocumentBottleneck(BaseDocumentBottleneck):
         return self.bottleneck_dim
 
     def encode(self, h: torch.Tensor) -> torch.Tensor:
-        return self.compress(h)
+        compressed = self.compress(h)
+        return torch.nn.functional.normalize(compressed, p=2, dim=-1)
 
     def decode(self, compressed: torch.Tensor) -> torch.Tensor:
         return self.decompress(compressed)

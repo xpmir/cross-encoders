@@ -15,7 +15,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 logger = logging.getLogger("publish_to_hub")
 
 REPOS = ["VictorMorand/Mice-P-130m", "VictorMorand/Mice-P-61m"]
-SOURCE_CODE = Path("scripts/modernbert_hf_v1.py")
+SOURCE_CODE = Path("src/MICE/modeling/mice_v2/modernbert_hf_v1.py")
 UTILITY_KEYS = {
     "gate_target", "hard_prune_threshold", "hard_pruning", "hc_gamma",
     "hc_zeta", "use_hard_concrete", "utility_bias", "utility_pred", "utility_temp"

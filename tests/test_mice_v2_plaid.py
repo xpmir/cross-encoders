@@ -261,3 +261,37 @@ def test_mice_query_doc_tokenizer_options(model_id):
         records, options=TokenizerOptions(max_length=8), input_nature=QueryDocInput.QUERY
     )
     assert t_q_truncated.ids.shape[1] <= 8
+
+
+@pytest.mark.parametrize("model_id", ["jhu-clsp/ettin-encoder-17m"])
+def test_mice_v2_bottleneck_plaid_unit_norm(model_id):
+    """Test that document token embeddings produced for PLAID have unit L2 norm when bottleneck is enabled."""
+    scorer_cfg, init_tasks = mice_v2_scorer(
+        hf_id=model_id,
+        n_contextualization_layers=2,
+        doc_bottleneck_dim=32,
+        normalize_doc_embeds=True,
+    )
+    scorer = scorer_cfg.instance()
+    for task in init_tasks:
+        task.instance().execute()
+    scorer.initialize()
+    scorer.eval()
+
+    docs = [
+        IDTextRecord(id="doc1", text="Paris is the capital of France."),
+        IDTextRecord(id="doc2", text="Berlin is the capital of Germany."),
+    ]
+    doc_encoder = scorer_cfg.get_document_encoder().instance()
+    doc_encoder.model = scorer
+    doc_encoder.eval()
+
+    with torch.no_grad():
+        token_embs = doc_encoder.document_token_embeddings(docs)
+
+    for i, emb in enumerate(token_embs):
+        assert emb.shape[-1] == 32, f"Expected 32-d bottleneck embeddings, got {emb.shape[-1]}"
+        norms = torch.norm(emb, p=2, dim=-1)
+        logging.info(f"Doc {i} 32-d bottleneck token norms: {norms}")
+        assert torch.allclose(norms, torch.ones_like(norms), atol=1e-5), \
+            f"Expected unit L2 norm (1.0), got {norms}"

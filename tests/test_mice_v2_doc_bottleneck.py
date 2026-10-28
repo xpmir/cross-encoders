@@ -236,6 +236,7 @@ def test_doc_bottleneck_persistence(tmp_path):
     assert not torch.isnan(torch.tensor(scores)).any()
 
 
+
 def test_init_from_checkpoint_retrain_bottleneck(tmp_path):
     """Test loading a pretrained MICE v2 model without bottleneck and training the compression bottleneck on top."""
     # 1. Train/save a base MICE model without bottleneck
@@ -555,3 +556,45 @@ def test_doc_bottleneck_sae_persistence(tmp_path):
     scores = reloaded_ce.predict([("What is Paris?", "Paris is the capital of France.")])
     assert len(scores) == 1
     assert not torch.isnan(torch.tensor(scores)).any()
+
+
+def test_dense_bottleneck_l2_normalization():
+    """Verify that DenseDocumentBottleneck.encode enforces unit L2 norm on output vectors,
+    and that downstream LayerNorm preserves scale invariance.
+    """
+    in_dim = 64
+    bot_dim = 16
+    bottleneck = DenseDocumentBottleneck(in_features=in_dim, bottleneck_dim=bot_dim, out_features=in_dim)
+    bottleneck.eval()
+
+    h = torch.randn(2, 5, in_dim)
+    compressed = bottleneck.encode(h)
+    assert compressed.shape == (2, 5, bot_dim)
+
+    # 1. Output vectors must have unit L2 norm
+    norms = torch.norm(compressed, p=2, dim=-1)
+    assert torch.allclose(norms, torch.ones_like(norms), atol=1e-6), f"Norms are not 1.0: {norms}"
+
+    # 2. LayerNorm invariance check
+    unnorm_compressed = bottleneck.compress(h)
+    decomp_norm = bottleneck.decompress(compressed)
+    decomp_unnorm = bottleneck.decompress(unnorm_compressed)
+
+    ln = nn.LayerNorm(in_dim, elementwise_affine=False, eps=1e-5)
+    ln_norm = ln(decomp_norm)
+    ln_unnorm = ln(decomp_unnorm)
+
+    diff = (ln_norm - ln_unnorm).abs().max().item()
+    assert diff < 1e-5, f"LayerNorm invariance failed: max diff = {diff}"
+
+    # 3. Model-level check: encode_documents produces unit-norm embeddings
+    config = _small_config(hidden_size=32, doc_bottleneck_dim=16, normalize_doc_embeds=True)
+    model = ModernBertMiceForSequenceClassification(config)
+    model.eval()
+
+    doc_ids = torch.randint(0, 100, (2, 8))
+    doc_mask = torch.ones((2, 8), dtype=torch.long)
+    d_hidden, _ = model.encode_documents(doc_ids, doc_mask=doc_mask)
+
+    model_norms = torch.norm(d_hidden, p=2, dim=-1)
+    assert torch.allclose(model_norms, torch.ones_like(model_norms), atol=1e-6), f"Model encode_documents norms != 1.0: {model_norms}"

@@ -14,7 +14,7 @@ freeze_bottom_layers: false
 freeze_top_layers: false
 
 learner:
-    requirements: duration=10h & cpu(cores=8, mem=10G) & cuda(mem=40G) * 2
+    requirements: duration=20h & cpu(cores=8, mem=10G) & cuda(mem=40G) * 2
 
 
 # Eval only on BEIR
@@ -38,14 +38,19 @@ phase2_training: false
 temp_schedule: exp
 temp_start: 1.0
 utility_bias: 3.0
-temp_end: 0.1 # not ok with new LR = 7e-5, but ok with LR = 3e-5 (v1)
+temp_end: 0.1
 
 
 grid_search:
+    learner.optimization.lr: [5e-5, 1.5e-5]
     config_dicts:
         # Hard Concrete tests
             # single-phase hard concrete L0 (temp 2.0 test)
-        - {lambda_reg: 1.0, temp_start: 2.0, utility_bias: 3.0} # 90% sparsity, but 3pts below baseline
-        - {lambda_reg: 1.0, temp_start: 1.0, utility_bias: 3.0}
-        - {lambda_reg: 0.5, temp_start: 2.0, utility_bias: 3.0}
-        - {lambda_reg: 0.3, temp_start: 2.0, utility_bias: 3.0}
+        - {from_experiment: train_micev2_ettin150m_l12+4_v3, lambda_reg: 1.0, temp_start: 2.0, utility_bias: 3.0} # 90% sparsity, but 3pts below baseline
+        - {from_experiment: train_micev2_ettin150m_l12+4_v3, lambda_reg: 1.0, temp_start: 1.0, utility_bias: 3.0}
+        - {from_experiment: train_micev2_ettin150m_l12+4_v3, lambda_reg: 0.5, temp_start: 2.0, utility_bias: 3.0}
+        - {from_experiment: train_micev2_ettin150m_l12+4_v3, lambda_reg: 0.3, temp_start: 2.0, utility_bias: 3.0}
+
+        - {from_experiment: train_micev2_ettin150m_l12+4_v3, lambda_reg: 0.5, temp_start: 2.0, utility_bias: 5.0}
+
+        - {from_experiment: null, lambda_reg: 0.5, temp_start: 2.0, utility_bias: 3.0}

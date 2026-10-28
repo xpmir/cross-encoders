@@ -1625,6 +1625,7 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
 
         if self.doc_compress is not None:
             d_hidden = self.doc_compress(d_hidden)
+            d_hidden = torch.nn.functional.normalize(d_hidden, p=2, dim=-1)
         elif self.adapter is not None:
             d_hidden = self.adapter(d_hidden)
 
