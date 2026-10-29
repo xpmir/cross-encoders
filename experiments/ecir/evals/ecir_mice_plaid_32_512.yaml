@@ -1,10 +1,11 @@
-id: eval_mice_plaid
+id: eval_mice_plaid_v2
 title: cross_scorer_evaluation
 description: Evaluation of MICE v2 Models
 
 parent: ../_common_eval.yaml
 module: Evaluation.experiment
 pre_experiment: pre_experiment
+#seed: 0 #
 
 #First stage: splade-v3
 retriever: naver/splade-v3-distilbert
@@ -36,4 +37,4 @@ grid_search:
   from_experiment:
   - train_micev2_ettin68m_l10+4_v3_plaid_128 #Version Ft with 128 bottlenexk
   - train_micev2_ettin150m_l12+4_v3_plaid_128
-  - train_micev2_ettin400m_l12+4_plaid_128_fast
+  # - train_micev2_ettin400m_l12+4_plaid_128_fast

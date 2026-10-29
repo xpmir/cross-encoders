@@ -694,7 +694,7 @@ def evaluate_scorer(
                 evaluations=tests,
                 cfg=cfg.plaid,
                 batch_size=cfg.indexation.batch_size or cfg.retrieval.batch_size,
-                seed=0,
+                seed=cfg.seed,
                 launcher_index=launcher_index,
                 init_tasks=ce_init_tasks,
                 long_launcher_index=long_launcher_index,

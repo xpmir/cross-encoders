@@ -188,18 +188,41 @@ class UtilityPredictor(nn.Module):
         unexpected_keys,
         error_msgs,
     ):
+        weight_key = prefix + "wo.weight"
         bias_key = prefix + "wo.bias"
-        if bias_key not in state_dict and self.wo.bias is not None:
-            # Handle backward compatibility for legacy checkpoints saved with wo.bias=False:
-            # Set bias to 0.0 to preserve the exact weights/logits of the trained legacy checkpoint
-            state_dict[bias_key] = torch.tensor(
-                [0.0], device=self.wo.weight.device, dtype=self.wo.weight.dtype
-            )
         temp_key = prefix + "temperature"
-        if temp_key not in state_dict:
-            state_dict[temp_key] = torch.tensor(
-                1.0, device=self.wo.weight.device, dtype=torch.float32
+
+        if weight_key in state_dict:
+            # Checkpoint contains a trained utility predictor
+            if bias_key not in state_dict and self.wo.bias is not None:
+                # Handle backward compatibility for legacy checkpoints saved with wo.bias=False:
+                # Set bias to 0.0 to preserve the exact weights/logits of the trained legacy checkpoint
+                logger.warning(
+                    "[UtilityPredictor] Legacy checkpoint detected with '%s' but missing '%s': "
+                    "initializing bias to 0.0 for backward compatibility.",
+                    weight_key,
+                    bias_key,
+                )
+                state_dict[bias_key] = torch.tensor(
+                    [0.0], device=self.wo.weight.device, dtype=self.wo.weight.dtype
+                )
+            if temp_key not in state_dict:
+                logger.info(
+                    "[UtilityPredictor] Legacy checkpoint missing '%s': defaulting temperature to 1.0.",
+                    temp_key,
+                )
+                state_dict[temp_key] = torch.tensor(
+                    1.0, device=self.wo.weight.device, dtype=torch.float32
+                )
+        else:
+            logger.info(
+                "[UtilityPredictor] Checkpoint does not contain utility predictor weights ('%s' not found): "
+                "retaining freshly initialized utility_bias=%s and temperature=%s.",
+                weight_key,
+                self.utility_bias,
+                self.temperature.item(),
             )
+
         super()._load_from_state_dict(
             state_dict,
             prefix,

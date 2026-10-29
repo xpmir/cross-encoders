@@ -1,6 +1,6 @@
-id: eval_lateon_plaid_abl_nbits
+id: ablation_mice_lateon_plaid_nbits
 title: lateon_plaid_retrieval_evaluation
-description: Evaluate LateOn on Various nbits
+description: Evaluate the effect of changing the number of bits in PLAID on retrieval performance for both MICE and LateOn models.
 
 parent: ../_common_eval.yaml
 module: Evaluation.experiment
@@ -20,9 +20,9 @@ evaluation:
   datasets:
     - scidocs_decontaminated
     - scifact_decontaminated
-    - arguana_decontaminated
     - nfcorpus_decontaminated
     - fiqa_decontaminated
+    # - arguana_decontaminated
     # - trec_covid
 
 retriever: naver/splade-v3-distilbert

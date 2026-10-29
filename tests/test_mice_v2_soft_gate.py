@@ -299,6 +299,39 @@ def test_legacy_checkpoint_loading_without_wo_bias():
     assert new_model.utility_predictor.wo.bias.item() == 0.0
 
 
+def test_checkpoint_loading_without_utility_predictor_preserves_bias():
+    """Test loading a checkpoint from a model trained without utility predictor (e.g. from_experiment).
+
+    Verifies that wo.bias is not overwritten to 0.0, but preserves the configured utility_bias.
+    """
+    config = ModernBertMiceConfig(
+        n_contextualization_layers=2,
+        num_hidden_layers=4,
+        hidden_size=128,
+        num_attention_heads=4,
+        intermediate_size=256,
+        utility_pred=True,
+        utility_bias=3.0,
+    )
+    # Checkpoint without any utility_predictor keys (e.g. pure backbone or MICE without utility_pred)
+    sd = {}
+
+    model = ModernBertMiceForSequenceClassification(config)
+    assert model.utility_predictor.wo.bias.item() == 3.0
+
+    load_res = model.load_state_dict(sd, strict=False)
+    # Bias and temperature must retain their configured values
+    assert model.utility_predictor.wo.bias.item() == 3.0
+    assert model.utility_predictor.temperature.item() == 1.0
+    assert "utility_predictor.wo.bias" in load_res.missing_keys
+    assert "utility_predictor.wo.weight" in load_res.missing_keys
+
+    # Output mean utility should reflect utility_bias ~ 3.0 (sigmoid(3.0) ≈ 0.95)
+    h = torch.randn(2, 16, 128)
+    u = model.utility_predictor(h)
+    assert u.mean().item() > 0.90
+
+
 def test_top_layers_doc_ln_toggle():
     """Test top_layers_doc_ln=True vs top_layers_doc_ln=False behavior and LayerNorm instantiation."""
     # 1. top_layers_doc_ln=False (Default legacy mode)

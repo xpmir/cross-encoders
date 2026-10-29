@@ -33,6 +33,7 @@ plt.style.use("ggplot")
 DEFAULT_HOST = "JZ"
 DATA_FILE_PATH = "/lustre/fsn1/projects/rech/npl/commun/micev2/experiments/eval_lateon_plaid_abl_nbits/20261007_113734/results/results.csv"
 DATA_FILE_PATH = "/lustre/fsn1/projects/rech/npl/commun/micev2/experiments/eval_lateon_plaid_abl_nbits/20261009_140850/results/results.csv"
+DATA_FILE_PATH = "/lustre/fsn1/projects/rech/npl/commun/micev2/experiments/ablation_mice_lateon_plaid_nbits/20261028_145643/results/results.csv"
 FIG_SIZE = (4, 4)
 
 

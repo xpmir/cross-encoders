@@ -929,7 +929,7 @@ requires-dist = [
     { name = "docutils", marker = "extra == 'dev'", specifier = ">=0.18" },
     { name = "fabric", marker = "extra == 'ssh'", specifier = ">=3" },
     { name = "fastapi", specifier = ">=0.109,<1" },
-    { name = "filelock", specifier = ">=3.16,<4" },
+    { name = "filelock", specifier = ">=3.16,<5" },
     { name = "httpx", specifier = ">=0.26,<1" },
     { name = "huggingface-hub", marker = "extra == 'huggingface'", specifier = ">0.17" },
     { name = "humanfriendly", specifier = ">=10" },

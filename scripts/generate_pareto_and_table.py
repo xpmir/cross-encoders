@@ -1,3 +1,9 @@
+""" Generate Pareto Figure from Google Sheet results
+
+Example Usage:
+uv run scripts/generate_pareto_and_table.py --tok 32-512  --plot
+"""
+
 import argparse
 import logging
 import re
@@ -32,7 +38,7 @@ DEFAULT_URL = (
 )
 
 FONT_SIZE = 14
-FIG_SIZE = (8, 6)
+FIG_SIZE = (8, 7)
 
 SIZE_CLASSES = ["32m", "68m", "150m", "400m", "lateOn-unsup", "other"]
 
@@ -746,7 +752,7 @@ def plot_pareto_frontier(
         ]
         for size_cls in present_classes:
             color = SIZE_COLORS.get(size_cls, "#7f8c8d")
-            if size_cls in ["68m", "150m", "400m"]:
+            if size_cls in ["32m", "68m", "150m", "400m"]:
                 label = f"ettin-{size_cls}"
             elif size_cls == "lateOn-unsup":
                 label = "lateOn-unsup"
