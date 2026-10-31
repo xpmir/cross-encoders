@@ -96,7 +96,9 @@ grid_search:
         - {learner.optimization.lr:   5e-5, lambda_reg: 0.1, temp_start: 1.0, utility_bias: 2.0, from_experiment: train_micev2_ettin150m_l12+4_v3}
 
 # Conclusions
-# bias: best is lower 3.0: 5 kills one config
+# bias: best is lower Even -1 !
+#. - help the model choose what it needs at the first place
+
 #  - smaller bias gives less sparsity
 # Lambda_reg: seems
 # checkpoints - pretrained learn to prune faster.

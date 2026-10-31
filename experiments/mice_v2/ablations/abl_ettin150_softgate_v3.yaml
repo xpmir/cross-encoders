@@ -1,0 +1,68 @@
+id: ablation_micev2_130m_softgate_v3
+title: "Debugging Mice V2 training"
+description:
+    💡 Debug config for ModernBERT Mice V2 training using ettin-encoder-17m
+
+module: MICE.experiments.micev2_training
+parent: ../micev2_ettin_150m_l12+4_v3.yaml
+export_trained_models: false
+nb_repetitions: 1
+
+# Start ftom
+from_experiment: train_micev2_ettin150m_l12+4_v3
+freeze_top_layers: false
+freeze_bottom_layers: false
+
+learner:
+    requirements: duration=15h & cpu(cores=8, mem=10G) & cuda(mem=40G) * 2
+
+
+#Utility settings for pruning - We use L0 Reg from Louizos et al, 2018
+utility_pred: true
+hard_prune_threshold: 0.1
+
+# Regularization settings for pruning
+reg_target: u
+use_hard_concrete: false
+l2_reg: false
+# Phase 2 training settings
+phase2_training: true
+phase2_max_epochs: 1000
+freeze_bottom_layers_phase2: true
+
+
+# Utility schedule - Best settings from xp_pareto_v1
+temp_schedule: exp
+temp_start: 1.0
+utility_bias: 3.0
+temp_end: 0.1 # not ok with new LR = 7e-5, but ok with LR = 3e-5 (v1)
+
+
+grid_search:
+    learner.optimization.lr: 1.5e-5
+
+    config_dicts:
+        # Two phase soft gating tests
+        - {lambda_reg: 0.05, temp_end: 0.1, utility_bias: 4.0} # 2-phase soft gate h
+
+        - {lambda_reg: 0.1, temp_end: 0.1, utility_bias: 4.0} # 2-phase soft gate h
+
+        - {lambda_reg: 0.3, temp_end: 0.1, utility_bias: 4.0}
+
+        - {lambda_reg: 0.5, temp_end: 0.1, utility_bias: 4.0}
+
+        - {lambda_reg: 0.7, temp_end: 0.1, utility_bias: 4.0} # 2-phase soft gate h
+
+
+
+
+
+# Evaluation settings
+eval_sparsity: true
+eval_phase_1: false
+evaluation: #default = Minified tests
+    eval_checkpoint: "last"
+    all_datasets: false
+    in_domain: false
+    beir13: false
+    beir13_decontaminated: true
