@@ -622,6 +622,7 @@ def export_model(
                 "retriever": retriever_name,
                 "tb_path": str(tb_log_path) if tb_log_path else None,
                 "results": md_results.to_markdown(index=False),
+                "export_dag": getattr(best_cfg, "export_dag", False),
             }
 
             if tb_log_path:
@@ -667,6 +668,28 @@ def export_model(
                     f"Failed to sanitize and hydrate experimaestro.json in {best_model_path}: {e}",
                     exc_info=True,
                 )
+
+            if getattr(best_cfg, "export_dag", False):
+                try:
+                    from experimaestro.ui.graph import (
+                        load_serialized_graph,
+                        standalone_html,
+                    )
+
+                    exp_file = Path(best_model_path) / "experimaestro.json"
+                    if exp_file.is_file():
+                        graph = load_serialized_graph(exp_file)
+                        statuses = {
+                            n.id: "done" for n in graph.nodes.values() if n.kind.is_job
+                        }
+                        (Path(best_model_path) / "dag.html").write_text(
+                            standalone_html(graph, statuses), encoding="utf-8"
+                        )
+                        logger.info("Saved dag.html in %s", best_model_path)
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to generate dag.html for {best_model_path}: {e}"
+                    )
     else:
         logger.warning(f"Could not find model task for tags {best_tags} in all_weights")
 

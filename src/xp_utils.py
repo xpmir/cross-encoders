@@ -389,15 +389,10 @@ def render_model_dag(
     open_browser: bool = False,
     tree: bool = False,
 ) -> None:
-    """Builds and renders a standalone DAG from an exported experimaestro.json.
-
-    - Automatically defaults all task statuses to 'done' (green).
-    - Preserves terminal deliverable configs (e.g. SimpleModuleLoader) at the final stage.
-    - Extracts scalar parameters into node tags.
-    """
+    """Builds and renders a standalone DAG from an exported experimaestro.json."""
     from experimaestro.ui.graph import (
         NodeKind,
-        build_experiment_graph,
+        load_serialized_graph,
         standalone_html,
     )
 
@@ -405,46 +400,12 @@ def render_model_dag(
     if not target.exists():
         raise FileNotFoundError(f"experimaestro.json not found at {target}")
 
-    with open(target, "r", encoding="utf-8") as f:
-        data = json.load(f)
-
-    model_name = model_path.parent.name if model_path.is_file() else model_path.name
-    graph = build_experiment_graph(model_name, "snapshot", data, {}, set())
-
-    # 1. Find sink configs (deliverables that no other object depends on)
-    dependents: Dict[str, List[str]] = {n: [] for n in graph.nodes}
-    for n, node in graph.nodes.items():
-        for d in node.depends_on:
-            if d in dependents:
-                dependents[d].append(n)
-
-    sink_configs = [
-        n
-        for n, deps in dependents.items()
-        if not deps and graph.nodes[n].kind == NodeKind.CONFIG
-    ]
-    for sink_id in sink_configs:
-        graph.nodes[sink_id].kind = NodeKind.ACTION
-
-    # 2. Extract scalar task parameters into tags
-    for obj in data:
-        ident = obj.get("identifier")
-        if ident and ident in graph.nodes:
-            node = graph.nodes[ident]
-            if not node.tags:
-                fields = obj.get("fields", {})
-                scalars = {
-                    k: v
-                    for k, v in fields.items()
-                    if isinstance(v, (int, float, str, bool)) and not k.startswith("_")
-                }
-                node.tags = scalars
-
-    # 3. Mark all tasks as 'done'
-    statuses = {nid: "done" for nid in graph.nodes}
+    graph = load_serialized_graph(target)
+    statuses = {nid: "done" for nid in graph.nodes if graph.nodes[nid].kind.is_job}
 
     if tree:
-        view = graph.view(tasks_only=True, stack=True)
+        has_tasks = any(n.kind == NodeKind.TASK for n in graph.nodes.values())
+        view = graph.view(tasks_only=has_tasks, stack=True)
         for depth, stage in enumerate(graph.stages(view)):
             print(f"\033[96mStage {depth}\033[0m")
             for vn in stage:
@@ -458,7 +419,9 @@ def render_model_dag(
         return
 
     html_content = standalone_html(graph, statuses)
-    out = html_path or Path("/tmp") / f"dag_{model_name}.html"
+    out = (
+        html_path or Path("/tmp") / f"dag_{graph.experiment_id.replace('/', '_')}.html"
+    )
     out.write_text(html_content, encoding="utf-8")
     print(f"\033[92mGraph saved to {out}\033[0m")
 

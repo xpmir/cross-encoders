@@ -1136,11 +1136,13 @@ class ModernBertMiceScorer(AbstractModuleScorer):
                 "head_type",
             ]
 
+        from experimaestro.core.arguments import FieldSpec
+
         for attr in check_attrs:
             if not hasattr(mice_config, attr):
                 continue
             self_val = getattr(self, attr, None)
-            if self_val is None or isinstance(self_val, field):
+            if self_val is None or isinstance(self_val, FieldSpec):
                 continue
             ckpt_val = getattr(mice_config, attr)
             if self_val != ckpt_val:
@@ -1614,6 +1616,27 @@ class ModernBertMiceScorer(AbstractModuleScorer):
                     content=eval_content,
                 )
             )
+
+        # 3. Optional Pipeline DAG Section (enabled via export_dag in MiceV2_FineTuning)
+        if metadata.get("export_dag"):
+            try:
+                from experimaestro.ui.graph import load_serialized_graph, to_mermaid
+
+                if export_dir and (Path(export_dir) / "experimaestro.json").is_file():
+                    graph = load_serialized_graph(
+                        Path(export_dir) / "experimaestro.json"
+                    )
+                    mmd = to_mermaid(graph)
+                    dag_content = f"## Pipeline DAG\n\n```mermaid\n{mmd}\n```\n"
+                    sections.append(
+                        ReadmeSection(
+                            key="pipeline_dag",
+                            after="evaluations" if results_md else "model_card",
+                            content=dag_content,
+                        )
+                    )
+            except Exception as e:
+                logger.debug(f"Failed to generate pipeline DAG for model card: {e}")
 
         return sections
 

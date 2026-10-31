@@ -189,6 +189,9 @@ class MiceV2_FineTuning(CE_FineTuning):
     eval_sparsity: bool = False
     """Whether to compute token sparsity, mean utility, and token retention ratio during evaluation benchmarks"""
 
+    export_dag: bool = False
+    """Whether to generate standalone dag.html and embed Mermaid pipeline DAG in model card README upon export"""
+
     query_prompt: GridSearch[Optional[str]] = None
     """Optional query prompt template or prefix (e.g. '[Q] ' or 'query: ')"""
 
