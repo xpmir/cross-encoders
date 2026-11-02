@@ -1,0 +1,28 @@
+id: debug_sae_training_ettin150m_l12+4
+title: "Debug SAE Training from Mice-Ettin-150m"
+description:
+    💡 Debug config for Top-k SAE training directly on top of contextualized representations from pretrained train_micev2_ettin150m_l12+4_v3
+
+module: MICE.experiments.sae_training
+from_experiment: train_micev2_ettin150m_l12+4_v3
+
+encode_batch_size: 32
+requirements: duration=1h & cpu(cores=8, mem=16G) & cuda(mem=40G) * 1
+
+recipe:
+    model_source: train_micev2_ettin150m_l12+4_v3
+    dataset_source: cross_encoder.ettin_reranker_v1_data
+    max_cached_tokens: 100000 # 100k tokens (~150 MB) for quick debug verification (production: 10M)
+    max_doc_length: 512
+    batch_size: 512
+    lr: 3.0e-4
+    epochs: 1
+    warmup_ratio: 0.05
+    bf16: true
+    sae:
+        features: 4096 # 4096 dictionary features for fast debug (production: 32768)
+        k: 32
+        backend: native
+    aux_k: 512
+    aux_coef: 0.0625
+    dead_steps: 100
