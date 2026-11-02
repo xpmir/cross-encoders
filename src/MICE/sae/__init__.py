@@ -8,6 +8,7 @@ from MICE.sae.data import (
     stream_document_texts,
 )
 from MICE.sae.model import TopKSAE
+from MICE.sae.tasks import PrepareSAETokens, SAETokenCache, TrainSAE
 
 __all__ = [
     "SAERecipeConfig",
@@ -16,4 +17,7 @@ __all__ = [
     "TokenCache",
     "TokenBatches",
     "stream_document_texts",
+    "SAETokenCache",
+    "PrepareSAETokens",
+    "TrainSAE",
 ]
