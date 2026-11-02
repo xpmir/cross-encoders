@@ -1,7 +1,6 @@
 """Unit tests for Sparse Autoencoder (SAE) training module, data streaming, and MICE grafting."""
 
 import json
-from pathlib import Path
 import random
 
 import numpy as np
@@ -13,11 +12,6 @@ from MICE.modeling.mice_v2.modernbert_hf import (
     ModernBertMiceConfig,
     ModernBertMiceForSequenceClassification,
     SparseTopKSAEDocumentBottleneck,
-)
-from MICE.modeling.mice_v2.modernbert_xpm import (
-    InitMiceWithSAE,
-    ModernBertMiceScorer,
-    SaeConfig,
 )
 from MICE.sae.config import SAERecipeConfig
 from MICE.sae.data import TokenBatches, TokenCache
@@ -79,6 +73,7 @@ def test_topk_sae_decoder_gradient_projection():
 
     # Before projection, component parallel to W_dec is generally non-zero
     dot_before = (model.W_dec.grad * model.W_dec).sum(dim=-1)
+    assert not torch.allclose(dot_before, torch.zeros_like(dot_before), atol=1e-6)
     # Apply manifold projection: G <- G - (G . W_dec) * W_dec
     model.project_decoder_gradient()
 
@@ -204,3 +199,56 @@ def test_init_mice_with_sae_grafting(tmp_path):
     assert torch.allclose(model.bottleneck.compress.b_pre, b_dec)
     assert torch.allclose(model.bottleneck.decompress.b_dec, b_dec)
     assert torch.allclose(model.bottleneck.decompress.codebook.weight, w_dec)
+
+
+def test_sae_training_config_yaml_validation():
+    """Verify that Experimaestro validate_attrs correctly parses YAML dicts into SAETrainingConfig."""
+    import yaml
+    from experimaestro.utils.config import validate_attrs
+    from MICE.experiments.sae_training import (
+        SAETrainingConfig,
+        SAERecipeSpecification,
+    )
+
+    yaml_data = """
+    id: test_sae_debug
+    title: "Test SAE Debug"
+    description: "Testing SAE config validation"
+    module: MICE.experiments.sae_training
+    from_experiment: train_micev2_test
+    encode_batch_size: 16
+    requirements: cpu(cores=2)
+    recipe:
+        model_source: train_micev2_test
+        dataset_source: cross_encoder.test
+        max_cached_tokens: 50000
+        max_doc_length: 256
+        batch_size: 256
+        lr: 0.0001
+        epochs: 2
+        sae:
+            features: 1024
+            k: 16
+            backend: native
+        aux_k: 128
+        aux_coef: 0.05
+        dead_steps: 50
+    """
+    raw_dict = yaml.safe_load(yaml_data)
+    cfg = validate_attrs(SAETrainingConfig, raw_dict)
+
+    assert cfg.id == "test_sae_debug"
+    assert cfg.title == "Test SAE Debug"
+    assert cfg.encode_batch_size == 16
+    assert isinstance(cfg.recipe, SAERecipeSpecification)
+    assert cfg.recipe.max_cached_tokens == 50000
+    assert cfg.recipe.sae.features == 1024
+    assert cfg.recipe.sae.k == 16
+
+    task_recipe = cfg.get_task_recipe(model_source=cfg.from_experiment)
+    assert isinstance(task_recipe, SAERecipeConfig)
+    assert task_recipe.model_source == "train_micev2_test"
+    assert task_recipe.max_cached_tokens == 50000
+    assert task_recipe.sae.features == 1024
+    assert task_recipe.sae.k == 16
+    assert task_recipe.batch_size == 256
