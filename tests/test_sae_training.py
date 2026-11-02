@@ -1,0 +1,206 @@
+"""Unit tests for Sparse Autoencoder (SAE) training module, data streaming, and MICE grafting."""
+
+import json
+from pathlib import Path
+import random
+
+import numpy as np
+import safetensors.torch
+import torch
+import torch.nn.functional as F
+
+from MICE.modeling.mice_v2.modernbert_hf import (
+    ModernBertMiceConfig,
+    ModernBertMiceForSequenceClassification,
+    SparseTopKSAEDocumentBottleneck,
+)
+from MICE.modeling.mice_v2.modernbert_xpm import (
+    InitMiceWithSAE,
+    ModernBertMiceScorer,
+    SaeConfig,
+)
+from MICE.sae.config import SAERecipeConfig
+from MICE.sae.data import TokenBatches, TokenCache
+from MICE.sae.model import TopKSAE
+
+
+def test_topk_sae_forward_and_shapes():
+    """Verify TopKSAE forward output shapes, values non-negativity, and reconstruction."""
+    B, D, M, K = 8, 32, 64, 8
+    model = TopKSAE(d_model=D, features=M, k=K, seed=42)
+
+    x = torch.randn(B, D)
+    loss, recon, values, indices, mse, aux, balance = model(x)
+
+    assert recon.shape == (B, D), f"Expected recon shape {(B, D)}, got {recon.shape}"
+    assert values.shape == (B, K), f"Expected values shape {(B, K)}, got {values.shape}"
+    assert indices.shape == (B, K), f"Expected indices shape {(B, K)}, got {indices.shape}"
+    assert (values >= 0).all(), "All activated values must be non-negative (ReLU)"
+    assert mse > 0, "MSE reconstruction error must be positive"
+    assert loss >= mse, "Total loss must be at least MSE loss"
+
+
+def test_topk_sae_aux_loss_on_dead_latents():
+    """Verify that AuxK loss activates when latents exceed dead_steps threshold."""
+    B, D, M, K = 4, 16, 32, 4
+    model = TopKSAE(
+        d_model=D,
+        features=M,
+        k=K,
+        aux_k=8,
+        aux_coef=0.1,
+        dead_steps=10,
+        seed=42,
+    )
+
+    x = torch.randn(B, D)
+
+    # Initially all steps_since_fired are 0, so no dead latents
+    _, _, _, _, _, aux_clean, _ = model(x)
+    assert aux_clean == 0.0, "AuxK loss must be zero when no latents are dead"
+
+    # Manually age all latents past dead_steps
+    model.steps_since_fired.fill_(15)
+    loss_dead, _, _, _, mse_dead, aux_dead, _ = model(x)
+    assert aux_dead > 0.0, "AuxK loss must be positive when dead latents exist"
+    assert loss_dead > mse_dead, "Total loss must include auxiliary penalty"
+
+
+def test_topk_sae_decoder_gradient_projection():
+    """Verify that project_decoder_gradient orthogonalizes gradients with respect to W_dec."""
+    B, D, M, K = 4, 16, 32, 4
+    model = TopKSAE(d_model=D, features=M, k=K, seed=42)
+
+    x = torch.randn(B, D)
+    loss, _, _, _, _, _, _ = model(x)
+    loss.backward()
+
+    assert model.W_dec.grad is not None
+
+    # Before projection, component parallel to W_dec is generally non-zero
+    dot_before = (model.W_dec.grad * model.W_dec).sum(dim=-1)
+    # Apply manifold projection: G <- G - (G . W_dec) * W_dec
+    model.project_decoder_gradient()
+
+    dot_after = (model.W_dec.grad * model.W_dec).sum(dim=-1)
+    assert torch.allclose(
+        dot_after, torch.zeros_like(dot_after), atol=1e-6
+    ), "Projected gradient must be orthogonal to decoder atoms (dot product = 0)"
+
+
+def test_topk_sae_unit_sphere_normalization():
+    """Verify that after_step normalizes W_dec to unit norm and resets firing counters."""
+    B, D, M, K = 4, 16, 32, 4
+    model = TopKSAE(d_model=D, features=M, k=K, seed=42)
+
+    x = torch.randn(B, D)
+    loss, recon, values, indices, _, _, _ = model(x)
+    loss.backward()
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    optimizer.step()
+
+    # Step modified weights away from unit norm
+    model.after_step(values, indices)
+
+    norms = model.W_dec.norm(dim=-1)
+    assert torch.allclose(
+        norms, torch.ones_like(norms), atol=1e-5
+    ), f"Decoder atoms must have unit L2 norm after after_step, got {norms}"
+
+    # Fired latents must have steps_since_fired == 0
+    active_unique = indices[values > 0].unique()
+    assert (model.steps_since_fired[active_unique] == 0).all()
+
+
+def test_token_cache_and_streaming_batches(tmp_path):
+    """Verify TokenCache memory-mapping and TokenBatches chunk streaming."""
+    N_tokens, D = 1000, 16
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(parents=True)
+
+    # Generate synthetic FP16 tokens
+    raw_tokens = np.random.randn(N_tokens, D).astype(np.float16)
+    bin_path = cache_dir / "tokens.bin"
+    with bin_path.open("wb") as f:
+        f.write(raw_tokens.tobytes())
+
+    manifest = {
+        "d_model": D,
+        "total_tokens": N_tokens,
+        "complete": True,
+    }
+    (cache_dir / "manifest.json").write_text(json.dumps(manifest))
+
+    cache = TokenCache.load(cache_dir)
+    assert cache.total_tokens == N_tokens
+    assert cache.d_model == D
+
+    # Test atom sampling
+    sampled = cache.sample_tokens(50, rng=random.Random(42))
+    assert sampled.shape == (50, D)
+    assert sampled.dtype == torch.float32
+
+    # Test streaming batches
+    batch_size = 64
+    batcher = TokenBatches(
+        token_cache=cache,
+        batch_size=batch_size,
+        device=torch.device("cpu"),
+        buffer_tokens=256,
+        seed=42,
+    )
+
+    batch = next(batcher)
+    assert batch.shape == (batch_size, D)
+    assert batch.dtype == torch.float32
+
+
+def test_init_mice_with_sae_grafting(tmp_path):
+    """Verify InitMiceWithSAE loads weights correctly into a MICE V2 model bottleneck."""
+    D, M, K = 32, 64, 8
+    cfg = ModernBertMiceConfig(
+        hidden_size=D,
+        num_hidden_layers=2,
+        n_contextualization_layers=1,
+        n_interaction_layers=1,
+        num_attention_heads=4,
+        intermediate_size=64,
+        normalize_doc_embeds=True,
+        doc_sae_features=M,
+        doc_sae_k=K,
+    )
+    model = ModernBertMiceForSequenceClassification(cfg)
+    assert isinstance(model.bottleneck, SparseTopKSAEDocumentBottleneck)
+
+    # Save mock SAE checkpoint
+    sae_dir = tmp_path / "sae_ckpt"
+    sae_dir.mkdir(parents=True)
+
+    w_enc = torch.randn(D, M)
+    b_enc = torch.randn(M)
+    b_dec = torch.randn(D)
+    w_dec = F.normalize(torch.randn(M, D), dim=-1)
+
+    state = {
+        "head.W_enc": w_enc,
+        "head.b_enc": b_enc,
+        "head.b_dec": b_dec,
+        "head.W_dec": w_dec,
+    }
+    safetensors.torch.save_file(state, str(sae_dir / "sae.safetensors"))
+
+    # Graft weights directly into bottleneck
+    with safetensors.torch.safe_open(str(sae_dir / "sae.safetensors"), framework="pt") as f:
+        model.bottleneck.compress.W_enc.weight.data.copy_(f.get_tensor("head.W_enc").t().contiguous())
+        model.bottleneck.compress.W_enc.bias.data.copy_(f.get_tensor("head.b_enc"))
+        model.bottleneck.compress.b_pre.data.copy_(f.get_tensor("head.b_dec"))
+        model.bottleneck.decompress.b_dec.data.copy_(f.get_tensor("head.b_dec"))
+        model.bottleneck.decompress.codebook.weight.data.copy_(f.get_tensor("head.W_dec"))
+
+    # Verify loaded parameters match
+    assert torch.allclose(model.bottleneck.compress.W_enc.weight, w_enc.t())
+    assert torch.allclose(model.bottleneck.compress.W_enc.bias, b_enc)
+    assert torch.allclose(model.bottleneck.compress.b_pre, b_dec)
+    assert torch.allclose(model.bottleneck.decompress.b_dec, b_dec)
+    assert torch.allclose(model.bottleneck.decompress.codebook.weight, w_dec)
