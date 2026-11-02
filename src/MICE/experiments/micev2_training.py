@@ -6,7 +6,7 @@ Implements training pipeline for MICE V2 models.
 import logging
 from pathlib import Path
 from functools import partial
-from typing import Optional, Callable
+from typing import Any, Callable, Optional
 import numpy as np
 
 from experimaestro import setmeta, stop_tags, RunMode
@@ -53,6 +53,7 @@ from MICE.modeling.mice_v2.modernbert_xpm import (
     InitMICEV2FromCheckpoint,
     InitEvalSparsityHook,
     InitMiceFromSlideOn,
+    InitMiceWithSAE,
     is_slideon_checkpoint,
 )
 from xp_utils import setup_logging
@@ -179,6 +180,9 @@ class MiceV2_FineTuning(CE_FineTuning):
 
     freeze_sae: GridSearch[bool] = False
     """Whether to freeze the SAE encoder and decoder weights (e.g. when evaluating or fine-tuning only interaction layers)."""
+
+    sae_source: GridSearch[Optional[Any]] = None
+    """Optional source of trained SAE weights (TrainSAE task, path, or None). When specified alongside from_experiment, grafts the trained SAE bottleneck onto the loaded MICE model."""
 
     use_cross_attn: GridSearch[bool] = True
     """Whether top layers use Cross+Self attention (True) or Concatenated Self-Attention only (False)"""
@@ -308,6 +312,7 @@ def build_mice_v2(
 
     scorer, init_tasks = mice_v2_scorer(**kwargs)
 
+    sae_source = getattr(cfg, "sae_source", None)
     if is_slideon_source is not None:
         init_tasks = [
             InitMiceFromSlideOn.C(
@@ -316,6 +321,18 @@ def build_mice_v2(
                 freeze_bottom_layers=freeze_bottom,
                 freeze_top_layers=cfg.freeze_top_layers,
                 freeze_sae=getattr(cfg, "freeze_sae", False),
+            )
+        ]
+    elif sae_source is not None and (checkpoint_loader is not None or from_exp):
+        source = checkpoint_loader if checkpoint_loader is not None else from_exp
+        init_tasks = [
+            InitMiceWithSAE.C(
+                scorer=scorer,
+                mice_source=source,
+                sae_source=sae_source,
+                freeze_bottom_layers=freeze_bottom,
+                freeze_sae=getattr(cfg, "freeze_sae", True),
+                freeze_top_layers=cfg.freeze_top_layers,
             )
         ]
     elif checkpoint_loader is not None:

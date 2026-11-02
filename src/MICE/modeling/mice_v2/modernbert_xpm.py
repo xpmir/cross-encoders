@@ -8,7 +8,7 @@ import logging
 import os
 import shutil
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -89,6 +89,7 @@ __all__ = [
     "InitMiceFromSlideOn",
     "find_latest_epoch_dir",
     "InitMICEV2FromCheckpoint",
+    "InitMiceWithSAE",
     "EvalSparsityAccumulator",
     "InitEvalSparsityHook",
     "ModernBertMiceScorer",
@@ -502,6 +503,130 @@ class InitMiceFromSlideOn(LightweightTask):
         if self.freeze_sae and model.bottleneck is not None:
             for p in model.bottleneck.parameters():
                 p.requires_grad = False
+
+
+class InitMiceWithSAE(LightweightTask):
+    """Initializes ModernBertMiceScorer with backbone from a pretrained MICE model
+    and document bottleneck from a trained Top-k Sparse Autoencoder (TrainSAE)."""
+
+    scorer: Param["ModernBertMiceScorer"]
+    mice_source: Param[Any]
+    sae_source: Param[Any]
+
+    freeze_bottom_layers: Param[bool] = field(default=True, ignore_default=True)
+    freeze_sae: Param[bool] = field(default=True, ignore_default=True)
+    freeze_top_layers: Param[bool] = field(default=False, ignore_default=True)
+
+    def execute(self) -> None:
+        import safetensors.torch
+        from training_utils import resolve_trained_model_loader
+
+        scorer = self.scorer
+        if not scorer._initialized:
+            scorer.initialize()
+        model = scorer.hf_model
+
+        # 1. Resolve and load pretrained MICE model weights
+        if isinstance(self.mice_source, ModuleLoader):
+            model_dir = Path(self.mice_source.path)
+        elif isinstance(self.mice_source, (str, Path)):
+            path_cand = Path(self.mice_source).expanduser()
+            if path_cand.exists():
+                model_dir = path_cand
+            else:
+                loader = resolve_trained_model_loader(str(self.mice_source))
+                model_dir = Path(loader.path)
+        else:
+            raise TypeError(
+                f"[InitMiceWithSAE] Unsupported mice_source type: {type(self.mice_source)}"
+            )
+
+        logger.info(
+            f"[InitMiceWithSAE] Loading pretrained MICE weights from {model_dir}"
+        )
+        scorer.load_model(model_dir)
+
+        # 2. Resolve SAE weights file
+        if hasattr(self.sae_source, "weights_path"):
+            sae_path = Path(self.sae_source.weights_path)
+        else:
+            sae_path = Path(self.sae_source).expanduser()
+
+        if sae_path.is_dir():
+            candidates = [
+                sae_path / "sae.safetensors",
+                sae_path / "model.safetensors",
+                sae_path / "final" / "sae.safetensors",
+            ]
+            found = False
+            for cand in candidates:
+                if cand.is_file():
+                    sae_path = cand
+                    found = True
+                    break
+            if not found:
+                raise FileNotFoundError(
+                    f"[InitMiceWithSAE] No sae.safetensors found in directory {sae_path}"
+                )
+
+        if not sae_path.is_file():
+            raise FileNotFoundError(
+                f"[InitMiceWithSAE] SAE weights file does not exist: {sae_path}"
+            )
+
+        logger.info(
+            f"[InitMiceWithSAE] Loading trained SAE weights into bottleneck from {sae_path}"
+        )
+
+        if model.bottleneck is None:
+            raise ValueError(
+                "[InitMiceWithSAE] Target scorer does not have an active bottleneck. "
+                "Ensure doc_sae_features / SaeConfig is configured."
+            )
+
+        with safetensors.torch.safe_open(str(sae_path), framework="pt") as f:
+            all_keys = set(f.keys())
+
+            if "head.W_enc" in all_keys:
+                w_enc = f.get_tensor("head.W_enc")
+                model.bottleneck.compress.W_enc.weight.data.copy_(
+                    w_enc.t().contiguous()
+                )
+
+            if "head.b_enc" in all_keys:
+                model.bottleneck.compress.W_enc.bias.data.copy_(
+                    f.get_tensor("head.b_enc")
+                )
+
+            if "head.b_dec" in all_keys:
+                b_dec = f.get_tensor("head.b_dec")
+                if getattr(model.bottleneck.compress, "b_pre", None) is not None:
+                    model.bottleneck.compress.b_pre.data.copy_(b_dec)
+                if getattr(model.bottleneck.decompress, "b_dec", None) is not None:
+                    model.bottleneck.decompress.b_dec.data.copy_(b_dec)
+
+            if "head.W_dec" in all_keys:
+                w_dec = f.get_tensor("head.W_dec")
+                if hasattr(model.bottleneck.decompress, "codebook"):
+                    model.bottleneck.decompress.codebook.weight.data.copy_(w_dec)
+                elif hasattr(model.bottleneck.decompress, "W_dec_T"):
+                    model.bottleneck.decompress.W_dec_T.data.copy_(
+                        w_dec.t().contiguous()
+                    )
+
+        # 3. Apply freezing flags
+        if self.freeze_bottom_layers:
+            scorer.freeze_bottom_layers()
+        if self.freeze_top_layers:
+            scorer.freeze_top_layers()
+        if self.freeze_sae and model.bottleneck is not None:
+            for p in model.bottleneck.parameters():
+                p.requires_grad = False
+
+        logger.info(
+            f"[InitMiceWithSAE] Completed initialization: freeze_bottom={self.freeze_bottom_layers}, "
+            f"freeze_sae={self.freeze_sae}, freeze_top={self.freeze_top_layers}"
+        )
 
 
 class InitMICEV2FromCheckpoint(LightweightTask):

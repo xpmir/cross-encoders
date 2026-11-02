@@ -7,6 +7,7 @@ from MICE.sae.data import (
     TokenCache,
     stream_document_texts,
 )
+from MICE.sae.init_task import InitMiceWithSAE
 from MICE.sae.model import TopKSAE
 from MICE.sae.tasks import PrepareSAETokens, SAETokenCache, TrainSAE
 
@@ -20,4 +21,5 @@ __all__ = [
     "SAETokenCache",
     "PrepareSAETokens",
     "TrainSAE",
+    "InitMiceWithSAE",
 ]
