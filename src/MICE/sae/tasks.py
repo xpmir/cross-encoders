@@ -213,15 +213,20 @@ class TrainSAE(Task):
                 f"[TrainSAE] Multiple devices configured (devices={devices_cfg}). "
                 "Multi-device / DDP training is not supported for TrainSAE; running on a single device."
             )
+            import lightning as L
 
-        is_bf16 = (
-            self.fabric_config.precision is not None
-            and "bf16" in str(self.fabric_config.precision).lower()
-        )
+            fabric = L.Fabric(
+                accelerator=self.fabric_config.accelerator,
+                devices=1,
+                strategy="auto",
+                num_nodes=1,
+                precision=self.fabric_config.precision,
+            )
+        else:
+            fabric = self.fabric_config.get_fabric()
 
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        if device.type == "cuda" and device.index is not None:
-            torch.cuda.set_device(device)
+        fabric.launch()
+        device = fabric.device
 
         self.logpath.mkdir(parents=True, exist_ok=True)
         from torch.utils.tensorboard import SummaryWriter
@@ -307,7 +312,8 @@ class TrainSAE(Task):
 
         logger.info(
             f"[TrainSAE] Beginning pretraining: {total_steps:,} total updates across "
-            f"{recipe.epochs} epochs (batch_size={recipe.batch_size}, lr={recipe.lr}, warmup={warmup_steps}, bf16={is_bf16})"
+            f"{recipe.epochs} epochs (batch_size={recipe.batch_size}, lr={recipe.lr}, warmup={warmup_steps}, "
+            f"precision={self.fabric_config.precision}, device={device})"
         )
 
         # 4. Pretraining Loop
@@ -318,11 +324,7 @@ class TrainSAE(Task):
 
             optimizer.zero_grad(set_to_none=True)
 
-            with torch.autocast(
-                device.type,
-                dtype=torch.bfloat16,
-                enabled=is_bf16 and device.type == "cuda",
-            ):
+            with fabric.autocast():
                 loss, recon, values, indices, mse, aux, balance = model(x)
 
             if not torch.isfinite(loss):
