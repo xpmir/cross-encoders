@@ -45,7 +45,7 @@ learner:
     validation: nanobeir11
     requirements: duration=20h & cpu(cores=16, mem=10G) & cuda(mem=40G)
 
-ettin_subset_exclude: []
+subset_exclude: []
 
 retrieval:
     requirements: duration=20h & cpu(cores=16, mem=10G) & cuda(mem=20G)

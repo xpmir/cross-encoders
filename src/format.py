@@ -10,6 +10,7 @@ loss_names = {
     "bce": "BCE",
     "hingeLoss": "Hinge",
     "infoNCE_Colbertv2Neg": "InfoNCE",
+    "infoNCE_LateOn": "InfoNCE (LateOn)",
     "marginMSE": "MarginMSE",
     "distillRankNET": "DistillRankNET",
     "ADR_MSE": "ADR-MSE",

@@ -12,7 +12,7 @@ seed: 12 # To mimick the HF xp
 nb_repetitions: 1
 
 # Subsets of the ettin-reranker-v1-data dataset to exclude (only keeping rerank_msmarco for debug speed)
-ettin_subset_exclude:
+subset_exclude:
   - agnews
   - altlex
   - amazon_qa

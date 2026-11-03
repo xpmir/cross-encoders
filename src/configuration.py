@@ -35,6 +35,9 @@ class Losses(str, Enum):
     infoNCE_RankDistiLLM = "infoNCE_RankDistiLLM"
     """InfoNCE using the negatives sampled from the RankDistiLLM top-50 pool using MS MARCO qrels"""
 
+    infoNCE_LateOn = "infoNCE_LateOn"
+    """InfoNCE with mined hard negatives and in-batch negatives on lightonai/embeddings-fine-tuning-filtered-en"""
+
     BCE_Colbertv2Neg = "BCE_Colbertv2Neg"
     """Binary Cross Entropy loss with ColBERTv2 negatives"""
 
@@ -435,8 +438,17 @@ class CE_FineTuning(RerankerMSMarcoV1Configuration):
     freeze_LN_pattern: str = r"(?i)norm"
     """Regex pattern used to match parameters to freeze when freeze_LN is True (defaults to '(?i)norm')."""
 
-    ettin_subset_exclude: List[str] = field(factory=list)
-    """The subset config names of cross_encoder.ettin_reranker_v1_data to exclude from training"""
+    subset_exclude: List[str] = field(factory=list)
+    """The subset config names of the training dataset (e.g. cross_encoder.ettin_reranker_v1_data or ai.lighton.embeddings_fine_tuning) to exclude from training"""
+
+    lateon_negatives_per_query: int = field(default=7)
+    """Number of hard negatives sampled per query (out of 10) for infoNCE_LateOn (default: 7, matching LateOn Stage 2)."""
+
+    infonce_temperature: float = field(default=0.02)
+    """Temperature scaling factor τ for InfoNCE loss in infoNCE_LateOn (default: 0.02)."""
+
+    lateon_in_batch_negatives: bool = field(default=True)
+    """Whether to include in-batch negatives alongside mined hard negatives in infoNCE_LateOn (default: True)."""
 
     indexation: Indexation = Factory(Indexation)
     retrieval: Retrieval = Factory(Retrieval)

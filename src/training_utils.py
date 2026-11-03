@@ -59,9 +59,12 @@ from pointwise_distillation import (
     FlattenAndShuffleDataset,
 )
 
-from samplers import prepare_collection
+from samplers import (
+    LateOnFineTuningSampler,
+    msmarco_rankdistillm_sampled_colbert50,
+    prepare_collection,
+)
 from configuration import Losses, CE_FineTuning, ScorerType
-from samplers import msmarco_rankdistillm_sampled_colbert50
 from format import (
     aggregations,
     aggregation_hf,
@@ -316,7 +319,7 @@ def build_trainer(cfg: CE_FineTuning) -> LossTrainer:
         from datamaestro_ir.config.cross_encoder.ettin_reranker_v1_data import CONFIGS
 
         # Filter out excluded subsets
-        excluded = set(cfg.ettin_subset_exclude)
+        excluded = set(cfg.subset_exclude)
         selected_configs = [name for name in CONFIGS if name not in excluded]
 
         if not selected_configs:
@@ -324,17 +327,17 @@ def build_trainer(cfg: CE_FineTuning) -> LossTrainer:
 
         shuffled_dataset_config = build_ettin_reranker_v1_data(
             tuple(selected_configs),
-            seed=getattr(cfg, "seed", 42),
+            seed=cfg.seed,
             requirements=cfg.preprocessing.requirements,
             download=True,
         )
 
-        scorer_type = getattr(cfg, "scorer_type", ScorerType.stCrossEncoder.value)
+        scorer_type = cfg.scorer_type
         if isinstance(scorer_type, ScorerType):
             scorer_type = scorer_type.value
 
         if loss_member is Losses.pearson_mixedbread_large:
-            eps = getattr(cfg, "pearson_eps", 1e-6)
+            eps = cfg.pearson_eps
             logger.info(
                 f"Using PearsonLoss (1 - r) with eps={eps} for {scorer_type} distillation on Ettin dataset."
             )
@@ -356,6 +359,93 @@ def build_trainer(cfg: CE_FineTuning) -> LossTrainer:
             lossfn=lossfn,
             batch_size=cfg.learner.optimization.batch_size,
         )
+
+    elif loss_member is Losses.infoNCE_LateOn:
+        from datamaestro_ir.config.ai.lighton.embeddings_fine_tuning import CONFIGS
+
+        excluded = set(cfg.subset_exclude)
+        selected_configs = [name for name in CONFIGS if name not in excluded]
+
+        if not selected_configs:
+            raise ValueError(
+                "All LightOn fine-tuning subsets are excluded. Nothing to train on!"
+            )
+
+        if not (1 <= cfg.lateon_negatives_per_query <= 10):
+            raise ValueError(
+                f"lateon_negatives_per_query must be between 1 and 10, got {cfg.lateon_negatives_per_query}"
+            )
+        if cfg.infonce_temperature <= 0:
+            raise ValueError(
+                f"infonce_temperature must be > 0, got {cfg.infonce_temperature}"
+            )
+
+        passages_per_query = 1 + cfg.lateon_negatives_per_query
+        batch_size = cfg.learner.optimization.batch_size
+
+        if cfg.normalize_docs_per_batch:
+            batch_size = max(1, batch_size // passages_per_query)
+            logger.warning(
+                f"normalized batch size to {batch_size} to get {batch_size * passages_per_query} docs per batch"
+            )
+        else:
+            logger.warning(
+                f"Not normalizing docs per batch, {passages_per_query} docs x {batch_size} = {batch_size * passages_per_query} docs per batch"
+            )
+
+        shuffled_dataset_config = build_lateon_fine_tuning_data(
+            tuple(selected_configs),
+            seed=cfg.seed,
+            requirements=cfg.preprocessing.requirements,
+            download=True,
+        )
+
+        sampler = LateOnFineTuningSampler.C(
+            dataset=shuffled_dataset_config,
+            negatives_per_query=cfg.lateon_negatives_per_query,
+            seed=cfg.seed,
+        )
+
+        scorer_type = cfg.scorer_type
+        if isinstance(scorer_type, ScorerType):
+            scorer_type = scorer_type.value
+
+        if cfg.lateon_in_batch_negatives:
+            if scorer_type in (
+                ScorerType.stCrossEncoder.value,
+                ScorerType.hfCrossScorer.value,
+            ):
+                logger.warning(
+                    f"[infoNCE_LateOn] scorer_type='{scorer_type}' with lateon_in_batch_negatives=True "
+                    f"will score a ({batch_size}, {batch_size * passages_per_query}) Cartesian product matrix "
+                    "of query-document pairs. Consider setting lateon_in_batch_negatives=False for Cross-Encoders."
+                )
+            logger.info(
+                f"Using infoNCE_LateOn with in-batch + hard negatives: batch_size={batch_size}, "
+                f"negatives_per_query={cfg.lateon_negatives_per_query}, "
+                f"matrix_shape=({batch_size}, {batch_size * passages_per_query}), "
+                f"temperature={cfg.infonce_temperature}"
+            )
+            return BatchwiseTrainer.C(
+                sampler=sampler,
+                lossfn=SoftmaxCrossEntropy.C(temperature=cfg.infonce_temperature),
+                batch_size=batch_size,
+                hooks=[],
+            )
+        else:
+            logger.info(
+                f"Using infoNCE_LateOn without in-batch negatives (listwise per-query): batch_size={batch_size}, "
+                f"negatives_per_query={cfg.lateon_negatives_per_query}, "
+                f"passages_per_query={passages_per_query}, "
+                f"temperature={cfg.infonce_temperature}"
+            )
+            return DistillationListwiseTrainer.C(
+                sampler=sampler,
+                lossfn=ListwiseSoftmaxCrossEntropy.C(
+                    temperature=cfg.infonce_temperature
+                ),
+                batch_size=batch_size,
+            )
 
     else:
         raise NotImplementedError(
@@ -382,6 +472,27 @@ def build_ettin_reranker_v1_data(
         samples_list.append(dataset_config)
 
     # Submit the preprocessing task to the indexing launcher
+    launcher_indexing = find_launcher(requirements)
+
+    return FlattenAndShuffleDataset.C(samples=samples_list, seed=seed).submit(
+        launcher=launcher_indexing
+    )
+
+
+@lru_cache(maxsize=None)
+def build_lateon_fine_tuning_data(
+    selected_configs: tuple[str],
+    seed: int = 42,
+    requirements: str = None,
+    download: bool = True,
+):
+    """Builds the LightOn fine-tuning dataset (`lightonai/embeddings-fine-tuning-filtered-en`) based on selected splits."""
+    samples_list = []
+    for name in selected_configs:
+        dataset_id = f"ai.lighton.embeddings_fine_tuning[name={name},streaming=false]"
+        dataset_config = prepare_collection(dataset_id, download=download)
+        samples_list.append(dataset_config)
+
     launcher_indexing = find_launcher(requirements)
 
     return FlattenAndShuffleDataset.C(samples=samples_list, seed=seed).submit(

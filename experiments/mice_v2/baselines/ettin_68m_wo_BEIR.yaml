@@ -9,7 +9,7 @@ parent: ./ettin_68m.yaml
 evaluation:
     eval_last_checkpoint: true
 
-ettin_subset_exclude:
+subset_exclude:
 #### RERANKING DATASETS
 #   - rerank_msmarco
 #   - rerank_squadv2

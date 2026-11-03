@@ -25,8 +25,8 @@ learner:
     validation: nanobeir11
     requirements: duration=2h & cpu(cores=16) & cuda(mem=80G) # H100
 
-# Subsets of the ettin-reranker-v1-data dataset to exclude (by default empty, using all 39 subsets)
-ettin_subset_exclude: [] # Train on full reranker-v1 data
+# Subsets of the training dataset to exclude (by default empty, using all subsets)
+subset_exclude: [] # Train on full reranker-v1 data
 
 validation:
     size: 500 # Use max 500 topics for validation

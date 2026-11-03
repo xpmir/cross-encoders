@@ -15,7 +15,7 @@ base: "microsoft/MiniLM-L12-H384-uncased"
 max_length: 1024
 
 # Subsets of the ettin-reranker-v1-data dataset to exclude (only keeping rerank_msmarco for debug speed)
-ettin_subset_exclude:
+subset_exclude:
   - agnews
   - altlex
   - amazon_qa
