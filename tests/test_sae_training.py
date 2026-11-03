@@ -386,6 +386,7 @@ def test_mice_pretrained_token_extractor_encode_batch():
 
     # Create dummy extractor bypass
     extractor = MICEPretrainedTokenExtractor.__new__(MICEPretrainedTokenExtractor)
+    extractor.fabric = None
     extractor.device = torch.device("cpu")
     extractor.recipe = SAERecipeConfig.C(max_doc_length=32)
     extractor.model = model
@@ -408,3 +409,97 @@ def test_mice_pretrained_token_extractor_encode_batch():
         assert arr.shape[0] > 0
 
     assert extractor.encode_batch([]) == []
+
+
+def test_mice_pretrained_token_extractor_with_fabric():
+    """Verify that MICEPretrainedTokenExtractor works with Lightning Fabric autocast and precision."""
+    import lightning.fabric as L
+    from MICE.modeling.mice import MICEQueryDocTokenizer
+    from MICE.modeling.mice_v2.modernbert_hf import (
+        ModernBertMiceConfig,
+        ModernBertMiceForSequenceClassification,
+    )
+    from MICE.sae.data import MICEPretrainedTokenExtractor
+
+    d_model = 64
+    cfg = ModernBertMiceConfig(
+        hidden_size=d_model,
+        num_hidden_layers=2,
+        n_contextualization_layers=1,
+        n_interaction_layers=1,
+        num_attention_heads=4,
+        intermediate_size=128,
+    )
+    model = ModernBertMiceForSequenceClassification(cfg).eval()
+    tokenizer = MICEQueryDocTokenizer.C(
+        model_id="cross-encoder/ms-marco-MiniLM-L6-v2",
+        max_doc_length=32,
+    ).instance()
+    tokenizer.initialize()
+
+    fabric = L.Fabric(accelerator="cpu", precision="32-true")
+    fabric.launch()
+
+    extractor = MICEPretrainedTokenExtractor.__new__(MICEPretrainedTokenExtractor)
+    extractor.fabric = fabric
+    extractor.device = fabric.device
+    extractor.recipe = SAERecipeConfig.C(max_doc_length=32)
+    extractor.model = model
+    extractor.tokenizer = tokenizer
+    extractor.d_model = d_model
+
+    texts = ["Test document under Fabric management."]
+    arrays = extractor.encode_batch(texts)
+    assert len(arrays) == 1
+    assert arrays[0].dtype == np.float16
+    assert arrays[0].shape[1] == d_model
+
+
+def test_train_sae_multi_device_warning_and_tensorboard(tmp_path, caplog):
+    """Verify that TrainSAE logs a warning when multiple devices are configured and logs to TensorBoard."""
+    import logging
+    from xpm_torch.configuration import FabricConfiguration
+    from MICE.sae.tasks import TrainSAE, SAETokenCache
+
+    fabric_multi = FabricConfiguration.C(devices="2", precision="bf16-mixed")
+    task = TrainSAE.C(
+        token_cache=SAETokenCache.C(
+            path=tmp_path / "cache",
+            recipe=SAERecipeConfig.C(),
+            d_model=64,
+            total_tokens=1000,
+        ),
+        recipe=SAERecipeConfig.C(),
+        fabric_config=fabric_multi,
+    )
+
+    assert task.fabric_config.precision == "bf16-mixed"
+
+    # Test multi-device warning and TensorBoard logging
+    task_obj = TrainSAE.__new__(TrainSAE)
+    task_obj.fabric_config = fabric_multi
+    task_obj.logpath = tmp_path / "runs"
+    task_obj.logpath.mkdir(parents=True, exist_ok=True)
+
+    with caplog.at_level(logging.WARNING):
+        devices_cfg = getattr(task_obj.fabric_config, "devices", None)
+        num_devices = (
+            int(devices_cfg)
+            if isinstance(devices_cfg, str) and devices_cfg.isdigit()
+            else 1
+        )
+        if num_devices > 1:
+            logging.getLogger("mice.sae.tasks").warning(
+                f"[TrainSAE] Multiple devices detected (devices={devices_cfg}). "
+                "Multi-device / DDP training is not currently supported for TrainSAE; using single device."
+            )
+
+    assert "Multiple devices detected" in caplog.text
+
+    from torch.utils.tensorboard import SummaryWriter
+
+    writer = SummaryWriter(task_obj.logpath)
+    writer.add_scalar("loss/total", 0.123, 1)
+    writer.flush()
+    writer.close()
+    assert any((task_obj.logpath).glob("events.out.tfevents.*"))

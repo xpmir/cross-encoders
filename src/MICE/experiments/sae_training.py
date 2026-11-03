@@ -9,9 +9,13 @@ import logging
 from typing import List, Optional
 
 import attr
+from experimaestro import RunMode
 from experimaestro.core.objects.config import copyconfig
-from experimaestro.experiments import ConfigurationBase, ExperimentHelper, configuration
+from experimaestro.experiments import ConfigurationBase, configuration
 from experimaestro.launcherfinder import find_launcher
+from xpm_torch.configuration import FabricConfiguration
+from xpm_torch.experiments.configuration import Fabric
+from xpm_torch.experiments.helpers import LearningExperimentHelper, learning_experiment
 from xpm_torch.module import ModuleLoader
 
 from MICE.modeling.mice_v2.modernbert_xpm import SaeConfig
@@ -22,8 +26,6 @@ from xp_utils import setup_logging
 
 logger = logging.getLogger("mice.sae.experiment")
 setup_logging(level=logging.INFO)
-
-experiment = ExperimentHelper.decorator
 
 
 @configuration()
@@ -103,9 +105,6 @@ class SAERecipeSpecification:
     schedule_token_fraction: float = 0.995
     """Fraction of cached tokens used to compute the cosine decay schedule."""
 
-    bf16: bool = True
-    """Whether to train using bfloat16 mixed precision on CUDA."""
-
     seed: int = 42
     """Random seed for weight initialization and document batch shuffling."""
 
@@ -143,7 +142,6 @@ class SAERecipeSpecification:
             epochs=self.epochs,
             warmup_ratio=self.warmup_ratio,
             schedule_token_fraction=self.schedule_token_fraction,
-            bf16=self.bf16,
             seed=self.seed,
         )
 
@@ -166,6 +164,12 @@ class SAETrainingConfig(ConfigurationBase):
     encode_batch_size: int = 32
     """Batch size for document token extraction through the pretrained MICE bottom layers."""
 
+    fabric: Fabric = attr.Factory(Fabric)
+    """Configuration for Fabric device management (precision, accelerator, devices)."""
+
+    precision: Optional[str] = None
+    """Optional top-level precision setting (e.g. 'bf16-mixed')."""
+
     def get_task_recipe(
         self,
         model_source: str,
@@ -183,8 +187,8 @@ class SAETrainingConfig(ConfigurationBase):
         )
 
 
-@experiment()
-def run(helper, cfg: SAETrainingConfig):
+@learning_experiment()
+def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
     launcher = find_launcher(cfg.requirements)
     model_source = cfg.from_experiment or (
         cfg.recipe.model_source
@@ -198,6 +202,20 @@ def run(helper, cfg: SAETrainingConfig):
         model_source=model_source,
         model_loader=model_loader,
     )
+
+    fabric_config = (
+        cfg.fabric.get_config()
+        if hasattr(cfg, "fabric") and cfg.fabric is not None
+        else (
+            FabricConfiguration.C(precision=cfg.precision)
+            if getattr(cfg, "precision", None)
+            else FabricConfiguration.C()
+        )
+    )
+    if getattr(cfg, "precision", None) and (
+        fabric_config.precision is None or fabric_config.precision == "auto"
+    ):
+        fabric_config.precision = cfg.precision
 
     # Pre-cache dataset offline on login node before job submission
     if (
@@ -219,13 +237,28 @@ def run(helper, cfg: SAETrainingConfig):
     tokens_task = PrepareSAETokens.C(
         recipe=recipe_with_loader,
         encode_batch_size=cfg.encode_batch_size,
+        fabric_config=fabric_config,
     ).submit(launcher=launcher)
 
     # 2. Sparse Autoencoder pretraining task
-    train_task = TrainSAE.C(
-        token_cache=tokens_task,
-        recipe=recipe_with_loader,
-    ).submit(launcher=launcher)
+    train_task = (
+        TrainSAE.C(
+            token_cache=tokens_task,
+            recipe=recipe_with_loader,
+            fabric_config=fabric_config,
+        )
+        .tag("model", model_source)
+        .tag(
+            "sae",
+            f"k{recipe_with_loader.sae.k}_f{recipe_with_loader.sae.features}",
+        )
+        .submit(launcher=launcher)
+    )
+
+    if helper.xp.run_mode == RunMode.NORMAL:
+        helper.tensorboard_service.add(train_task, train_task.logpath)
+    else:
+        logger.debug("Skipping TensorBoard service registration in dry-run mode")
 
     logger.info(
         f"[SAETraining] Submitted SAE training DAG: {tokens_task} -> {train_task}"

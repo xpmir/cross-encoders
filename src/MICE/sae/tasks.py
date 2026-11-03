@@ -11,6 +11,7 @@ from typing import Optional
 import torch
 import torch.distributed as dist
 from experimaestro import Config, Meta, Param, PathGenerator, Task, field
+from xpm_torch.configuration import FabricConfiguration
 
 from MICE.sae.config import SAERecipeConfig
 from MICE.sae.data import (
@@ -56,9 +57,16 @@ class PrepareSAETokens(Task):
     cache_dir: Meta[Path] = field(default_factory=PathGenerator("token_cache"))
     """Output directory for tokens.bin and manifest.json."""
 
+    fabric_config: Meta[FabricConfiguration] = field(
+        default_factory=FabricConfiguration.C
+    )
+    """Fabric configuration for device management and mixed-precision inference."""
+
     def execute(self) -> None:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        extractor = MICEPretrainedTokenExtractor(self.recipe, device=device)
+        fabric = self.fabric_config.get_fabric()
+        fabric.launch()
+
+        extractor = MICEPretrainedTokenExtractor(self.recipe, fabric=fabric)
         d_model = extractor.d_model
 
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -182,8 +190,38 @@ class TrainSAE(Task):
     log_steps: Meta[int] = field(default=100, ignore_default=True)
     """Metric logging frequency in steps."""
 
+    logpath: Meta[Path] = field(default_factory=PathGenerator("runs"))
+    """Directory to store TensorBoard event logs."""
+
+    fabric_config: Meta[FabricConfiguration] = field(
+        default_factory=FabricConfiguration.C
+    )
+    """Fabric configuration for device management and precision."""
+
     def execute(self) -> None:
         world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        devices_cfg = getattr(self.fabric_config, "devices", None)
+        num_devices = 1
+        if isinstance(devices_cfg, (list, tuple)):
+            num_devices = len(devices_cfg)
+        elif isinstance(devices_cfg, int):
+            num_devices = devices_cfg
+        elif isinstance(devices_cfg, str) and devices_cfg.isdigit():
+            num_devices = int(devices_cfg)
+        elif devices_cfg == "auto" and torch.cuda.is_available():
+            num_devices = torch.cuda.device_count()
+
+        if world_size > 1 or num_devices > 1:
+            logger.warning(
+                f"[TrainSAE] Multiple devices detected (world_size={world_size}, devices={devices_cfg}). "
+                "Multi-device / DDP training is not currently supported for TrainSAE; using single device."
+            )
+
+        is_bf16 = (
+            self.fabric_config.precision is not None
+            and "bf16" in str(self.fabric_config.precision).lower()
+        )
+
         rank = int(os.environ.get("RANK", "0"))
         local_rank = int(os.environ.get("LOCAL_RANK", "0"))
 
@@ -200,6 +238,13 @@ class TrainSAE(Task):
                 "nccl" if device.type == "cuda" else "gloo",
                 device_id=device if device.type == "cuda" else None,
             )
+
+        writer = None
+        if rank == 0:
+            self.logpath.mkdir(parents=True, exist_ok=True)
+            from torch.utils.tensorboard import SummaryWriter
+
+            writer = SummaryWriter(self.logpath)
 
         recipe = self.recipe
         torch.manual_seed(recipe.seed)
@@ -314,7 +359,7 @@ class TrainSAE(Task):
             with torch.autocast(
                 device.type,
                 dtype=torch.bfloat16,
-                enabled=recipe.bf16 and device.type == "cuda",
+                enabled=is_bf16 and device.type == "cuda",
             ):
                 loss, recon, values, indices, mse, aux, balance = wrapped_model(x)
 
@@ -374,6 +419,18 @@ class TrainSAE(Task):
                 if rank == 0:
                     with (self.output_dir / "metrics.jsonl").open("a") as f:
                         f.write(json.dumps(metrics) + "\n")
+                    if writer is not None:
+                        writer.add_scalar("loss/total", metrics["loss"], step + 1)
+                        writer.add_scalar("loss/mse", metrics["mse"], step + 1)
+                        writer.add_scalar("loss/aux", metrics["aux"], step + 1)
+                        writer.add_scalar("loss/balance", metrics["balance"], step + 1)
+                        writer.add_scalar("sae/fvu", metrics["fvu"], step + 1)
+                        writer.add_scalar(
+                            "sae/dead_latents_pct",
+                            metrics["dead_latents_pct"],
+                            step + 1,
+                        )
+                        writer.add_scalar("optim/lr", metrics["lr"], step + 1)
                     logger.info(
                         f"Step {step + 1:6d}/{total_steps} | Loss: {metrics['loss']:.4f} | "
                         f"MSE: {metrics['mse']:.4f} | FVU: {fvu:.4f} | Dead: {dead_pct:.1f}% | LR: {current_lr:.2e}"
@@ -403,6 +460,10 @@ class TrainSAE(Task):
             }
             (final_dir / "config.json").write_text(json.dumps(config_dict, indent=2))
             logger.info(f"[TrainSAE] Saved final trained weights to {final_dir}")
+
+            if writer is not None:
+                writer.flush()
+                writer.close()
 
         if world_size > 1:
             dist.barrier()

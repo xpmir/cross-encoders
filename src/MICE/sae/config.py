@@ -91,8 +91,5 @@ class SAERecipeConfig(Config):
     schedule_token_fraction: Param[float] = field(default=0.995, ignore_default=True)
     """Fraction of cached tokens used to compute the cosine decay schedule."""
 
-    bf16: Param[bool] = field(default=True, ignore_default=True)
-    """Whether to train using bfloat16 mixed precision on CUDA."""
-
     seed: Param[int] = field(default=42, ignore_default=True)
     """Random seed for weight initialization and document batch shuffling."""

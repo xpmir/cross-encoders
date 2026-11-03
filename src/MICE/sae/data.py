@@ -1,5 +1,6 @@
 """Token extraction from pretrained MICE models and memory-mapped batch streaming."""
 
+from contextlib import nullcontext
 import json
 import logging
 from pathlib import Path
@@ -27,9 +28,13 @@ class MICEPretrainedTokenExtractor:
        yielding only surviving tokens.
     """
 
-    def __init__(self, recipe: SAERecipeConfig, device: torch.device):
+    def __init__(
+        self,
+        recipe: SAERecipeConfig,
+        device: Optional[torch.device] = None,
+        fabric: Optional[Any] = None,
+    ):
         self.recipe = recipe
-        self.device = device
 
         if recipe.model_loader is not None:
             scorer = recipe.model_loader.model
@@ -39,7 +44,21 @@ class MICEPretrainedTokenExtractor:
 
         scorer.initialize()
         self.scorer = scorer
-        self.model = scorer.hf_model.to(device).eval()
+
+        if fabric is not None:
+            self.fabric = fabric
+            self.device = fabric.device
+            scorer.setup_with_fabric(fabric)
+            self.model = scorer.hf_model.eval()
+        else:
+            self.fabric = None
+            self.device = (
+                device
+                if device is not None
+                else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            )
+            self.model = scorer.hf_model.to(self.device).eval()
+
         self.tokenizer = scorer.tokenizer
 
         # Dynamic hidden dimension from the model config
@@ -74,9 +93,15 @@ class MICEPretrainedTokenExtractor:
         )
 
         # Call the model's native document contextualization & pruning pipeline
-        d_hidden, doc_mask = self.model.encode_documents(
-            input_ids, doc_mask=attention_mask
+        autocast_ctx = (
+            self.fabric.autocast()
+            if getattr(self, "fabric", None) is not None
+            else nullcontext()
         )
+        with autocast_ctx:
+            d_hidden, doc_mask = self.model.encode_documents(
+                input_ids, doc_mask=attention_mask
+            )
 
         if doc_mask is None:
             mask = (

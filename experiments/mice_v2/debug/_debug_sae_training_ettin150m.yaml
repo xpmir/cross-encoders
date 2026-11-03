@@ -7,7 +7,10 @@ module: MICE.experiments.sae_training
 from_experiment: train_micev2_ettin150m_l12+4_v3
 
 encode_batch_size: 32
-requirements: duration=1h & cpu(cores=8, mem=16G) & cuda(mem=40G) * 1
+requirements: duration=1h & cpu(cores=8, mem=16G) & cuda(mem=30G) * 1
+
+fabric:
+    precision: bf16-mixed
 
 recipe:
     model_source: train_micev2_ettin150m_l12+4_v3
@@ -20,7 +23,6 @@ recipe:
     lr: 3.0e-4
     epochs: 1
     warmup_ratio: 0.05
-    bf16: true
     sae:
         features: 4096 # 4096 dictionary features for fast debug (production: 32768)
         k: 32
