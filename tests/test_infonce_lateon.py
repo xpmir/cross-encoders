@@ -1,7 +1,8 @@
 """Unit tests for the infoNCE_LateOn training recipe, dataset, sampler, and batchwise collation."""
 
+import math
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import datasets
 import pytest
@@ -303,6 +304,46 @@ def test_build_trainer_infonce_lateon(tmp_path):
         assert trainer_listwise.batch_size == 128 // 8
         assert isinstance(trainer_listwise.lossfn, ListwiseSoftmaxCrossEntropy)
         assert trainer_listwise.lossfn.temperature == pytest.approx(0.02)
+
+        # Test with lateon_in_batch_negatives=True and normalize_docs_per_batch=True
+        # Budget = 128 pairs, passages_per_query = 8 -> queries = isqrt(128 // 8) = 4
+        # Total pairs scored = 4 * (4 * 8) = 128 pairs
+        cfg.lateon_in_batch_negatives = True
+        cfg.normalize_docs_per_batch = True
+        trainer_in_batch_norm = build_trainer(cfg)
+        assert isinstance(trainer_in_batch_norm, BatchwiseTrainer)
+        assert trainer_in_batch_norm.batch_size == math.isqrt(128 // 8)  # 4
+        assert trainer_in_batch_norm.batch_size * (trainer_in_batch_norm.batch_size * 8) == 128
+
+
+from xpm_torch.base import Sampler
+
+
+class _DummyPairwiseSampler(Sampler[PairwiseItem]):
+    pass
+
+
+def test_build_trainer_infonce_normalization():
+    """Verify Losses.infoNCE normalizes batch_size to keep total scored pairs == optimization.batch_size."""
+    with patch("training_utils.msmarco_v1_docpairs_efficient_sampler") as mock_sampler:
+        mock_sampler.return_value = _DummyPairwiseSampler.C()
+        cfg = CE_FineTuning()
+        cfg.learner.loss = Losses.infoNCE.value
+        cfg.learner.optimization.batch_size = 128
+
+        # normalize_docs_per_batch = True:
+        # passages_per_query = 2 -> queries = isqrt(128 // 2) = 8
+        # Total pairs scored = 8 * (8 * 2) = 128 pairs
+        cfg.normalize_docs_per_batch = True
+        trainer_norm = build_trainer(cfg)
+        assert isinstance(trainer_norm, BatchwiseTrainer)
+        assert trainer_norm.batch_size == math.isqrt(128 // 2)  # 8
+        assert trainer_norm.batch_size * (trainer_norm.batch_size * 2) == 128
+
+        # normalize_docs_per_batch = False:
+        cfg.normalize_docs_per_batch = False
+        trainer_unnorm = build_trainer(cfg)
+        assert trainer_unnorm.batch_size == 128
 
 
 def test_fabric_apply_to_collection_product_and_base_items():

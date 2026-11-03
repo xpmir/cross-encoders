@@ -29,9 +29,9 @@ learner:
     loss: infoNCE_LateOn
     optimization:
         max_epochs: 6000 # 6k x 256 x 100 =  153M > 143M in dataset
-        batch_size: 64
+        batch_size: 128
         re_no_l2_regularization: ['\.bias$', '(?i)norm' ]
-    requirements: duration=2h & cpu(cores=16) & cuda(mem=80G) # H100
+    requirements: duration=20h & cpu(cores=16) & cuda(mem=80G) # H100
 
 evaluation: #default = Minified tests
     eval_checkpoint: "last"
@@ -44,6 +44,9 @@ evaluation: #default = Minified tests
 # retrieval:
 #     requirements: duration=1h & cpu(cores=16) & cuda(mem=40G)
 grid_search:
+    lateon_in_batch_negatives:
+        - true
+        - false
     learner.optimization.lr:
         - 1e-5 # best value for Mice-Ettin-68m (v1)
         - 3e-5 # value for ettin rerankers

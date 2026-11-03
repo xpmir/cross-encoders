@@ -4,6 +4,7 @@ import logging
 import os
 import shutil
 import json
+import math
 from typing import Callable, Optional, Any, Dict, Tuple, List
 from pathlib import Path
 import numpy as np
@@ -291,18 +292,28 @@ def build_trainer(cfg: CE_FineTuning) -> LossTrainer:
         )
     ## Not using this one
     elif loss_member is Losses.infoNCE:
+        passages_per_query = 2  # PairwiseItem has 1 positive + 1 hard negative
         batch_size = cfg.learner.optimization.batch_size
 
         if cfg.normalize_docs_per_batch:
-            batch_size = int(np.sqrt(batch_size))
-            passages_per_batch = batch_size * batch_size
-            logger.warning(
-                f"normalized batch size to {batch_size} to get {passages_per_batch} docs per batch"
+            # PairwiseInBatchNegativesSampler forms a (B, 2B) Cartesian product matrix:
+            # Total pairs = 2 * B^2. To normalize pairs to batch_size budget: B = isqrt(batch_size // 2)
+            queries_squared = max(1, batch_size // passages_per_query)
+            batch_size = max(1, math.isqrt(queries_squared))
+            docs_per_batch = batch_size * passages_per_query
+            pairs_per_batch = batch_size * docs_per_batch
+            logger.info(
+                f"[infoNCE] Normalized batch size to {batch_size} queries with in-batch negatives "
+                f"to get {pairs_per_batch} pairs scored per batch ({docs_per_batch} unique docs: "
+                f"{batch_size} positives + {batch_size} hard negatives, "
+                f"Cartesian matrix shape: ({batch_size}, {docs_per_batch}))"
             )
         else:
-            passages_per_batch = batch_size * batch_size
+            docs_per_batch = batch_size * passages_per_query
+            pairs_per_batch = batch_size * docs_per_batch
             logger.warning(
-                f"Not normalizing docs per batch for InfoNCE, {batch_size}**2 docs = {passages_per_batch} docs per batch"
+                f"[infoNCE] Not normalizing per batch: {batch_size} queries x {passages_per_query} docs = "
+                f"{docs_per_batch} docs per batch ({pairs_per_batch} pairs scored)"
             )
 
         return BatchwiseTrainer.C(
@@ -384,13 +395,38 @@ def build_trainer(cfg: CE_FineTuning) -> LossTrainer:
         batch_size = cfg.learner.optimization.batch_size
 
         if cfg.normalize_docs_per_batch:
-            batch_size = max(1, batch_size // passages_per_query)
-            logger.warning(
-                f"normalized batch size to {batch_size} to get {batch_size * passages_per_query} docs per batch"
-            )
+            if cfg.lateon_in_batch_negatives:
+                # With in-batch negatives, each query is scored against all B * passages_per_query docs:
+                # Total pairs = B^2 * passages_per_query.
+                # To normalize pairs to batch_size budget: B = isqrt(batch_size // passages_per_query)
+                queries_squared = max(1, batch_size // passages_per_query)
+                batch_size = max(1, math.isqrt(queries_squared))
+                docs_per_batch = batch_size * passages_per_query
+                pairs_per_batch = batch_size * docs_per_batch
+                logger.info(
+                    f"[infoNCE_LateOn] Normalized batch size to {batch_size} queries with in-batch negatives "
+                    f"to get {pairs_per_batch} pairs scored per batch ({docs_per_batch} unique docs: "
+                    f"{batch_size} positives + {batch_size * cfg.lateon_negatives_per_query} hard negatives, "
+                    f"Cartesian matrix shape: ({batch_size}, {docs_per_batch}))"
+                )
+            else:
+                batch_size = max(1, batch_size // passages_per_query)
+                docs_per_batch = batch_size * passages_per_query
+                pairs_per_batch = docs_per_batch
+                logger.info(
+                    f"[infoNCE_LateOn] Normalized batch size to {batch_size} queries (no in-batch negatives) "
+                    f"to get {pairs_per_batch} pairs/docs per batch"
+                )
         else:
+            docs_per_batch = batch_size * passages_per_query
+            pairs_per_batch = (
+                batch_size * docs_per_batch
+                if cfg.lateon_in_batch_negatives
+                else docs_per_batch
+            )
             logger.warning(
-                f"Not normalizing docs per batch, {passages_per_query} docs x {batch_size} = {batch_size * passages_per_query} docs per batch"
+                f"[infoNCE_LateOn] Not normalizing per batch: {batch_size} queries x {passages_per_query} docs = "
+                f"{docs_per_batch} docs per batch ({pairs_per_batch} pairs scored)"
             )
 
         shuffled_dataset_config = build_lateon_fine_tuning_data(
