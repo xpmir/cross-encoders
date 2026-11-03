@@ -4,7 +4,7 @@ import json
 import logging
 from pathlib import Path
 import random
-from typing import Any, Iterator, List, Optional
+from typing import Any, Iterator, List, Optional, Union
 
 import numpy as np
 import torch
@@ -217,15 +217,95 @@ class TokenBatches:
         return batch
 
 
+def _clean_corrupted_hf_cache(
+    dataset_source: str, subsets: Optional[List[str]] = None
+) -> None:
+    """Removes empty/corrupted HF cache subdirectories missing dataset_info.json.
+
+    In offline mode (HF_HUB_OFFLINE=1), HuggingFace datasets' `_find_hash_in_cache`
+    globs `cache_dir/<dataset>/<config>/*/*` and unconditionally attempts to read
+    `dataset_info.json`. If an aborted or uncompleted previous download left an empty
+    hash directory (e.g. from HEAD 85a8a10b...), `_find_hash_in_cache` crashes with
+    FileNotFoundError even when a valid revision (e.g. 7f07e868...) is present.
+    """
+    try:
+        import shutil
+        from datasets.config import HF_DATASETS_CACHE
+
+        repo_names = [dataset_source]
+        if dataset_source == "cross_encoder.ettin_reranker_v1_data":
+            repo_names.append("cross-encoder/ettin-reranker-v1-data")
+        elif "/" in dataset_source:
+            repo_names.append(dataset_source.replace("/", "."))
+
+        for repo in repo_names:
+            repo_dir = Path(HF_DATASETS_CACHE) / repo.replace("/", "___")
+            if not repo_dir.exists():
+                repo_dir = Path(HF_DATASETS_CACHE) / repo.replace("/", "---")
+            if not repo_dir.exists():
+                continue
+
+            target_subsets = subsets or [
+                d.name for d in repo_dir.iterdir() if d.is_dir()
+            ]
+            for sub in target_subsets:
+                sub_dir = repo_dir / sub
+                if not sub_dir.is_dir():
+                    continue
+                for version_dir in sub_dir.glob("*/*"):
+                    if (
+                        version_dir.is_dir()
+                        and not (version_dir / "dataset_info.json").exists()
+                    ):
+                        logger.warning(
+                            f"[stream_document_texts] Pruning corrupted HF cache directory missing dataset_info.json: {version_dir}"
+                        )
+                        shutil.rmtree(version_dir, ignore_errors=True)
+    except Exception as e:
+        logger.debug(
+            f"[stream_document_texts] Failed checking corrupted cache directories: {e}"
+        )
+
+
 def stream_document_texts(
-    dataset_source: str,
+    dataset_source: Union[str, Any, List[Any]],
     subsets: Optional[List[str]] = None,
     limit: Optional[int] = None,
+    download: bool = False,
 ) -> Iterator[str]:
-    """Streams document texts from Datamaestro collections or fallback texts."""
+    """Streams document texts offline from local Datamaestro collections or dataset configs."""
     from datamaestro import prepare_dataset
 
-    logger.info(f"[stream_document_texts] Preparing collection '{dataset_source}'")
+    # If dataset is already an instantiated object or list of dataset configs / samples:
+    if not isinstance(dataset_source, str):
+        count = 0
+
+        def _iter_source(src):
+            if isinstance(src, (list, tuple)):
+                for elem in src:
+                    extracted = _extract_doc_text(elem)
+                    if extracted is not None:
+                        yield extracted
+                    else:
+                        yield from _iter_source(elem)
+            else:
+                for elem in src:
+                    extracted = _extract_doc_text(elem)
+                    if extracted is not None:
+                        yield extracted
+                    else:
+                        yield from _iter_source(elem)
+
+        for text in _iter_source(dataset_source):
+            yield text
+            count += 1
+            if limit and count >= limit:
+                return
+        return
+
+    logger.info(
+        f"[stream_document_texts] Preparing collection '{dataset_source}' (download={download})"
+    )
 
     # Auto-resolve subsets if None and dataset declares a mandatory name axis
     if not subsets:
@@ -244,11 +324,18 @@ def stream_document_texts(
         except Exception as e:
             logger.debug(f"[stream_document_texts] Could not auto-resolve subsets: {e}")
 
+    # Prune corrupted cache directories missing dataset_info.json before loading
+    _clean_corrupted_hf_cache(dataset_source, subsets)
+
     try:
         count = 0
         if subsets:
             for sub in subsets:
-                ds = prepare_dataset(f"{dataset_source}[name={sub},streaming=true]")
+                # Use streaming=false to read from the local HuggingFace cache on disk
+                ds = prepare_dataset(
+                    f"{dataset_source}[name={sub},streaming=false]",
+                    download=download,
+                )
                 for item in ds:
                     text = _extract_doc_text(item)
                     if text:
@@ -257,7 +344,10 @@ def stream_document_texts(
                         if limit and count >= limit:
                             return
         else:
-            ds = prepare_dataset(f"{dataset_source}[streaming=true]")
+            ds = prepare_dataset(
+                f"{dataset_source}[streaming=false]",
+                download=download,
+            )
             for item in ds:
                 text = _extract_doc_text(item)
                 if text:

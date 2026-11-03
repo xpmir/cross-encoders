@@ -13,7 +13,7 @@ recipe:
     model_source: train_micev2_ettin150m_l12+4_v3
     dataset_source: cross_encoder.ettin_reranker_v1_data
     ettin_subsets:
-        - msmarco
+        - agnews
     max_cached_tokens: 100000 # 100k tokens (~150 MB) for quick debug verification (production: 10M)
     max_doc_length: 512
     batch_size: 512

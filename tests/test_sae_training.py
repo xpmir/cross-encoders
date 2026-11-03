@@ -280,3 +280,80 @@ def test_extract_doc_text_unwrapping():
     # 3. Simple text_item dict
     dict_item = {"document": {"text_item": SimpleTextItem(raw_text)}}
     assert _extract_doc_text(dict_item) == raw_text
+
+
+def test_stream_document_texts_offline_instantiated():
+    """Verify stream_document_texts works offline with instantiated datasets without downloading."""
+    from datamaestro_ir.data.base import ScoredDocument, SimpleTextItem
+    from datamaestro_ir.data.distillation import PointwiseDistillationSample
+    from MICE.sae.data import stream_document_texts
+
+    mock_samples = [
+        PointwiseDistillationSample(
+            query={"text_item": SimpleTextItem(f"query {i}")},
+            document=ScoredDocument(
+                {"text_item": SimpleTextItem(f"passage content {i}")},
+                score=1.0,
+            ),
+        )
+        for i in range(5)
+    ]
+
+    texts = list(stream_document_texts(mock_samples, limit=3))
+    assert len(texts) == 3
+    assert texts[0] == "passage content 0"
+    assert texts[1] == "passage content 1"
+    assert texts[2] == "passage content 2"
+
+
+def test_stream_document_texts_streaming_false_call(monkeypatch):
+    """Verify stream_document_texts calls prepare_dataset with streaming=false and download=False."""
+    import datamaestro
+    from datamaestro_ir.data.base import SimpleTextItem
+    from MICE.sae.data import stream_document_texts
+
+    called_ids = []
+
+    def mock_prepare_dataset(dataset_id, download=False):
+        called_ids.append((dataset_id, download))
+        return [{"document": {"text_item": SimpleTextItem("offline doc text")}}]
+
+    monkeypatch.setattr(datamaestro, "prepare_dataset", mock_prepare_dataset)
+
+    texts = list(
+        stream_document_texts(
+            dataset_source="cross_encoder.test_dataset",
+            subsets=["subset_a", "subset_b"],
+            limit=2,
+        )
+    )
+
+    assert texts == ["offline doc text", "offline doc text"]
+    assert ("cross_encoder.test_dataset[name=subset_a,streaming=false]", False) in called_ids
+
+
+def test_clean_corrupted_hf_cache(tmp_path, monkeypatch):
+    """Verify _clean_corrupted_hf_cache removes corrupted directories missing dataset_info.json."""
+    from pathlib import Path
+    import datasets.config
+    from MICE.sae.data import _clean_corrupted_hf_cache
+
+    monkeypatch.setattr(datasets.config, "HF_DATASETS_CACHE", str(tmp_path))
+
+    repo_dir = tmp_path / "cross-encoder___ettin-reranker-v1-data"
+    sub_dir = repo_dir / "agnews" / "0.0.0"
+
+    corrupted = sub_dir / "85a8a10b31163bee1851c85d07b632394ce183d3"
+    corrupted.mkdir(parents=True)
+
+    valid = sub_dir / "7f07e8686db233d934eacde4bf47a9995f73811e"
+    valid.mkdir(parents=True)
+    (valid / "dataset_info.json").write_text('{"config_name": "agnews"}')
+
+    assert corrupted.exists()
+    assert valid.exists()
+
+    _clean_corrupted_hf_cache("cross_encoder.ettin_reranker_v1_data", ["agnews"])
+
+    assert not corrupted.exists(), "Corrupted directory missing dataset_info.json must be pruned"
+    assert valid.exists(), "Valid directory with dataset_info.json must be preserved"

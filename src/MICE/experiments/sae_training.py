@@ -199,6 +199,22 @@ def run(helper, cfg: SAETrainingConfig):
         model_loader=model_loader,
     )
 
+    # Pre-cache dataset offline on login node before job submission
+    if (
+        isinstance(recipe_with_loader.dataset_source, str)
+        and recipe_with_loader.ettin_subsets
+    ):
+        from datamaestro import prepare_dataset
+
+        for sub in recipe_with_loader.ettin_subsets:
+            logger.info(
+                f"[SAETraining] Pre-caching dataset offline on login node: {recipe_with_loader.dataset_source}[name={sub},streaming=false]"
+            )
+            prepare_dataset(
+                f"{recipe_with_loader.dataset_source}[name={sub},streaming=false]",
+                download=True,
+            )
+
     # 1. Document token extraction and caching task
     tokens_task = PrepareSAETokens.C(
         recipe=recipe_with_loader,
