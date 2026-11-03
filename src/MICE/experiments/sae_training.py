@@ -12,6 +12,7 @@ import attr
 from experimaestro import RunMode
 from experimaestro.core.objects.config import copyconfig
 from experimaestro.experiments import ConfigurationBase, configuration
+from experimaestro.experiments.grid import GridSearch, generate_grid
 from experimaestro.launcherfinder import find_launcher
 from xpm_torch.configuration import FabricConfiguration
 from xpm_torch.experiments.configuration import Fabric
@@ -32,13 +33,13 @@ setup_logging(level=logging.INFO)
 class SaeSpecification:
     """Specification for Sparse Autoencoder hyperparameters in experiment YAMLs."""
 
-    features: int = 32768
+    features: GridSearch[int] = 32768
     """Number of dictionary features (M)."""
 
-    k: int = 32
+    k: GridSearch[int] = 32
     """Top-k active latents per token."""
 
-    backend: str = "native"
+    backend: GridSearch[str] = "native"
     """Implementation backend ('native' or 'custom')."""
 
 
@@ -46,66 +47,66 @@ class SaeSpecification:
 class SAERecipeSpecification:
     """Specification for token caching and SAE pretraining in experiment YAMLs."""
 
-    model_source: str = "train_micev2_ettin150m_l12+4_v3"
+    model_source: GridSearch[str] = "train_micev2_ettin150m_l12+4_v3"
     """Experiment ID, local checkpoint directory, or Hugging Face Hub repo of the pretrained MICE model."""
 
-    dataset_source: str = "cross_encoder.ettin_reranker_v1_data"
+    dataset_source: GridSearch[str] = "cross_encoder.ettin_reranker_v1_data"
     """Datamaestro collection identifier for document text streaming."""
 
-    ettin_subsets: Optional[List[str]] = None
+    ettin_subsets: GridSearch[Optional[List[str]]] = None
     """Optional list of subset names (e.g. ['msmarco_passages']) to restrict extraction."""
 
-    max_cached_tokens: int = 10_000_000
+    max_cached_tokens: GridSearch[int] = 10_000_000
     """Strict upper bound on cached tokens (~15 GB for d=768 in FP16, ~10 GB for d=512)."""
 
-    max_doc_length: int = 512
+    max_doc_length: GridSearch[int] = 512
     """Maximum sequence length when tokenizing documents."""
 
     # AuxK dead latent recovery (LightOn defaults)
-    aux_k: int = 1024
+    aux_k: GridSearch[int] = 1024
     """Number of dead latents to activate for residual error reconstruction."""
 
-    aux_coef: float = 0.0625
+    aux_coef: GridSearch[float] = 0.0625
     """Weight coefficient for auxiliary reconstruction loss."""
 
-    dead_steps: int = 2500
+    dead_steps: GridSearch[int] = 2500
     """Number of steps without firing before a latent is declared dead."""
 
-    balance_weight: float = 0.0
+    balance_weight: GridSearch[float] = 0.0
     """Weight coefficient for latent activation balance loss (default: 0.0)."""
 
-    balance_temperature: float = 1.0
+    balance_temperature: GridSearch[float] = 1.0
     """Softmax temperature for latent activation balance loss."""
 
     # Optimization
-    batch_size: int = 4096
+    batch_size: GridSearch[int] = 4096
     """Global token batch size."""
 
-    lr: float = 3e-4
+    lr: GridSearch[float] = 3e-4
     """Peak learning rate for AdamW optimizer."""
 
-    weight_decay: float = 0.0
+    weight_decay: GridSearch[float] = 0.0
     """AdamW weight decay."""
 
-    adam_beta1: float = 0.9
+    adam_beta1: GridSearch[float] = 0.9
     """AdamW beta1."""
 
-    adam_beta2: float = 0.999
+    adam_beta2: GridSearch[float] = 0.999
     """AdamW beta2."""
 
-    adam_epsilon: float = 1e-8
+    adam_epsilon: GridSearch[float] = 1e-8
     """AdamW numerical stability epsilon."""
 
-    epochs: int = 3
+    epochs: GridSearch[int] = 3
     """Number of training passes over the cached tokens."""
 
-    warmup_ratio: float = 0.05
+    warmup_ratio: GridSearch[float] = 0.05
     """Fraction of total training steps dedicated to linear warmup."""
 
-    schedule_token_fraction: float = 0.995
+    schedule_token_fraction: GridSearch[float] = 0.995
     """Fraction of cached tokens used to compute the cosine decay schedule."""
 
-    seed: int = 42
+    seed: GridSearch[int] = 42
     """Random seed for weight initialization and document batch shuffling."""
 
     sae: SaeSpecification = attr.Factory(SaeSpecification)
@@ -155,19 +156,19 @@ class SAETrainingConfig(ConfigurationBase):
     )
     """SAE recipe specifying model source, dataset, token cap, and optimization parameters."""
 
-    from_experiment: Optional[str] = None
+    from_experiment: GridSearch[Optional[str]] = None
     """Optional top-level shortcut alias for recipe.model_source."""
 
     requirements: str = "gpu"
     """Experimaestro launcher requirements (e.g. 'gpu', 'cuda', 'gpu_p5')."""
 
-    encode_batch_size: int = 32
+    encode_batch_size: GridSearch[int] = 32
     """Batch size for document token extraction through the pretrained MICE bottom layers."""
 
     fabric: Fabric = attr.Factory(Fabric)
     """Configuration for Fabric device management (precision, accelerator, devices)."""
 
-    precision: Optional[str] = None
+    precision: GridSearch[Optional[str]] = None
     """Optional top-level precision setting (e.g. 'bf16-mixed')."""
 
     def get_task_recipe(
@@ -187,17 +188,20 @@ class SAETrainingConfig(ConfigurationBase):
         )
 
 
-@learning_experiment()
-def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
-    launcher = find_launcher(cfg.requirements)
+def run_one_config(
+    helper: LearningExperimentHelper,
+    cfg: SAETrainingConfig,
+    grid_search_id: str,
+    cfg_tags: dict,
+    tokens_task: PrepareSAETokens,
+    model_loader: Optional[ModuleLoader],
+    launcher,
+) -> TrainSAE:
     model_source = cfg.from_experiment or (
         cfg.recipe.model_source
         if isinstance(cfg.recipe, (SAERecipeSpecification, SAERecipeConfig))
         else "train_micev2_ettin150m_l12+4_v3"
     )
-    logger.info(f"[SAETraining] Resolving pretrained MICE model: {model_source}")
-    model_loader = resolve_trained_model_loader(model_source)
-
     recipe_with_loader = cfg.get_task_recipe(
         model_source=model_source,
         model_loader=model_loader,
@@ -217,43 +221,22 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
     ):
         fabric_config.precision = cfg.precision
 
-    # Pre-cache dataset offline on login node before job submission
-    if (
-        isinstance(recipe_with_loader.dataset_source, str)
-        and recipe_with_loader.ettin_subsets
-    ):
-        from datamaestro import prepare_dataset
-
-        for sub in recipe_with_loader.ettin_subsets:
-            logger.info(
-                f"[SAETraining] Pre-caching dataset offline on login node: {recipe_with_loader.dataset_source}[name={sub},streaming=false]"
-            )
-            prepare_dataset(
-                f"{recipe_with_loader.dataset_source}[name={sub},streaming=false]",
-                download=True,
-            )
-
-    # 1. Document token extraction and caching task
-    tokens_task = PrepareSAETokens.C(
+    # Sparse Autoencoder pretraining task
+    train_task = TrainSAE.C(
+        token_cache=tokens_task,
         recipe=recipe_with_loader,
-        encode_batch_size=cfg.encode_batch_size,
         fabric_config=fabric_config,
-    ).submit(launcher=launcher)
+    ).tag("model", model_source)
 
-    # 2. Sparse Autoencoder pretraining task
-    train_task = (
-        TrainSAE.C(
-            token_cache=tokens_task,
-            recipe=recipe_with_loader,
-            fabric_config=fabric_config,
-        )
-        .tag("model", model_source)
-        .tag(
-            "sae",
-            f"k{recipe_with_loader.sae.k}_f{recipe_with_loader.sae.features}",
-        )
-        .submit(launcher=launcher)
-    )
+    for k, v in cfg_tags.items():
+        train_task = train_task.tag(k, str(v))
+
+    if "k" not in cfg_tags and "sae" not in cfg_tags:
+        train_task = train_task.tag("k", str(recipe_with_loader.sae.k))
+    if "features" not in cfg_tags and "sae" not in cfg_tags:
+        train_task = train_task.tag("features", str(recipe_with_loader.sae.features))
+
+    train_task = train_task.submit(launcher=launcher)
 
     if helper.xp.run_mode == RunMode.NORMAL:
         helper.tensorboard_service.add(train_task, train_task.logpath)
@@ -261,6 +244,99 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
         logger.debug("Skipping TensorBoard service registration in dry-run mode")
 
     logger.info(
-        f"[SAETraining] Submitted SAE training DAG: {tokens_task} -> {train_task}"
+        f"[SAETraining] Submitted SAE training task: {train_task} (tags: {cfg_tags})"
     )
     return train_task
+
+
+@learning_experiment()
+def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
+    launcher = find_launcher(cfg.requirements)
+
+    all_configs, all_tags = generate_grid(cfg)
+    if not all_configs:
+        raise ValueError(
+            f"generate_grid returned 0 configurations for {getattr(cfg, 'id', 'sae_training')}. "
+            "Please check your grid_search configuration or parameter definitions."
+        )
+
+    # Simplify tags keys (e.g., 'recipe.sae.k' -> 'k')
+    new_all_tags = []
+    for cfg_tags in all_tags:
+        simple_tags = {}
+        for k, v in cfg_tags.items():
+            simple_key = k.split(".")[-1]
+            if simple_key in simple_tags:
+                simple_tags[k] = v
+            else:
+                simple_tags[simple_key] = v
+        new_all_tags.append(simple_tags)
+    all_tags = new_all_tags
+
+    base_config = all_configs[0]
+    model_source = base_config.from_experiment or (
+        base_config.recipe.model_source
+        if isinstance(base_config.recipe, (SAERecipeSpecification, SAERecipeConfig))
+        else "train_micev2_ettin150m_l12+4_v3"
+    )
+    logger.info(f"[SAETraining] Resolving pretrained MICE model: {model_source}")
+    model_loader = resolve_trained_model_loader(model_source)
+
+    base_recipe = base_config.get_task_recipe(
+        model_source=model_source,
+        model_loader=model_loader,
+    )
+
+    base_fabric_config = (
+        base_config.fabric.get_config()
+        if hasattr(base_config, "fabric") and base_config.fabric is not None
+        else (
+            FabricConfiguration.C(precision=base_config.precision)
+            if getattr(base_config, "precision", None)
+            else FabricConfiguration.C()
+        )
+    )
+    if getattr(base_config, "precision", None) and (
+        base_fabric_config.precision is None or base_fabric_config.precision == "auto"
+    ):
+        base_fabric_config.precision = base_config.precision
+
+    # Pre-cache dataset offline on login node before job submission
+    if isinstance(base_recipe.dataset_source, str) and base_recipe.ettin_subsets:
+        from datamaestro import prepare_dataset
+
+        for sub in base_recipe.ettin_subsets:
+            logger.info(
+                f"[SAETraining] Pre-caching dataset offline on login node: {base_recipe.dataset_source}[name={sub},streaming=false]"
+            )
+            prepare_dataset(
+                f"{base_recipe.dataset_source}[name={sub},streaming=false]",
+                download=True,
+            )
+
+    # 1. Document token extraction and caching task (run once before the loop)
+    tokens_task = PrepareSAETokens.C(
+        recipe=base_recipe,
+        encode_batch_size=base_config.encode_batch_size,
+        fabric_config=base_fabric_config,
+    ).submit(launcher=launcher)
+
+    # 2. Sparse Autoencoder pretraining tasks loop
+    train_tasks = []
+    for sub_cfg, cfg_tags in zip(all_configs, all_tags):
+        tagspath = "_".join(f"{k}={v}" for k, v in cfg_tags.items()) if cfg_tags else ""
+        train_task = run_one_config(
+            helper=helper,
+            cfg=sub_cfg,
+            grid_search_id=tagspath,
+            cfg_tags=cfg_tags,
+            tokens_task=tokens_task,
+            model_loader=model_loader,
+            launcher=launcher,
+        )
+        train_tasks.append(train_task)
+
+    logger.info(
+        f"[SAETraining] Submitted {len(train_tasks)} SAE training task(s) across grid."
+    )
+    return train_tasks if len(train_tasks) > 1 else train_tasks[0]

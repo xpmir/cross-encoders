@@ -37,12 +37,26 @@ class MICEPretrainedTokenExtractor:
         self.recipe = recipe
 
         if recipe.model_loader is not None:
-            scorer = recipe.model_loader.model
+            loader = recipe.model_loader
         else:
             loader = resolve_trained_model_loader(recipe.model_source)
-            scorer = loader.model
 
-        scorer.initialize()
+        loader_inst = loader.instance() if hasattr(loader, "instance") else loader
+        if hasattr(loader_inst, "execute"):
+            loader_inst.execute()
+        scorer = loader_inst.model
+        if hasattr(scorer, "instance"):
+            scorer = scorer.instance()
+        if not getattr(scorer, "_initialized", False):
+            scorer.initialize()
+        model_dir = Path(getattr(loader_inst, "path", recipe.model_source))
+        if (
+            hasattr(scorer, "load_model")
+            and model_dir.is_dir()
+            and not getattr(scorer, "_loaded", False)
+        ):
+            scorer.load_model(model_dir)
+
         self.scorer = scorer
 
         if fabric is not None:

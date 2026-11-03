@@ -204,6 +204,7 @@ def test_init_mice_with_sae_grafting(tmp_path):
 def test_sae_training_config_yaml_validation():
     """Verify that Experimaestro validate_attrs correctly parses YAML dicts into SAETrainingConfig."""
     import yaml
+    from experimaestro.experiments.grid import generate_grid
     from experimaestro.utils.config import validate_attrs
     from MICE.experiments.sae_training import (
         SAETrainingConfig,
@@ -235,7 +236,9 @@ def test_sae_training_config_yaml_validation():
         dead_steps: 50
     """
     raw_dict = yaml.safe_load(yaml_data)
-    cfg = validate_attrs(SAETrainingConfig, raw_dict)
+    raw_cfg = validate_attrs(SAETrainingConfig, raw_dict)
+    all_cfgs, _ = generate_grid(raw_cfg)
+    cfg = all_cfgs[0]
 
     assert cfg.id == "test_sae_debug"
     assert cfg.title == "Test SAE Debug"
@@ -252,6 +255,65 @@ def test_sae_training_config_yaml_validation():
     assert task_recipe.sae.features == 1024
     assert task_recipe.sae.k == 16
     assert task_recipe.batch_size == 256
+
+
+def test_sae_training_grid_search_and_tagging(tmp_path):
+    """Verify that generate_grid expands grid_search configurations and tags TrainSAE tasks."""
+    import yaml
+    from experimaestro.experiments.grid import generate_grid
+    from experimaestro.utils.config import validate_attrs
+    from xpm_torch.configuration import FabricConfiguration
+    from MICE.experiments.sae_training import SAETrainingConfig
+    from MICE.sae.tasks import TrainSAE, SAETokenCache
+
+    yaml_data = """
+    id: test_sae_grid
+    requirements: cpu(cores=2)
+    grid_search:
+        recipe.sae.k: [16, 32]
+        recipe.lr: [1.0e-4, 3.0e-4]
+    recipe:
+        model_source: test_model
+        dataset_source: test_dataset
+        sae:
+            features: 2048
+            k: 16
+    """
+    raw_dict = yaml.safe_load(yaml_data)
+    cfg = validate_attrs(SAETrainingConfig, raw_dict)
+    all_configs, all_tags = generate_grid(cfg)
+
+    assert len(all_configs) == 4
+    assert len(all_tags) == 4
+
+    dummy_tokens_task = SAETokenCache.C(
+        path=tmp_path / "cache",
+        recipe=all_configs[0].get_task_recipe(model_source="test_model"),
+        d_model=64,
+        total_tokens=1000,
+    )
+
+    for sub_cfg, cfg_tags in zip(all_configs, all_tags):
+        simple_tags = {k.split(".")[-1]: v for k, v in cfg_tags.items()}
+        task_recipe = sub_cfg.get_task_recipe(model_source="test_model")
+        train_task = TrainSAE.C(
+            token_cache=dummy_tokens_task,
+            recipe=task_recipe,
+            fabric_config=FabricConfiguration.C(),
+        ).tag("model", "test_model")
+
+        for k, v in simple_tags.items():
+            train_task = train_task.tag(k, str(v))
+        if "k" not in simple_tags and "sae" not in simple_tags:
+            train_task = train_task.tag("k", str(task_recipe.sae.k))
+        if "features" not in simple_tags and "sae" not in simple_tags:
+            train_task = train_task.tag("features", str(task_recipe.sae.features))
+
+        tags = train_task.tags()
+        assert tags["model"] == "test_model"
+        assert int(tags["k"]) in [16, 32]
+        assert float(tags["lr"]) in [1.0e-4, 3.0e-4]
+        assert tags["features"] == "2048"
 
 
 def test_extract_doc_text_unwrapping():

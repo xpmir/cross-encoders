@@ -30,3 +30,10 @@ recipe:
     aux_k: 512
     aux_coef: 0.0625
     dead_steps: 100
+
+grid_search:
+    recipe.sae.k:
+        - 32
+        - 16
+        - 8
+        - 4
