@@ -198,6 +198,9 @@ class TrainSAE(Task):
 
     def execute(self) -> None:
         devices_cfg = getattr(self.fabric_config, "devices", None)
+        strategy_cfg = getattr(self.fabric_config, "strategy", None)
+        is_ddp = isinstance(strategy_cfg, str) and "ddp" in strategy_cfg.lower()
+
         num_devices = 1
         if isinstance(devices_cfg, (list, tuple)):
             num_devices = len(devices_cfg)
@@ -208,10 +211,10 @@ class TrainSAE(Task):
         elif devices_cfg == "auto" and torch.cuda.is_available():
             num_devices = torch.cuda.device_count()
 
-        if num_devices > 1:
+        if num_devices > 1 or is_ddp:
             logger.warning(
-                f"[TrainSAE] Multiple devices configured (devices={devices_cfg}). "
-                "Multi-device / DDP training is not supported for TrainSAE; running on a single device."
+                f"[TrainSAE] Multiple devices ({devices_cfg}) or DDP strategy ({strategy_cfg}) detected: "
+                "DDP not implemented; falling back to a single device."
             )
             import lightning as L
 

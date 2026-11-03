@@ -490,11 +490,11 @@ def test_train_sae_multi_device_warning_and_tensorboard(tmp_path, caplog):
         )
         if num_devices > 1:
             logging.getLogger("mice.sae.tasks").warning(
-                f"[TrainSAE] Multiple devices detected (devices={devices_cfg}). "
-                "Multi-device / DDP training is not currently supported for TrainSAE; using single device."
+                f"[TrainSAE] Multiple devices ({devices_cfg}) detected: "
+                "DDP not implemented; falling back to a single device."
             )
 
-    assert "Multiple devices detected" in caplog.text
+    assert "DDP not implemented" in caplog.text
 
     from torch.utils.tensorboard import SummaryWriter
 
