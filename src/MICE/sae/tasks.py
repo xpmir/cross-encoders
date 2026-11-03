@@ -220,7 +220,7 @@ class TrainSAE(Task):
         )
 
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        if device.type == "cuda":
+        if device.type == "cuda" and device.index is not None:
             torch.cuda.set_device(device)
 
         self.logpath.mkdir(parents=True, exist_ok=True)
