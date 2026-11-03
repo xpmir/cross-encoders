@@ -8,7 +8,7 @@ import random
 from typing import Optional
 
 import torch
-from experimaestro import Config, Meta, Param, PathGenerator, Task, field
+from experimaestro import Config, Meta, Param, PathGenerator, Task, field, tqdm
 from xpm_torch.configuration import FabricConfiguration
 
 from MICE.sae.config import SAERecipeConfig
@@ -81,41 +81,44 @@ class PrepareSAETokens(Task):
         )
 
         batch_texts = []
-        with temp_bin.open("wb") as stream:
-            for text in stream_document_texts(
-                dataset_source=self.recipe.dataset_source,
-                subsets=self.recipe.ettin_subsets,
-            ):
-                batch_texts.append(text)
-                if len(batch_texts) >= self.encode_batch_size:
-                    arrays = extractor.encode_batch(batch_texts)
-                    batch_texts.clear()
+        with tqdm(total=cap, desc="Caching SAE tokens", unit="tok") as pbar:
+            with temp_bin.open("wb") as stream:
+                for text in stream_document_texts(
+                    dataset_source=self.recipe.dataset_source,
+                    subsets=self.recipe.ettin_subsets,
+                ):
+                    batch_texts.append(text)
+                    if len(batch_texts) >= self.encode_batch_size:
+                        arrays = extractor.encode_batch(batch_texts)
+                        batch_texts.clear()
 
+                        for arr in arrays:
+                            needed = cap - total_tokens
+                            if len(arr) > needed:
+                                arr = arr[:needed]
+
+                            stream.write(arr.tobytes())
+                            total_tokens += len(arr)
+                            pbar.update(len(arr))
+
+                            if total_tokens >= cap:
+                                break
+
+                    if total_tokens >= cap:
+                        break
+
+                # Flush any remaining texts if below cap
+                if batch_texts and total_tokens < cap:
+                    arrays = extractor.encode_batch(batch_texts)
                     for arr in arrays:
                         needed = cap - total_tokens
                         if len(arr) > needed:
                             arr = arr[:needed]
-
                         stream.write(arr.tobytes())
                         total_tokens += len(arr)
-
+                        pbar.update(len(arr))
                         if total_tokens >= cap:
                             break
-
-                if total_tokens >= cap:
-                    break
-
-            # Flush any remaining texts if below cap
-            if batch_texts and total_tokens < cap:
-                arrays = extractor.encode_batch(batch_texts)
-                for arr in arrays:
-                    needed = cap - total_tokens
-                    if len(arr) > needed:
-                        arr = arr[:needed]
-                    stream.write(arr.tobytes())
-                    total_tokens += len(arr)
-                    if total_tokens >= cap:
-                        break
 
         temp_bin.replace(bin_path)
 
@@ -321,156 +324,164 @@ class TrainSAE(Task):
 
         # 4. Pretraining Loop
         pending_batch: Optional[torch.Tensor] = first_batch
-        for step in range(total_steps):
-            x = pending_batch if pending_batch is not None else next(batcher)
-            pending_batch = None
+        with tqdm(total=total_steps, desc="Training SAE", unit="step") as pbar:
+            for step in range(total_steps):
+                x = pending_batch if pending_batch is not None else next(batcher)
+                pending_batch = None
 
-            optimizer.zero_grad(set_to_none=True)
+                optimizer.zero_grad(set_to_none=True)
 
-            with fabric.autocast():
-                loss, recon, values, indices, mse, aux, balance = model(x)
+                with fabric.autocast():
+                    loss, recon, values, indices, mse, aux, balance = model(x)
 
-            if not torch.isfinite(loss):
-                raise FloatingPointError(
-                    f"[TrainSAE] Non-finite loss at step {step}: {loss.item()}"
-                )
-
-            loss.backward()
-
-            # Orthogonalize decoder gradients to stay on unit sphere
-            model.project_decoder_gradient()
-
-            optimizer.step()
-            scheduler.step()
-
-            # Re-normalize decoder atoms and update firing counters
-            model.after_step(values, indices)
-
-            # Metric logging: step 0 (immediate feedback), periodic log_steps, and final step
-            if (
-                step == 0
-                or (step + 1) % self.log_steps == 0
-                or (step + 1) == total_steps
-            ):
-                with torch.no_grad():
-                    moments = torch.cat(
-                        [
-                            x.sum(0),
-                            x.square().sum(0),
-                            (recon.float() - x).square().sum().view(1),
-                            torch.stack([loss.detach(), mse, aux, balance]),
-                        ]
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(
+                        f"[TrainSAE] Non-finite loss at step {step}: {loss.item()}"
                     )
 
-                    d = cache.d_model
-                    variance = (
-                        moments[d : 2 * d] - moments[:d].square() / recipe.batch_size
-                    ).sum()
-                    fvu = float(moments[2 * d] / variance.clamp_min(1e-12))
-                    dead_pct = float(
-                        (model.steps_since_fired > recipe.dead_steps).float().mean()
-                        * 100
-                    )
-                    current_lr = scheduler.get_last_lr()[0]
+                loss.backward()
 
-                    # Sparsity & Rate-Distortion Metrics
-                    l0_mean = float((values > 0).float().sum(dim=-1).mean().item())
+                # Orthogonalize decoder gradients to stay on unit sphere
+                model.project_decoder_gradient()
 
-                    pos_values = values.clamp_min(0.0)
-                    val_sums = pos_values.sum(dim=-1, keepdim=True).clamp_min(1e-8)
-                    val_cumsum = pos_values.cumsum(dim=-1)
-                    normed_cumsum = val_cumsum / val_sums
+                optimizer.step()
+                scheduler.step()
 
-                    k90 = float(
-                        (normed_cumsum < 0.90)
-                        .sum(dim=-1)
-                        .float()
-                        .add(1.0)
-                        .clamp_max(float(model.k))
-                        .mean()
-                        .item()
-                    )
-                    k95 = float(
-                        (normed_cumsum < 0.95)
-                        .sum(dim=-1)
-                        .float()
-                        .add(1.0)
-                        .clamp_max(float(model.k))
-                        .mean()
-                        .item()
-                    )
+                # Re-normalize decoder atoms and update firing counters
+                model.after_step(values, indices)
 
-                    probs = (pos_values / val_sums).clamp_min(1e-12)
-                    entropy = -(probs * probs.log()).sum(dim=-1).mean()
-                    effective_dims = float(entropy.exp().item())
-
-                    terms = values.unsqueeze(-1) * model.W_dec[indices]
-                    cum_recon = terms.cumsum(dim=1) + model.b_dec
-
-                    var_denom = variance.clamp_min(1e-12)
-                    cutoffs = sorted(
-                        set(
-                            [c for c in [1, 2, 4, 8, 16, 32, 64] if c < model.k]
-                            + [model.k]
+                # Metric logging: periodic log_steps and final step
+                if (
+                    step == 0
+                    or (step + 1) % self.log_steps == 0
+                    or (step + 1) == total_steps
+                ):
+                    with torch.no_grad():
+                        moments = torch.cat(
+                            [
+                                x.sum(0),
+                                x.square().sum(0),
+                                (recon.float() - x).square().sum().view(1),
+                                torch.stack([loss.detach(), mse, aux, balance]),
+                            ]
                         )
-                    )
-                    truncated_fvu = {}
-                    for c in cutoffs:
-                        recon_c = cum_recon[:, c - 1]
-                        res_sq = (recon_c.float() - x.float()).square().sum()
-                        truncated_fvu[f"fvu_k{c}"] = float(res_sq / var_denom)
 
-                    metrics = {
-                        "step": step + 1,
-                        "tokens_seen": (step + 1) * recipe.batch_size,
-                        "loss": float(moments[-4]),
-                        "mse": float(moments[-3]),
-                        "aux": float(moments[-2]),
-                        "balance": float(moments[-1]),
-                        "fvu": fvu,
-                        "dead_latents_pct": dead_pct,
-                        "l0": l0_mean,
-                        "k90": k90,
-                        "k95": k95,
-                        "effective_dims": effective_dims,
-                        **truncated_fvu,
-                        "lr": current_lr,
-                    }
+                        d = cache.d_model
+                        variance = (
+                            moments[d : 2 * d]
+                            - moments[:d].square() / recipe.batch_size
+                        ).sum()
+                        fvu = float(moments[2 * d] / variance.clamp_min(1e-12))
+                        dead_pct = float(
+                            (model.steps_since_fired > recipe.dead_steps).float().mean()
+                            * 100
+                        )
+                        current_lr = scheduler.get_last_lr()[0]
 
-                with (self.output_dir / "metrics.jsonl").open("a") as f:
-                    f.write(json.dumps(metrics) + "\n")
-                if writer is not None:
-                    writer.add_scalar("loss/total", metrics["loss"], step + 1)
-                    writer.add_scalar("loss/mse", metrics["mse"], step + 1)
-                    writer.add_scalar("loss/aux", metrics["aux"], step + 1)
-                    writer.add_scalar("loss/balance", metrics["balance"], step + 1)
-                    writer.add_scalar("sae/fvu", metrics["fvu"], step + 1)
-                    writer.add_scalar(
-                        "sae/dead_latents_pct",
-                        metrics["dead_latents_pct"],
-                        step + 1,
-                    )
-                    writer.add_scalar("sae/sparsity/l0", l0_mean, step + 1)
-                    writer.add_scalar("sae/sparsity/k90", k90, step + 1)
-                    writer.add_scalar("sae/sparsity/k95", k95, step + 1)
-                    writer.add_scalar(
-                        "sae/sparsity/effective_dims", effective_dims, step + 1
-                    )
-                    for c_key, fvu_c in truncated_fvu.items():
+                        # Sparsity & Rate-Distortion Metrics
+                        l0_mean = float((values > 0).float().sum(dim=-1).mean().item())
+
+                        pos_values = values.clamp_min(0.0)
+                        val_sums = pos_values.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                        val_cumsum = pos_values.cumsum(dim=-1)
+                        normed_cumsum = val_cumsum / val_sums
+
+                        k90 = float(
+                            (normed_cumsum < 0.90)
+                            .sum(dim=-1)
+                            .float()
+                            .add(1.0)
+                            .clamp_max(float(model.k))
+                            .mean()
+                            .item()
+                        )
+                        k95 = float(
+                            (normed_cumsum < 0.95)
+                            .sum(dim=-1)
+                            .float()
+                            .add(1.0)
+                            .clamp_max(float(model.k))
+                            .mean()
+                            .item()
+                        )
+
+                        probs = (pos_values / val_sums).clamp_min(1e-12)
+                        entropy = -(probs * probs.log()).sum(dim=-1).mean()
+                        effective_dims = float(entropy.exp().item())
+
+                        terms = values.unsqueeze(-1) * model.W_dec[indices]
+                        cum_recon = terms.cumsum(dim=1) + model.b_dec
+
+                        var_denom = variance.clamp_min(1e-12)
+                        cutoffs = sorted(
+                            set(
+                                [c for c in [1, 2, 4, 8, 16, 32, 64] if c < model.k]
+                                + [model.k]
+                            )
+                        )
+                        truncated_fvu = {}
+                        for c in cutoffs:
+                            recon_c = cum_recon[:, c - 1]
+                            res_sq = (recon_c.float() - x.float()).square().sum()
+                            truncated_fvu[f"fvu_k{c}"] = float(res_sq / var_denom)
+
+                        metrics = {
+                            "step": step + 1,
+                            "tokens_seen": (step + 1) * recipe.batch_size,
+                            "loss": float(moments[-4]),
+                            "mse": float(moments[-3]),
+                            "aux": float(moments[-2]),
+                            "balance": float(moments[-1]),
+                            "fvu": fvu,
+                            "dead_latents_pct": dead_pct,
+                            "l0": l0_mean,
+                            "k90": k90,
+                            "k95": k95,
+                            "effective_dims": effective_dims,
+                            **truncated_fvu,
+                            "lr": current_lr,
+                        }
+
+                    with (self.output_dir / "metrics.jsonl").open("a") as f:
+                        f.write(json.dumps(metrics) + "\n")
+                    if writer is not None:
+                        writer.add_scalar("loss/total", metrics["loss"], step + 1)
+                        writer.add_scalar("loss/mse", metrics["mse"], step + 1)
+                        writer.add_scalar("loss/aux", metrics["aux"], step + 1)
+                        writer.add_scalar("loss/balance", metrics["balance"], step + 1)
+                        writer.add_scalar("sae/fvu", metrics["fvu"], step + 1)
                         writer.add_scalar(
-                            f"sae/rate_distortion/{c_key}", fvu_c, step + 1
+                            "sae/dead_latents_pct",
+                            metrics["dead_latents_pct"],
+                            step + 1,
                         )
-                    writer.add_scalar("optim/lr", metrics["lr"], step + 1)
-                logger.info(
-                    f"Step {step + 1:6d}/{total_steps} | Loss: {metrics['loss']:.4f} | "
-                    f"MSE: {metrics['mse']:.4f} | FVU: {fvu:.4f} | k90: {k90:.1f} | k95: {k95:.1f} | "
-                    f"Dead: {dead_pct:.1f}% | LR: {current_lr:.2e}"
-                )
+                        writer.add_scalar("sae/sparsity/l0", l0_mean, step + 1)
+                        writer.add_scalar("sae/sparsity/k90", k90, step + 1)
+                        writer.add_scalar("sae/sparsity/k95", k95, step + 1)
+                        writer.add_scalar(
+                            "sae/sparsity/effective_dims", effective_dims, step + 1
+                        )
+                        for c_key, fvu_c in truncated_fvu.items():
+                            writer.add_scalar(
+                                f"sae/rate_distortion/{c_key}", fvu_c, step + 1
+                            )
+                        writer.add_scalar("optim/lr", metrics["lr"], step + 1)
 
-            if (step + 1) % self.save_steps == 0 and (step + 1) != total_steps:
-                ckpt_dir = self.output_dir / f"checkpoint-{step + 1}"
-                ckpt_dir.mkdir(parents=True, exist_ok=True)
-                model.save_bottleneck_state(ckpt_dir / "sae.safetensors")
+                    pbar.set_postfix(
+                        {
+                            "fvu": f"{fvu:.4f}",
+                            "k90": f"{k90:.1f}",
+                            "dead": f"{dead_pct:.1f}%",
+                        },
+                        refresh=False,
+                    )
+
+                pbar.update(1)
+
+                if (step + 1) % self.save_steps == 0 and (step + 1) != total_steps:
+                    ckpt_dir = self.output_dir / f"checkpoint-{step + 1}"
+                    ckpt_dir.mkdir(parents=True, exist_ok=True)
+                    model.save_bottleneck_state(ckpt_dir / "sae.safetensors")
 
         # 5. Save final checkpoint and configuration
         final_dir = self.output_dir / "final"
