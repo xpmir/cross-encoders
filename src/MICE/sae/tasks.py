@@ -3,13 +3,11 @@
 import json
 import logging
 import math
-import os
 from pathlib import Path
 import random
 from typing import Optional
 
 import torch
-import torch.distributed as dist
 from experimaestro import Config, Meta, Param, PathGenerator, Task, field
 from xpm_torch.configuration import FabricConfiguration
 
@@ -199,7 +197,6 @@ class TrainSAE(Task):
     """Fabric configuration for device management and precision."""
 
     def execute(self) -> None:
-        world_size = int(os.environ.get("WORLD_SIZE", "1"))
         devices_cfg = getattr(self.fabric_config, "devices", None)
         num_devices = 1
         if isinstance(devices_cfg, (list, tuple)):
@@ -211,10 +208,10 @@ class TrainSAE(Task):
         elif devices_cfg == "auto" and torch.cuda.is_available():
             num_devices = torch.cuda.device_count()
 
-        if world_size > 1 or num_devices > 1:
+        if num_devices > 1:
             logger.warning(
-                f"[TrainSAE] Multiple devices detected (world_size={world_size}, devices={devices_cfg}). "
-                "Multi-device / DDP training is not currently supported for TrainSAE; using single device."
+                f"[TrainSAE] Multiple devices configured (devices={devices_cfg}). "
+                "Multi-device / DDP training is not supported for TrainSAE; running on a single device."
             )
 
         is_bf16 = (
@@ -222,29 +219,14 @@ class TrainSAE(Task):
             and "bf16" in str(self.fabric_config.precision).lower()
         )
 
-        rank = int(os.environ.get("RANK", "0"))
-        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-
-        device = (
-            torch.device("cuda", local_rank)
-            if torch.cuda.is_available()
-            else torch.device("cpu")
-        )
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         if device.type == "cuda":
             torch.cuda.set_device(device)
 
-        if world_size > 1 and not dist.is_initialized():
-            dist.init_process_group(
-                "nccl" if device.type == "cuda" else "gloo",
-                device_id=device if device.type == "cuda" else None,
-            )
+        self.logpath.mkdir(parents=True, exist_ok=True)
+        from torch.utils.tensorboard import SummaryWriter
 
-        writer = None
-        if rank == 0:
-            self.logpath.mkdir(parents=True, exist_ok=True)
-            from torch.utils.tensorboard import SummaryWriter
-
-            writer = SummaryWriter(self.logpath)
+        writer = SummaryWriter(self.logpath)
 
         recipe = self.recipe
         torch.manual_seed(recipe.seed)
@@ -283,44 +265,25 @@ class TrainSAE(Task):
         ).to(device)
 
         # 1. Initialize dictionary atoms from sampled tokens
-        if rank == 0:
-            init_tokens = cache.sample_tokens(
-                features * 2, rng=random.Random(recipe.seed)
-            )
-            model.initialize(init_tokens, rng=random.Random(recipe.seed))
-
-        if world_size > 1:
-            # Broadcast initialized weights to all ranks
-            for p in model.parameters():
-                dist.broadcast(p.data, src=0)
+        logger.info(
+            f"[TrainSAE] Sampling {features * 2} tokens to initialize dictionary atoms..."
+        )
+        init_tokens = cache.sample_tokens(features * 2, rng=random.Random(recipe.seed))
+        model.initialize(init_tokens, rng=random.Random(recipe.seed))
 
         # 2. Setup streaming batcher
         batcher = TokenBatches(
             token_cache=cache,
             batch_size=recipe.batch_size,
             device=device,
-            rank=rank,
-            world_size=world_size,
             seed=recipe.seed,
         )
 
         # 3. Initialize b_dec with the mean of the first token batch (LightOn recipe)
         first_batch = next(batcher)
         batch_mean = first_batch.mean(dim=0)
-        if world_size > 1:
-            dist.all_reduce(batch_mean)
-            batch_mean /= world_size
         with torch.no_grad():
             model.b_dec.copy_(batch_mean)
-
-        wrapped_model = (
-            torch.nn.parallel.DistributedDataParallel(
-                model,
-                device_ids=[local_rank] if device.type == "cuda" else None,
-            )
-            if world_size > 1
-            else model
-        )
 
         optimizer = torch.optim.AdamW(
             model.parameters(),
@@ -342,11 +305,10 @@ class TrainSAE(Task):
 
         scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
-        if rank == 0:
-            logger.info(
-                f"[TrainSAE] Beginning pretraining: {total_steps:,} total updates across "
-                f"{recipe.epochs} epochs (batch_size={recipe.batch_size}, lr={recipe.lr}, warmup={warmup_steps})"
-            )
+        logger.info(
+            f"[TrainSAE] Beginning pretraining: {total_steps:,} total updates across "
+            f"{recipe.epochs} epochs (batch_size={recipe.batch_size}, lr={recipe.lr}, warmup={warmup_steps}, bf16={is_bf16})"
+        )
 
         # 4. Pretraining Loop
         pending_batch: Optional[torch.Tensor] = first_batch
@@ -361,7 +323,7 @@ class TrainSAE(Task):
                 dtype=torch.bfloat16,
                 enabled=is_bf16 and device.type == "cuda",
             ):
-                loss, recon, values, indices, mse, aux, balance = wrapped_model(x)
+                loss, recon, values, indices, mse, aux, balance = model(x)
 
             if not torch.isfinite(loss):
                 raise FloatingPointError(
@@ -379,8 +341,12 @@ class TrainSAE(Task):
             # Re-normalize decoder atoms and update firing counters
             model.after_step(values, indices)
 
-            # Metric logging
-            if (step + 1) % self.log_steps == 0 or (step + 1) == total_steps:
+            # Metric logging: step 0 (immediate feedback), periodic log_steps, and final step
+            if (
+                step == 0
+                or (step + 1) % self.log_steps == 0
+                or (step + 1) == total_steps
+            ):
                 with torch.no_grad():
                     moments = torch.cat(
                         [
@@ -390,8 +356,6 @@ class TrainSAE(Task):
                             torch.stack([loss.detach(), mse, aux, balance]),
                         ]
                     )
-                    if world_size > 1:
-                        dist.all_reduce(moments)
 
                     d = cache.d_model
                     variance = (
@@ -407,63 +371,54 @@ class TrainSAE(Task):
                     metrics = {
                         "step": step + 1,
                         "tokens_seen": (step + 1) * recipe.batch_size,
-                        "loss": float(moments[-4] / world_size),
-                        "mse": float(moments[-3] / world_size),
-                        "aux": float(moments[-2] / world_size),
-                        "balance": float(moments[-1] / world_size),
+                        "loss": float(moments[-4]),
+                        "mse": float(moments[-3]),
+                        "aux": float(moments[-2]),
+                        "balance": float(moments[-1]),
                         "fvu": fvu,
                         "dead_latents_pct": dead_pct,
                         "lr": current_lr,
                     }
 
-                if rank == 0:
-                    with (self.output_dir / "metrics.jsonl").open("a") as f:
-                        f.write(json.dumps(metrics) + "\n")
-                    if writer is not None:
-                        writer.add_scalar("loss/total", metrics["loss"], step + 1)
-                        writer.add_scalar("loss/mse", metrics["mse"], step + 1)
-                        writer.add_scalar("loss/aux", metrics["aux"], step + 1)
-                        writer.add_scalar("loss/balance", metrics["balance"], step + 1)
-                        writer.add_scalar("sae/fvu", metrics["fvu"], step + 1)
-                        writer.add_scalar(
-                            "sae/dead_latents_pct",
-                            metrics["dead_latents_pct"],
-                            step + 1,
-                        )
-                        writer.add_scalar("optim/lr", metrics["lr"], step + 1)
-                    logger.info(
-                        f"Step {step + 1:6d}/{total_steps} | Loss: {metrics['loss']:.4f} | "
-                        f"MSE: {metrics['mse']:.4f} | FVU: {fvu:.4f} | Dead: {dead_pct:.1f}% | LR: {current_lr:.2e}"
+                with (self.output_dir / "metrics.jsonl").open("a") as f:
+                    f.write(json.dumps(metrics) + "\n")
+                if writer is not None:
+                    writer.add_scalar("loss/total", metrics["loss"], step + 1)
+                    writer.add_scalar("loss/mse", metrics["mse"], step + 1)
+                    writer.add_scalar("loss/aux", metrics["aux"], step + 1)
+                    writer.add_scalar("loss/balance", metrics["balance"], step + 1)
+                    writer.add_scalar("sae/fvu", metrics["fvu"], step + 1)
+                    writer.add_scalar(
+                        "sae/dead_latents_pct",
+                        metrics["dead_latents_pct"],
+                        step + 1,
                     )
+                    writer.add_scalar("optim/lr", metrics["lr"], step + 1)
+                logger.info(
+                    f"Step {step + 1:6d}/{total_steps} | Loss: {metrics['loss']:.4f} | "
+                    f"MSE: {metrics['mse']:.4f} | FVU: {fvu:.4f} | Dead: {dead_pct:.1f}% | LR: {current_lr:.2e}"
+                )
 
-            if (
-                (step + 1) % self.save_steps == 0
-                and (step + 1) != total_steps
-                and rank == 0
-            ):
+            if (step + 1) % self.save_steps == 0 and (step + 1) != total_steps:
                 ckpt_dir = self.output_dir / f"checkpoint-{step + 1}"
                 ckpt_dir.mkdir(parents=True, exist_ok=True)
                 model.save_bottleneck_state(ckpt_dir / "sae.safetensors")
 
         # 5. Save final checkpoint and configuration
-        if rank == 0:
-            final_dir = self.output_dir / "final"
-            final_dir.mkdir(parents=True, exist_ok=True)
-            model.save_bottleneck_state(final_dir / "sae.safetensors")
+        final_dir = self.output_dir / "final"
+        final_dir.mkdir(parents=True, exist_ok=True)
+        model.save_bottleneck_state(final_dir / "sae.safetensors")
 
-            config_dict = {
-                "features": features,
-                "k": k,
-                "d_model": cache.d_model,
-                "model_source": recipe.model_source,
-                "steps": total_steps,
-            }
-            (final_dir / "config.json").write_text(json.dumps(config_dict, indent=2))
-            logger.info(f"[TrainSAE] Saved final trained weights to {final_dir}")
+        config_dict = {
+            "features": features,
+            "k": k,
+            "d_model": cache.d_model,
+            "model_source": recipe.model_source,
+            "steps": total_steps,
+        }
+        (final_dir / "config.json").write_text(json.dumps(config_dict, indent=2))
+        logger.info(f"[TrainSAE] Saved final trained weights to {final_dir}")
 
-            if writer is not None:
-                writer.flush()
-                writer.close()
-
-        if world_size > 1:
-            dist.barrier()
+        if writer is not None:
+            writer.flush()
+            writer.close()

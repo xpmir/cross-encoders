@@ -17,14 +17,14 @@ recipe:
     dataset_source: cross_encoder.ettin_reranker_v1_data
     ettin_subsets:
         - agnews
-    max_cached_tokens: 100000 # 100k tokens (~150 MB) for quick debug verification (production: 10M)
-    max_doc_length: 512
+    max_cached_tokens: 1_000_000 # 100k tokens (~150 MB) for quick debug verification (production: 10M)
+    max_doc_length: 1024
     batch_size: 512
     lr: 3.0e-4
-    epochs: 1
+    epochs: 30
     warmup_ratio: 0.05
     sae:
-        features: 4096 # 4096 dictionary features for fast debug (production: 32768)
+        features: 10_000 # 4096 dictionary features for fast debug (production: 32768)
         k: 32
         backend: native
     aux_k: 512

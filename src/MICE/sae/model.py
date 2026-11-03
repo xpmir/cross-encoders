@@ -7,7 +7,6 @@ from typing import Optional, Tuple
 
 import safetensors.torch
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -150,8 +149,6 @@ class TopKSAE(nn.Module):
             counts = torch.bincount(
                 indices.detach().flatten(), minlength=self.features
             ).float()
-            if dist.is_available() and dist.is_initialized():
-                dist.all_reduce(counts)
             frequency = counts / counts.sum().clamp_min(1.0)
             probabilities = (
                 (pre.float() / self.balance_temperature).softmax(dim=-1).mean(dim=0)
@@ -191,9 +188,6 @@ class TopKSAE(nn.Module):
         fired = torch.zeros_like(self.steps_since_fired)
         active_indices = indices[values > 0].unique()
         fired[active_indices] = 1
-
-        if dist.is_available() and dist.is_initialized():
-            dist.all_reduce(fired, op=dist.ReduceOp.MAX)
 
         self.steps_since_fired.add_(1)
         self.steps_since_fired[fired.bool()] = 0

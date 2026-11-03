@@ -170,17 +170,17 @@ class TokenCache:
         """Randomly samples token representations for atom initialization."""
         rng = rng or random.Random(42)
         k = min(num_samples, self.total_tokens)
-        indices = rng.sample(range(self.total_tokens), k)
-        sampled = self.mmap[indices]
-        return torch.from_numpy(sampled).float()
+        indices = sorted(rng.sample(range(self.total_tokens), k))
+        sampled = np.array(self.mmap[indices], copy=True)
+        perm = rng.sample(range(k), k)
+        return torch.from_numpy(sampled[perm]).float()
 
 
 class TokenBatches:
     """Streaming batcher that serves token batches with RAM-bounded chunk shuffling.
 
     Matches LightOn's exact batching logic:
-    - Global token batch size is divided across distributed ranks.
-    - Chunks of `buffer_tokens` (default: 4,000,000 tokens) are shuffled in RAM.
+    - Chunks of `buffer_tokens` (default: 4,000,000 tokens) are read into RAM and shuffled.
     - Avoids holding the entire multi-gigabyte dataset in memory.
     """
 
@@ -189,27 +189,18 @@ class TokenBatches:
         token_cache: TokenCache,
         batch_size: int,
         device: torch.device,
-        rank: int = 0,
-        world_size: int = 1,
         buffer_tokens: int = 4_000_000,
         seed: int = 42,
     ):
-        if batch_size % world_size != 0:
-            raise ValueError(
-                f"batch_size ({batch_size}) must be divisible by world_size ({world_size})"
-            )
-
         self.cache = token_cache
-        self.rank_batch_size = batch_size // world_size
+        self.batch_size = batch_size
         self.device = device
-        self.rank = rank
-        self.world_size = world_size
         self.buffer_tokens = buffer_tokens
         self.seed = seed
 
         self.total_tokens = token_cache.total_tokens
         self.d_model = token_cache.d_model
-        self.rng = np.random.default_rng(seed + rank)
+        self.rng = np.random.default_rng(seed)
 
         self.buffer = None
         self.permutation = None
@@ -228,11 +219,11 @@ class TokenBatches:
             chunk_start = 0
             chunk_end = min(self.buffer_tokens, self.total_tokens)
 
-        # Slice memmap chunk
-        chunk = self.cache.mmap[chunk_start:chunk_end]
+        # Read contiguous memmap chunk into RAM
+        chunk = np.array(self.cache.mmap[chunk_start:chunk_end], copy=True)
         self.dataset_cursor = chunk_end
 
-        # Permute within chunk
+        # Permute within chunk in RAM
         num_chunk_tokens = len(chunk)
         perm = self.rng.permutation(num_chunk_tokens)
         self.buffer = torch.from_numpy(chunk[perm])
@@ -242,13 +233,13 @@ class TokenBatches:
         return self
 
     def __next__(self) -> torch.Tensor:
-        if self.buffer is None or self.buffer_cursor + self.rank_batch_size > len(
+        if self.buffer is None or self.buffer_cursor + self.batch_size > len(
             self.buffer
         ):
             self._load_buffer()
 
         start = self.buffer_cursor
-        end = start + self.rank_batch_size
+        end = start + self.batch_size
         self.buffer_cursor = end
 
         batch = self.buffer[start:end].to(self.device).float()
