@@ -373,6 +373,53 @@ class TrainSAE(Task):
                     )
                     current_lr = scheduler.get_last_lr()[0]
 
+                    # Sparsity & Rate-Distortion Metrics
+                    l0_mean = float((values > 0).float().sum(dim=-1).mean().item())
+
+                    pos_values = values.clamp_min(0.0)
+                    val_sums = pos_values.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                    val_cumsum = pos_values.cumsum(dim=-1)
+                    normed_cumsum = val_cumsum / val_sums
+
+                    k90 = float(
+                        (normed_cumsum < 0.90)
+                        .sum(dim=-1)
+                        .float()
+                        .add(1.0)
+                        .clamp_max(float(model.k))
+                        .mean()
+                        .item()
+                    )
+                    k95 = float(
+                        (normed_cumsum < 0.95)
+                        .sum(dim=-1)
+                        .float()
+                        .add(1.0)
+                        .clamp_max(float(model.k))
+                        .mean()
+                        .item()
+                    )
+
+                    probs = (pos_values / val_sums).clamp_min(1e-12)
+                    entropy = -(probs * probs.log()).sum(dim=-1).mean()
+                    effective_dims = float(entropy.exp().item())
+
+                    terms = values.unsqueeze(-1) * model.W_dec[indices]
+                    cum_recon = terms.cumsum(dim=1) + model.b_dec
+
+                    var_denom = variance.clamp_min(1e-12)
+                    cutoffs = sorted(
+                        set(
+                            [c for c in [1, 2, 4, 8, 16, 32, 64] if c < model.k]
+                            + [model.k]
+                        )
+                    )
+                    truncated_fvu = {}
+                    for c in cutoffs:
+                        recon_c = cum_recon[:, c - 1]
+                        res_sq = (recon_c.float() - x.float()).square().sum()
+                        truncated_fvu[f"fvu_k{c}"] = float(res_sq / var_denom)
+
                     metrics = {
                         "step": step + 1,
                         "tokens_seen": (step + 1) * recipe.batch_size,
@@ -382,6 +429,11 @@ class TrainSAE(Task):
                         "balance": float(moments[-1]),
                         "fvu": fvu,
                         "dead_latents_pct": dead_pct,
+                        "l0": l0_mean,
+                        "k90": k90,
+                        "k95": k95,
+                        "effective_dims": effective_dims,
+                        **truncated_fvu,
                         "lr": current_lr,
                     }
 
@@ -398,10 +450,21 @@ class TrainSAE(Task):
                         metrics["dead_latents_pct"],
                         step + 1,
                     )
+                    writer.add_scalar("sae/sparsity/l0", l0_mean, step + 1)
+                    writer.add_scalar("sae/sparsity/k90", k90, step + 1)
+                    writer.add_scalar("sae/sparsity/k95", k95, step + 1)
+                    writer.add_scalar(
+                        "sae/sparsity/effective_dims", effective_dims, step + 1
+                    )
+                    for c_key, fvu_c in truncated_fvu.items():
+                        writer.add_scalar(
+                            f"sae/rate_distortion/{c_key}", fvu_c, step + 1
+                        )
                     writer.add_scalar("optim/lr", metrics["lr"], step + 1)
                 logger.info(
                     f"Step {step + 1:6d}/{total_steps} | Loss: {metrics['loss']:.4f} | "
-                    f"MSE: {metrics['mse']:.4f} | FVU: {fvu:.4f} | Dead: {dead_pct:.1f}% | LR: {current_lr:.2e}"
+                    f"MSE: {metrics['mse']:.4f} | FVU: {fvu:.4f} | k90: {k90:.1f} | k95: {k95:.1f} | "
+                    f"Dead: {dead_pct:.1f}% | LR: {current_lr:.2e}"
                 )
 
             if (step + 1) % self.save_steps == 0 and (step + 1) != total_steps:
