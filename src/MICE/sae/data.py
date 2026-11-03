@@ -226,11 +226,29 @@ def stream_document_texts(
     from datamaestro import prepare_dataset
 
     logger.info(f"[stream_document_texts] Preparing collection '{dataset_source}'")
+
+    # Auto-resolve subsets if None and dataset declares a mandatory name axis
+    if not subsets:
+        try:
+            from datamaestro.definitions import AbstractDataset
+
+            declared = AbstractDataset.find(dataset_source)
+            variants = getattr(declared, "variants", None)
+            if variants and hasattr(variants, "axes"):
+                name_axis = variants.axes.get("name")
+                if name_axis and getattr(name_axis, "domain", None):
+                    subsets = list(name_axis.domain)
+                    logger.info(
+                        f"[stream_document_texts] Auto-resolved {len(subsets)} subsets for '{dataset_source}'"
+                    )
+        except Exception as e:
+            logger.debug(f"[stream_document_texts] Could not auto-resolve subsets: {e}")
+
     try:
+        count = 0
         if subsets:
             for sub in subsets:
                 ds = prepare_dataset(f"{dataset_source}[name={sub},streaming=true]")
-                count = 0
                 for item in ds:
                     text = _extract_doc_text(item)
                     if text:
@@ -240,7 +258,6 @@ def stream_document_texts(
                             return
         else:
             ds = prepare_dataset(f"{dataset_source}[streaming=true]")
-            count = 0
             for item in ds:
                 text = _extract_doc_text(item)
                 if text:
@@ -259,12 +276,35 @@ def _extract_doc_text(item: Any) -> Optional[str]:
     """Extracts document text string from various Datamaestro item schemas."""
     if isinstance(item, str):
         return item
-    if hasattr(item, "document"):
-        doc = item.document
-        return doc.text if hasattr(doc, "text") else str(doc)
+
+    obj = item
+
+    # Handle object or dict with 'document'
+    if isinstance(obj, dict) and "document" in obj:
+        obj = obj["document"]
+    elif hasattr(obj, "document"):
+        obj = obj.document
+
+    # Handles ScoredDocument(document=...) or nested dict
+    if isinstance(obj, dict) and "document" in obj:
+        obj = obj["document"]
+    elif hasattr(obj, "document"):
+        obj = obj.document
+
+    if isinstance(obj, dict):
+        if "text_item" in obj:
+            obj = obj["text_item"]
+        elif "text" in obj:
+            obj = obj["text"]
+
+    if hasattr(obj, "text"):
+        return obj.text
+
     if hasattr(item, "positive"):
         pos = item.positive
         return pos.text if hasattr(pos, "text") else str(pos)
-    if hasattr(item, "text"):
-        return item.text
+
+    if isinstance(obj, str):
+        return obj
+
     return None

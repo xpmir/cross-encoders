@@ -252,3 +252,31 @@ def test_sae_training_config_yaml_validation():
     assert task_recipe.sae.features == 1024
     assert task_recipe.sae.k == 16
     assert task_recipe.batch_size == 256
+
+
+def test_extract_doc_text_unwrapping():
+    """Verify that _extract_doc_text correctly extracts text without returning object reprs."""
+    from datamaestro_ir.data.base import ScoredDocument, SimpleTextItem
+    from datamaestro_ir.data.distillation import PointwiseDistillationSample
+    from MICE.sae.data import _extract_doc_text
+
+    raw_text = "Machine learning optimizes empirical risk over observed samples."
+
+    # 1. Plain string
+    assert _extract_doc_text(raw_text) == raw_text
+
+    # 2. PointwiseDistillationSample as returned by Ettin
+    sample = PointwiseDistillationSample(
+        query={"text_item": SimpleTextItem("what is ML?")},
+        document=ScoredDocument(
+            {"text_item": SimpleTextItem(raw_text)},
+            score=4.5,
+        ),
+    )
+    extracted = _extract_doc_text(sample)
+    assert extracted == raw_text
+    assert not extracted.startswith("ScoredDocument")
+
+    # 3. Simple text_item dict
+    dict_item = {"document": {"text_item": SimpleTextItem(raw_text)}}
+    assert _extract_doc_text(dict_item) == raw_text
