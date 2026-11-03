@@ -357,3 +357,54 @@ def test_clean_corrupted_hf_cache(tmp_path, monkeypatch):
 
     assert not corrupted.exists(), "Corrupted directory missing dataset_info.json must be pruned"
     assert valid.exists(), "Valid directory with dataset_info.json must be preserved"
+
+
+def test_mice_pretrained_token_extractor_encode_batch():
+    """Verify that MICEPretrainedTokenExtractor.encode_batch tokenizes and extracts token vectors."""
+    from MICE.modeling.mice import MICEQueryDocTokenizer
+    from MICE.modeling.mice_v2.modernbert_hf import (
+        ModernBertMiceConfig,
+        ModernBertMiceForSequenceClassification,
+    )
+    from MICE.sae.data import MICEPretrainedTokenExtractor
+
+    d_model = 64
+    cfg = ModernBertMiceConfig(
+        hidden_size=d_model,
+        num_hidden_layers=2,
+        n_contextualization_layers=1,
+        n_interaction_layers=1,
+        num_attention_heads=4,
+        intermediate_size=128,
+    )
+    model = ModernBertMiceForSequenceClassification(cfg).eval()
+    tokenizer = MICEQueryDocTokenizer.C(
+        model_id="cross-encoder/ms-marco-MiniLM-L6-v2",
+        max_doc_length=32,
+    ).instance()
+    tokenizer.initialize()
+
+    # Create dummy extractor bypass
+    extractor = MICEPretrainedTokenExtractor.__new__(MICEPretrainedTokenExtractor)
+    extractor.device = torch.device("cpu")
+    extractor.recipe = SAERecipeConfig.C(max_doc_length=32)
+    extractor.model = model
+    extractor.tokenizer = tokenizer
+    extractor.d_model = d_model
+
+    texts = [
+        "First document text.",
+        "A second document with more tokens to process.",
+    ]
+    arrays = extractor.encode_batch(texts)
+
+    assert isinstance(arrays, list)
+    assert len(arrays) == 2
+    for arr in arrays:
+        assert isinstance(arr, np.ndarray)
+        assert arr.dtype == np.float16
+        assert arr.ndim == 2
+        assert arr.shape[1] == d_model
+        assert arr.shape[0] > 0
+
+    assert extractor.encode_batch([]) == []

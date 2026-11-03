@@ -1,6 +1,6 @@
 from enum import Enum
 from copy import deepcopy
-from typing import List, Tuple, Optional, NamedTuple, Union, Dict
+from typing import Any, List, Tuple, Optional, NamedTuple, Union, Dict
 import json
 import os
 from datamaestro_ir.data.base import IDTextRecord
@@ -354,10 +354,31 @@ class MICEQueryDocTokenizer(HFTokenizer):
         q_prompt = self.resolve_prompt(self.query_prompt, "query")
         d_prompt = self.resolve_prompt(self.doc_prompt, "document")
 
+        def _extract_item_text(record: Any) -> str:
+            if isinstance(record, str):
+                return record
+            if isinstance(record, dict) and "text_item" in record:
+                item = record["text_item"]
+                return (
+                    getattr(item, "text", item) if not isinstance(item, str) else item
+                )
+            if hasattr(record, "text_item"):
+                item = record.text_item
+                return (
+                    getattr(item, "text", item) if not isinstance(item, str) else item
+                )
+            if hasattr(record, "text"):
+                return record.text
+            return str(record)
+
         if input_nature == QueryDocInput.PAIRS:
             ix_qs, ix_ds = input_records.pairs()
-            queries = [input_records.unique_topics[i]["text_item"].text for i in ix_qs]
-            docs = [input_records.unique_documents[i]["text_item"].text for i in ix_ds]
+            queries = [
+                _extract_item_text(input_records.unique_topics[i]) for i in ix_qs
+            ]
+            docs = [
+                _extract_item_text(input_records.unique_documents[i]) for i in ix_ds
+            ]
             tokenized_texts = MICETokenizedTexts(
                 tokenized_q=_encode(queries, q_max, prompt=q_prompt),
                 tokenized_docs=_encode(docs, d_max, prompt=d_prompt),
@@ -365,26 +386,10 @@ class MICEQueryDocTokenizer(HFTokenizer):
         elif input_nature == QueryDocInput.QUERY:
             if hasattr(input_records, "unique_topics"):
                 queries = [
-                    topic["text_item"].text
-                    if hasattr(topic, "__getitem__") and "text_item" in topic
-                    else getattr(
-                        topic,
-                        "text",
-                        topic["text"] if hasattr(topic, "__getitem__") else str(topic),
-                    )
-                    for topic in input_records.unique_topics
+                    _extract_item_text(topic) for topic in input_records.unique_topics
                 ]
             else:
-                queries = [
-                    query["text_item"].text
-                    if hasattr(query, "__getitem__") and "text_item" in query
-                    else getattr(
-                        query,
-                        "text",
-                        query["text"] if hasattr(query, "__getitem__") else str(query),
-                    )
-                    for query in input_records
-                ]
+                queries = [_extract_item_text(query) for query in input_records]
             tokenized_texts = (
                 MICETokenizedTexts(
                     tokenized_q=_encode(queries, q_max, prompt=q_prompt),
@@ -392,18 +397,12 @@ class MICEQueryDocTokenizer(HFTokenizer):
                 ).tokenized_q
             )  # Returns only the queries in that case, to be compatible later on
         else:  # input_nature == QueryDocInput.DOCUMENT
-            ### WARNING: Assumes the input is composed of a list of document records,
-            # not an instance from BaseItems
-            docs = [
-                doc["text_item"].text
-                if hasattr(doc, "__getitem__") and "text_item" in doc
-                else getattr(
-                    doc,
-                    "text",
-                    doc["text"] if hasattr(doc, "__getitem__") else str(doc),
-                )
-                for doc in input_records
-            ]
+            if hasattr(input_records, "unique_documents"):
+                docs = [
+                    _extract_item_text(doc) for doc in input_records.unique_documents
+                ]
+            else:
+                docs = [_extract_item_text(doc) for doc in input_records]
             tokenized_texts = (
                 MICETokenizedTexts(
                     tokenized_q=None,
@@ -412,6 +411,30 @@ class MICEQueryDocTokenizer(HFTokenizer):
             )  # Returns only the docs in that case, to be compatible later on
 
         return tokenized_texts
+
+    def tokenize_docs(
+        self,
+        texts: Union[List[str], Any],
+        max_length: Optional[int] = None,
+    ) -> TokenizedTexts:
+        """Tokenize document texts using configured document prompt and length limits."""
+        options = (
+            TokenizerOptions(max_length=max_length) if max_length is not None else None
+        )
+        return self.tokenize(
+            texts, options=options, input_nature=QueryDocInput.DOCUMENT
+        )
+
+    def tokenize_queries(
+        self,
+        queries: Union[List[str], Any],
+        max_length: Optional[int] = None,
+    ) -> TokenizedTexts:
+        """Tokenize query texts using configured query prompt and length limits."""
+        options = (
+            TokenizerOptions(max_length=max_length) if max_length is not None else None
+        )
+        return self.tokenize(queries, options=options, input_nature=QueryDocInput.QUERY)
 
 
 class MiceCrossEncoder(AbstractModuleScorer):

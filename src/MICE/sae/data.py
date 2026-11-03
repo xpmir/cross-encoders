@@ -10,6 +10,8 @@ import numpy as np
 import torch
 
 from MICE.sae.config import SAERecipeConfig
+from MICE.modeling.mice import QueryDocInput
+from xpmir.text.tokenizers import TokenizerOptions
 from training_utils import resolve_trained_model_loader
 
 logger = logging.getLogger("mice.sae.data")
@@ -60,11 +62,16 @@ class MICEPretrainedTokenExtractor:
         if not texts:
             return []
 
-        features = self.tokenizer.tokenize_docs(texts)
-        input_ids = features["input_ids"].to(self.device)
-        attention_mask = features.get("attention_mask")
-        if attention_mask is not None:
-            attention_mask = attention_mask.to(self.device)
+        options = TokenizerOptions(max_length=self.recipe.max_doc_length)
+        tokenized = self.tokenizer.tokenize(
+            texts,
+            options=options,
+            input_nature=QueryDocInput.DOCUMENT,
+        )
+        input_ids = tokenized.ids.to(self.device)
+        attention_mask = (
+            tokenized.mask.to(self.device) if tokenized.mask is not None else None
+        )
 
         # Call the model's native document contextualization & pruning pipeline
         d_hidden, doc_mask = self.model.encode_documents(
@@ -72,7 +79,13 @@ class MICEPretrainedTokenExtractor:
         )
 
         if doc_mask is None:
-            mask = torch.ones(d_hidden.shape[:2], dtype=torch.bool, device=self.device)
+            mask = (
+                attention_mask.bool()
+                if attention_mask is not None
+                else torch.ones(
+                    d_hidden.shape[:2], dtype=torch.bool, device=self.device
+                )
+            )
         else:
             mask = doc_mask.bool()
 

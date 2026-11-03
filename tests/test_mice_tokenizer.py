@@ -96,6 +96,44 @@ def test_mice_tokenizer_input_natures():
     assert torch.equal(d_res.ids, pairs_res.tokenized_docs.ids)
 
 
+def test_mice_tokenizer_raw_strings_and_convenience_methods():
+    """Verify that MICEQueryDocTokenizer accepts plain List[str] and provides tokenize_docs / tokenize_queries."""
+    tokenizer = MICEQueryDocTokenizer.C(
+        model_id=MODEL_ID,
+        max_query_length=15,
+        max_doc_length=25,
+    ).instance()
+    tokenizer.initialize()
+
+    queries = ["What is artificial intelligence?", "Information retrieval ranking"]
+    docs = [
+        "Artificial intelligence is intelligence demonstrated by machines.",
+        "Information retrieval is the science of searching for information in documents.",
+    ]
+
+    # 1. Direct tokenize with List[str] in DOCUMENT mode
+    d_res = tokenizer.tokenize(docs, input_nature=QueryDocInput.DOCUMENT)
+    assert isinstance(d_res, TokenizedTexts)
+    assert d_res.ids.shape[0] == 2
+    assert d_res.mask is not None
+
+    # 2. tokenize_docs convenience wrapper
+    d_conv = tokenizer.tokenize_docs(docs)
+    assert isinstance(d_conv, TokenizedTexts)
+    assert torch.equal(d_res.ids, d_conv.ids)
+    assert torch.equal(d_res.mask, d_conv.mask)
+
+    # 3. Direct tokenize with List[str] in QUERY mode
+    q_res = tokenizer.tokenize(queries, input_nature=QueryDocInput.QUERY)
+    assert isinstance(q_res, TokenizedTexts)
+    assert q_res.ids.shape[0] == 2
+
+    # 4. tokenize_queries convenience wrapper
+    q_conv = tokenizer.tokenize_queries(queries)
+    assert isinstance(q_conv, TokenizedTexts)
+    assert torch.equal(q_res.ids, q_conv.ids)
+
+
 def test_mice_vs_st_cross_encoder_tokenization():
     """Compare MICEQueryDocTokenizer separate tokenization against standard CrossEncoder joint tokenization."""
     max_q = 10
