@@ -3,8 +3,8 @@ title: "SAE Pretraining on Ettin-150m (Full Ettin Subsets)"
 description:
     💡 Top-k Sparse Autoencoder (SAE) pretraining on contextualized representations from
     pretrained MICE-Ettin-150m (layers 12+4) across the 39 ettin-reranker subsets.
-    Uses LightOn SlideOn-SAE pretraining hyperparameters (batch_size=4096, features=32768,
-    aux_k=1024, aux_coef=0.0625, dead_steps=2500) to prevent dead latents.
+    Hyperparameters (batch_size=4096, features=32768, aux_k=1024, aux_coef=0.0625, dead_steps=2500, lr=3e-4)
+    are credited to LightOn SlideOn-SAE (https://github.com/lightonai/slideon-mslideon).
 
 module: MICE.experiments.sae_training
 from_experiment: train_micev2_ettin150m_l12+4_v3

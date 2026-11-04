@@ -45,7 +45,11 @@ class SaeSpecification:
 
 @configuration()
 class SAERecipeSpecification:
-    """Specification for token caching and SAE pretraining in experiment YAMLs."""
+    """Specification for token caching and SAE pretraining in experiment YAMLs.
+
+    Hyperparameters and training recipes are credited to LightOn SlideOn-SAE
+    (https://github.com/lightonai/slideon-mslideon).
+    """
 
     model_source: GridSearch[str] = "train_micev2_ettin150m_l12+4_v3"
     """Experiment ID, local checkpoint directory, or Hugging Face Hub repo of the pretrained MICE model."""

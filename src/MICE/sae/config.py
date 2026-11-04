@@ -9,8 +9,10 @@ from MICE.modeling.mice_v2.modernbert_xpm import SaeConfig
 class SAERecipeConfig(Config):
     """Configuration for token caching and SAE pretraining on top of a pretrained MICE model.
 
-    Adheres to the LightOn SlideOn-SAE pretraining recipe while extracting document
-    representations directly from a pretrained MICE cross-encoder's bottom contextualization layers.
+    Hyperparameters and pretraining recipe are credited to and adapted from LightOn's
+    SlideOn-SAE (https://github.com/lightonai/slideon-mslideon).
+    Extracts document representations directly from a pretrained MICE cross-encoder's
+    bottom contextualization layers.
     """
 
     # Embedded SaeConfig (features=32768, k=32, backend="native")
