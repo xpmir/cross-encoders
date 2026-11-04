@@ -13,7 +13,7 @@ pre_experiment: pre_experiment
 encode_batch_size: 32
 requirements:
     preprocessing: duration=2h & cpu(cores=8, mem=24G) & cuda(mem=30G) * 1
-    learning: duration=4h & cpu(cores=8, mem=24G) & cuda(mem=30G) * 1
+    learning: duration=4h & cpu(cores=8, mem=40G) & cuda(mem=30G) * 1
     eval: duration=1h & cpu(cores=4, mem=16G) & cuda(mem=20G) * 1
 
 fabric:
@@ -35,6 +35,14 @@ recipe:
     aux_k: 1024 # LightOn SlideOn default dead-latent recovery count
     aux_coef: 0.0625 # LightOn SlideOn default auxiliary loss weight (1/16)
     dead_steps: 2500 # Threshold steps without firing before aux recovery engages
+
+evaluation:
+    n_samples: 100 # Number of document samples to evaluate (default: 100)
+    batch_size: 16 # Batch size for document inference during evaluation
+    max_length: 256 # Max sequence length for document tokenization
+    token_chunk_size: 256 # Token chunk size for SAE projection/reconstruction to cap peak memory
+    k_values: [2, 4, 8, 16, 32, 64, 128]  # Target Top-k active features to test
+
 
 grid_search:
     config_dicts:

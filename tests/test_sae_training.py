@@ -264,7 +264,7 @@ def test_sae_training_config_yaml_validation():
     assert cfg.evaluation.n_samples == 100
     assert cfg.evaluation.dataset == "lightonai/arguana-decontaminated"
     assert cfg.evaluation.slideon_path == "lightonai/SlideOn-SAE"
-    assert cfg.evaluation.k_values == [8, 16, 32, 64, 128]
+    assert cfg.evaluation.k_values == [2, 4, 8, 16, 32, 64, 128]
 
 
 def test_sae_training_config_yaml_custom_evaluation():

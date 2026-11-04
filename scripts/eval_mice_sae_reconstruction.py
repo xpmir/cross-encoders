@@ -20,7 +20,7 @@ Usage:
         --mice_source cross-encoder/ettin-reranker-150m-v1 \
         --dataset lightonai/arguana-decontaminated \
         --n_samples 100 \
-        --k_values 4,8,16,32,64,128 \
+        --k_values 2,4,8,16,32,64,128 \
         --output_dir plots/mice_sae_reconstruction
 
     # Side-by-side comparison with SlideOn on the same figure:
@@ -141,8 +141,8 @@ def parse_args():
     parser.add_argument(
         "--k_values",
         type=str,
-        default="4,8,16,32,64,128",
-        help="Comma-separated list of Top-k active features to test (default: 4,8,16,32,64,128)",
+        default="2,4,8,16,32,64,128",
+        help="Comma-separated list of Top-k active features to test (default: 2,4,8,16,32,64,128)",
     )
     parser.add_argument(
         "--slideon_path",

@@ -1019,7 +1019,7 @@ class EvaluateSAEReconstruction(Task):
     """Number of document samples to evaluate (default: 100)."""
 
     k_values: Param[list[int]] = field(
-        default_factory=lambda: [8, 16, 32, 64, 128], ignore_default=True
+        default_factory=lambda: [2, 4, 8, 16, 32, 64, 128], ignore_default=True
     )
     """Target Top-k active features to test."""
 

@@ -226,7 +226,7 @@ class SAEEvalSpecification:
     token_chunk_size: GridSearch[int] = 256
     """Token chunk size for SAE projection/reconstruction to cap peak memory."""
 
-    k_values: List[int] = attr.Factory(lambda: [8, 16, 32, 64, 128])
+    k_values: List[int] = attr.Factory(lambda: [2, 4, 8, 16, 32, 64, 128])
     """Target Top-k active features to test."""
 
     requirements: Optional[str] = None
@@ -379,9 +379,7 @@ def run_one_config(
     else:
         logger.debug("Skipping TensorBoard service registration in dry-run mode")
 
-    logger.info(
-        f"[SAETraining] Submitted SAE training task: {train_task} (tags: {cfg_tags})"
-    )
+    logger.info(f"[SAETraining] Submitted SAE training task: (tags: {cfg_tags})")
     return train_task
 
 
@@ -605,7 +603,7 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
                 helper.tensorboard_service.add(eval_task, eval_task.logpath)
 
             logger.info(
-                f"[SAETraining] Submitted SAE evaluation task: {eval_task} (tags: {cfg_tags})"
+                f"[SAETraining] Submitted SAE evaluation task: (tags: {cfg_tags})"
             )
 
     logger.info(
@@ -627,9 +625,6 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
             if df is not None and not df.empty:
                 print(
                     f"\n[SAETraining] Grid Evaluation Summary:\n{df.to_string(index=False)}\n"
-                )
-                logger.info(
-                    f"\n[SAETraining] Grid Evaluation Summary:\n{df.to_string(index=False)}"
                 )
 
     if eval_tasks:
