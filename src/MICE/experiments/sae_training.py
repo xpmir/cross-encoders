@@ -1,8 +1,31 @@
-"""Standalone Experimaestro Experiment definition for SAE pretraining on pretrained MICE models.
+"""Experimaestro Experiment definition for Sparse Autoencoder (SAE) pretraining on MICE models.
+
+What this experiment does:
+--------------------------
+1. Resolves a pretrained MICE cross-encoder model (e.g., `train_micev2_ettin150m_l12+4_v3` or HF hub).
+2. Extracts and caches contextualized document representations from the model's bottom contextualization
+   layers ($0 \\dots N_{\\text{ctx}}-1$) via `PrepareSAETokens`, streaming texts across Datamaestro datasets
+   (such as `cross_encoder.ettin_reranker_v1_data` subsets) with balanced round-robin interleaving.
+3. Pretrains a Top-k Sparse Autoencoder (SAE) dictionary ($M=32{,}768$, Top-$k$) via `TrainSAE` on the cached
+   tokens, reconstructing representations while penalizing reconstruction residual error on inactive latents
+   (AuxK dead-latent recovery) and applying gradient manifold projections onto unit-norm decoder atoms.
+4. Supports Experimaestro `grid_search` (e.g., over `recipe.sae.k`): `PrepareSAETokens` executes once
+   before the training loop and is shared across all grid variants, each uniquely tagged and logged to TensorBoard.
+5. The trained SAE weights can then be grafted directly into MICE's document bottleneck
+   (`SparseTopKSAEDocumentBottleneck`) for downstream retrieval and cross-encoder evaluation.
+
+Credits:
+--------
+The SAE architecture, pretraining hyperparameters (batch_size=4096, features=32768, aux_k=1024,
+aux_coef=0.0625, dead_steps=2500, lr=3e-4), AuxK dead latent recovery, decoder atom initialization,
+and gradient manifold projection are credited to and adapted from LightOn's SlideOn-SAE:
+https://github.com/lightonai/slideon-mslideon
 
 Usage:
-    experimaestro run src/MICE/experiments/sae_training.py
-    experimaestro run experiments/mice_v2/debug/_debug_sae_training.yaml
+------
+    experimaestro run experiments/mice_v2/train_sae_ettin150m_l12+4_subsets.yaml
+    experimaestro run experiments/mice_v2/debug/_debug_sae_training_ettin150m.yaml
+    experimaestro run --show experiments/mice_v2/train_sae_ettin150m_l12+4_subsets.yaml
 """
 
 import logging
@@ -307,21 +330,46 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
         base_fabric_config.precision = base_config.precision
 
     # Pre-cache dataset offline on login node before job submission
-    if isinstance(base_recipe.dataset_source, str) and base_recipe.ettin_subsets:
+    if isinstance(base_recipe.dataset_source, str):
         from datamaestro import prepare_dataset
 
-        for sub in base_recipe.ettin_subsets:
+        subsets_to_cache = base_recipe.ettin_subsets
+        if not subsets_to_cache:
             try:
-                logger.info(
-                    f"[SAETraining] Pre-caching dataset offline on login node: {base_recipe.dataset_source}[name={sub},streaming=false]"
-                )
+                from datamaestro.definitions import AbstractDataset
+
+                declared = AbstractDataset.find(base_recipe.dataset_source)
+                variants = getattr(declared, "variants", None)
+                if variants and hasattr(variants, "axes"):
+                    name_axis = variants.axes.get("name")
+                    if name_axis and getattr(name_axis, "domain", None):
+                        subsets_to_cache = list(name_axis.domain)
+            except Exception as e:
+                logger.debug(f"[SAETraining] Could not auto-resolve subsets: {e}")
+
+        if subsets_to_cache:
+            for sub in subsets_to_cache:
+                try:
+                    logger.info(
+                        f"[SAETraining] Pre-caching dataset offline on login node: {base_recipe.dataset_source}[name={sub},streaming=false]"
+                    )
+                    prepare_dataset(
+                        f"{base_recipe.dataset_source}[name={sub},streaming=false]",
+                        download=True,
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"[SAETraining] Could not pre-cache subset '{sub}' on login node: {e}"
+                    )
+        else:
+            try:
                 prepare_dataset(
-                    f"{base_recipe.dataset_source}[name={sub},streaming=false]",
+                    f"{base_recipe.dataset_source}[streaming=false]",
                     download=True,
                 )
             except Exception as e:
                 logger.warning(
-                    f"[SAETraining] Could not pre-cache subset '{sub}' on login node: {e}"
+                    f"[SAETraining] Could not pre-cache dataset '{base_recipe.dataset_source}' on login node: {e}"
                 )
 
     # 1. Document token extraction and caching task (run once before the loop)
