@@ -1,0 +1,79 @@
+id: train_sae_ettin150m_l12+4_subsets
+title: "SAE Pretraining on Ettin-150m (Full Ettin Subsets)"
+description:
+    💡 Top-k Sparse Autoencoder (SAE) pretraining on contextualized representations from
+    pretrained MICE-Ettin-150m (layers 12+4) across the 39 ettin-reranker subsets.
+    Uses LightOn SlideOn-SAE pretraining hyperparameters (batch_size=4096, features=32768,
+    aux_k=1024, aux_coef=0.0625, dead_steps=2500) to prevent dead latents.
+
+module: MICE.experiments.sae_training
+from_experiment: train_micev2_ettin150m_l12+4_v3
+
+encode_batch_size: 32
+requirements: duration=4h & cpu(cores=8, mem=24G) & cuda(mem=40G) * 1
+
+fabric:
+    precision: bf16-mixed
+
+recipe:
+    model_source: train_micev2_ettin150m_l12+4_v3
+    dataset_source: cross_encoder.ettin_reranker_v1_data
+    ettin_subsets:
+        - agnews
+        - altlex
+        - amazon_qa
+        - amazon_reviews
+        - arxiv_title_abstract
+        - beir_dbpedia
+        - biorxiv_title_abstract
+        - cc_news_en
+        - cnn_dailymail
+        - fw_edu
+        - gooaq_qa
+        - medrxiv_title_abstract
+        - msmarco
+        - mtp
+        - npr
+        - paq
+        - quora
+        - reddit
+        - reddit_body_comment
+        - rerank_fever
+        - rerank_fiqa
+        - rerank_hotpotqa
+        - rerank_msmarco
+        - rerank_nq
+        - rerank_squadv2
+        - rerank_trivia
+        - s2orc_abstract_citation
+        - s2orc_citation_titles
+        - s2orc_title_abstract
+        - stackexchange_body_body
+        - stackexchange_duplicate_questions
+        - stackexchange_qa
+        - stackexchange_title_body
+        - stackoverflow_title_body
+        - wikianswers
+        - wikihow
+        - yahoo_answer
+        - yahoo_qa
+        - yahoo_question_body
+    max_cached_tokens: 2_000_000 # ~50k tokens per subset for limited sample regime (~3 GB tensors in FP16)
+    max_doc_length: 512
+    batch_size: 4096 # LightOn SlideOn default token batch size
+    lr: 3.0e-4 # LightOn SlideOn default learning rate
+    epochs: 20 # 20 passes over 2M tokens ~ 9.7k update steps
+    warmup_ratio: 0.05
+    sae:
+        features: 32768 # LightOn SlideOn dictionary size (42.6x expansion for d=768)
+        k: 32 # LightOn SlideOn default sparsity
+        backend: native
+    aux_k: 1024 # LightOn SlideOn default dead-latent recovery count
+    aux_coef: 0.0625 # LightOn SlideOn default auxiliary loss weight (1/16)
+    dead_steps: 2500 # Threshold steps without firing before aux recovery engages
+
+grid_search:
+    recipe.sae.k:
+        - 32
+        - 16
+        - 8

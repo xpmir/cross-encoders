@@ -373,19 +373,42 @@ def stream_document_texts(
     try:
         count = 0
         if subsets:
+            iterators = []
             for sub in subsets:
-                # Use streaming=false to read from the local HuggingFace cache on disk
-                ds = prepare_dataset(
-                    f"{dataset_source}[name={sub},streaming=false]",
-                    download=download,
+                try:
+                    # Use streaming=false to read from the local HuggingFace cache on disk
+                    ds = prepare_dataset(
+                        f"{dataset_source}[name={sub},streaming=false]",
+                        download=download,
+                    )
+                    iterators.append((sub, iter(ds)))
+                except Exception as e:
+                    logger.warning(
+                        f"[stream_document_texts] Could not open subset '{sub}': {e}"
+                    )
+
+            if not iterators:
+                raise RuntimeError(
+                    f"No subsets could be opened for dataset '{dataset_source}'"
                 )
-                for item in ds:
-                    text = _extract_doc_text(item)
-                    if text:
-                        yield text
-                        count += 1
-                        if limit and count >= limit:
-                            return
+
+            # Round-robin interleaving to ensure balanced representation across all subsets
+            active_iterators = list(iterators)
+            while active_iterators:
+                next_active = []
+                for sub_name, it in active_iterators:
+                    try:
+                        item = next(it)
+                        text = _extract_doc_text(item)
+                        if text:
+                            yield text
+                            count += 1
+                            if limit and count >= limit:
+                                return
+                        next_active.append((sub_name, it))
+                    except StopIteration:
+                        continue
+                active_iterators = next_active
         else:
             ds = prepare_dataset(
                 f"{dataset_source}[streaming=false]",

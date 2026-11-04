@@ -1,4 +1,4 @@
-"""Experimaestro Experiment definition for SAE pretraining on pretrained MICE models.
+"""Standalone Experimaestro Experiment definition for SAE pretraining on pretrained MICE models.
 
 Usage:
     experimaestro run src/MICE/experiments/sae_training.py
@@ -197,6 +197,7 @@ def run_one_config(
     model_loader: Optional[ModuleLoader],
     launcher,
 ) -> TrainSAE:
+    """Submit a single TrainSAE task configured with given hyperparameters and tags."""
     model_source = cfg.from_experiment or (
         cfg.recipe.model_source
         if isinstance(cfg.recipe, (SAERecipeSpecification, SAERecipeConfig))
@@ -306,13 +307,18 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
         from datamaestro import prepare_dataset
 
         for sub in base_recipe.ettin_subsets:
-            logger.info(
-                f"[SAETraining] Pre-caching dataset offline on login node: {base_recipe.dataset_source}[name={sub},streaming=false]"
-            )
-            prepare_dataset(
-                f"{base_recipe.dataset_source}[name={sub},streaming=false]",
-                download=True,
-            )
+            try:
+                logger.info(
+                    f"[SAETraining] Pre-caching dataset offline on login node: {base_recipe.dataset_source}[name={sub},streaming=false]"
+                )
+                prepare_dataset(
+                    f"{base_recipe.dataset_source}[name={sub},streaming=false]",
+                    download=True,
+                )
+            except Exception as e:
+                logger.warning(
+                    f"[SAETraining] Could not pre-cache subset '{sub}' on login node: {e}"
+                )
 
     # 1. Document token extraction and caching task (run once before the loop)
     tokens_task = PrepareSAETokens.C(
