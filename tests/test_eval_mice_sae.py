@@ -192,16 +192,33 @@ def test_evaluate_sae_reconstruction_task_execution(
     assert any(logpath.glob("events.out.tfevents.*"))
 
 
-def test_aggregate_sae_eval_results_task(tmp_path: Path):
-    """Verify that AggregateSAEEvalResults merges multi-variant results and generates comparison plots."""
-    from MICE.sae.evaluation import AggregateSAEEvalResults, EvaluateSAEReconstruction
+def test_aggregate_grid_evaluation_results(tmp_path: Path):
+    """Verify that aggregate_grid_evaluation_results merges multi-variant results in the main process using tag columns."""
+    from MICE.sae.evaluation import (
+        EvaluateSAEReconstruction,
+        aggregate_grid_evaluation_results,
+    )
 
     # Create two mock completed EvaluateSAEReconstruction tasks with results.json
     task1_dir = tmp_path / "task1"
     task1_dir.mkdir()
     res1 = [
-        {"k": 8, "mse": 0.05, "cos_sim": 0.95, "fvu": 0.05},
-        {"k": 16, "mse": 0.03, "cos_sim": 0.97, "fvu": 0.03},
+        {
+            "k": 8,
+            "mse": 0.05,
+            "cos_sim": 0.95,
+            "fvu": 0.05,
+            "slideon_mse": 0.06,
+            "slideon_cos_sim": 0.94,
+        },
+        {
+            "k": 16,
+            "mse": 0.03,
+            "cos_sim": 0.97,
+            "fvu": 0.03,
+            "slideon_mse": 0.04,
+            "slideon_cos_sim": 0.96,
+        },
     ]
     with open(task1_dir / "results.json", "w") as f:
         json.dump(res1, f)
@@ -209,35 +226,61 @@ def test_aggregate_sae_eval_results_task(tmp_path: Path):
     task2_dir = tmp_path / "task2"
     task2_dir.mkdir()
     res2 = [
-        {"k": 8, "mse": 0.04, "cos_sim": 0.96, "fvu": 0.04},
-        {"k": 16, "mse": 0.02, "cos_sim": 0.98, "fvu": 0.02},
+        {
+            "k": 8,
+            "mse": 0.04,
+            "cos_sim": 0.96,
+            "fvu": 0.04,
+            "slideon_mse": 0.06,
+            "slideon_cos_sim": 0.94,
+        },
+        {
+            "k": 16,
+            "mse": 0.02,
+            "cos_sim": 0.98,
+            "fvu": 0.02,
+            "slideon_mse": 0.04,
+            "slideon_cos_sim": 0.96,
+        },
     ]
     with open(task2_dir / "results.json", "w") as f:
         json.dump(res2, f)
 
     t1 = EvaluateSAEReconstruction.__new__(EvaluateSAEReconstruction)
     t1.output_dir = task1_dir
-    t1.tags = lambda: {"k": "8"}
 
     t2 = EvaluateSAEReconstruction.__new__(EvaluateSAEReconstruction)
     t2.output_dir = task2_dir
-    t2.tags = lambda: {"k": "16"}
 
-    out_dir = tmp_path / "agg_output"
     results_dir = tmp_path / "xp_results"
 
-    agg_task = AggregateSAEEvalResults.__new__(AggregateSAEEvalResults)
-    agg_task.eval_tasks = [t1, t2]
-    agg_task.output_dir = out_dir
-    agg_task.results_dir = results_dir
+    eval_tasks_with_tags = [
+        (t1, {"k": 8, "features": 4096}),
+        (t2, {"k": 16, "features": 4096}),
+    ]
 
-    agg_task.execute()
+    df = aggregate_grid_evaluation_results(
+        eval_tasks_with_tags=eval_tasks_with_tags,
+        results_dir=results_dir,
+    )
 
-    assert (out_dir / "grid_reconstruction_mse_vs_k.png").is_file()
-    assert (out_dir / "grid_cosine_similarity_vs_k.png").is_file()
-    assert (out_dir / "grid_results.md").is_file()
+    assert df is not None
+    assert not df.empty
+    assert "k" in df.columns
+    assert "features" in df.columns
+    assert "model" in df.columns
+    assert len(df) == 3  # SlideOn + 2 MICE variants
 
-    # Copied to results_dir
+    # Check files in results_dir
     assert (results_dir / "grid_reconstruction_mse_vs_k.png").is_file()
     assert (results_dir / "grid_cosine_similarity_vs_k.png").is_file()
     assert (results_dir / "grid_results.md").is_file()
+    assert (results_dir / "grid_results.json").is_file()
+    assert (results_dir / "grid_results.csv").is_file()
+
+    md_content = (results_dir / "grid_results.md").read_text()
+    assert (
+        "| model | features | k |" in md_content
+        or "| model | k | features |" in md_content
+    )
+    assert "SlideOn (22L)" in md_content

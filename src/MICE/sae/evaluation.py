@@ -8,6 +8,7 @@ import shutil
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import matplotlib.pyplot as plt
+import pandas as pd
 import safetensors.torch
 import torch
 import torch.nn.functional as F
@@ -1306,96 +1307,183 @@ def plot_grid_comparison_results(
     plt.close(fig)
 
 
-class AggregateSAEEvalResults(Task):
-    """Aggregates evaluation results across multiple grid search EvaluateSAEReconstruction tasks."""
+def aggregate_grid_evaluation_results(
+    eval_tasks_with_tags: List[Tuple[Any, Dict[str, Any]]],
+    results_dir: Optional[Path] = None,
+) -> Optional[pd.DataFrame]:
+    """Aggregates evaluation results across multiple grid search variants in the main process.
 
-    eval_tasks: Param[list[EvaluateSAEReconstruction]]
-    """List of completed evaluation tasks."""
+    Uses the grid search tags to differentiate rows in summary tables, CSV, JSON, and comparison plots.
 
-    results_dir: Meta[Optional[Path]] = None
-    """Experiment resultspath to write aggregated comparison figures and summary tables."""
+    Args:
+        eval_tasks_with_tags: List of (task, cfg_tags) pairs from the experiment grid.
+        results_dir: Experiment results directory (helper.xp.resultspath) to write plots and summaries.
 
-    output_dir: Meta[Path] = field(default_factory=PathGenerator("eval_aggregate"))
-    """Task output directory."""
+    Returns:
+        pd.DataFrame of the summarized grid results, or None if no results found.
+    """
+    if not eval_tasks_with_tags:
+        logger.warning("No evaluation tasks provided for aggregation.")
+        return None
 
-    def execute(self) -> None:
-        self.output_dir.mkdir(parents=True, exist_ok=True)
+    grid_results: Dict[str, Dict[int, Dict[str, float]]] = {}
+    valid_tasks: List[Tuple[Any, Dict[str, Any]]] = []
+    slideon_results: Optional[Dict[int, Dict[str, float]]] = None
+    k_values: Optional[List[int]] = None
 
-        grid_results: Dict[str, Dict[int, Dict[str, float]]] = {}
-        slideon_results: Optional[Dict[int, Dict[str, float]]] = None
-        k_values = None
+    # Determine unique tag keys across all variants
+    all_tag_keys = set()
+    for _, tags in eval_tasks_with_tags:
+        all_tag_keys.update(k for k in tags.keys() if k != "model")
+    tag_keys = sorted(list(all_tag_keys))
 
-        for task in self.eval_tasks:
-            tags = task.tags() if hasattr(task, "tags") else {}
-            tag_name = (
-                "_".join(f"{k}={v}" for k, v in tags.items() if k != "model")
-                or f"variant_{id(task)}"
-            )
+    for task, tags in eval_tasks_with_tags:
+        results_json = None
+        for candidate in [
+            getattr(task, "output_dir", None),
+            getattr(task, "results_dir", None),
+        ]:
+            if candidate and (Path(candidate) / "results.json").is_file():
+                results_json = Path(candidate) / "results.json"
+                break
 
-            results_json = task.output_dir / "results.json"
-            if not results_json.is_file():
-                continue
+        if not results_json:
+            continue
 
+        try:
             with open(results_json, "r") as f:
                 data = json.load(f)
+        except Exception as e:
+            logger.warning(f"Could not read results from {results_json}: {e}")
+            continue
 
-            task_m_res = {}
-            task_s_res = {}
-            task_k_vals = []
-            for item in data:
-                k = item["k"]
-                task_k_vals.append(k)
-                task_m_res[k] = item
-                if "slideon_mse" in item:
-                    task_s_res[k] = {
-                        "mse": item["slideon_mse"],
-                        "cos_sim": item["slideon_cos_sim"],
-                        "fvu": item.get("slideon_fvu", 0.0),
-                    }
+        task_m_res = {}
+        task_s_res = {}
+        task_k_vals = []
+        for item in data:
+            k = item["k"]
+            task_k_vals.append(k)
+            task_m_res[k] = item
+            if "slideon_mse" in item:
+                task_s_res[k] = {
+                    "mse": item["slideon_mse"],
+                    "cos_sim": item["slideon_cos_sim"],
+                    "fvu": item.get("slideon_fvu", 0.0),
+                }
 
-            grid_results[tag_name] = task_m_res
-            if slideon_results is None and task_s_res:
-                slideon_results = task_s_res
-            if k_values is None:
-                k_values = task_k_vals
+        # Build clean label for plot curves
+        label_parts = [f"{k}={tags[k]}" for k in tag_keys if k in tags]
+        variant_label = ", ".join(label_parts) or f"variant_{len(grid_results) + 1}"
 
-        if not grid_results or not k_values:
-            logger.warning("No evaluation results found to aggregate.")
-            return
+        grid_results[variant_label] = task_m_res
+        valid_tasks.append((task, tags))
+        if slideon_results is None and task_s_res:
+            slideon_results = task_s_res
+        if k_values is None:
+            k_values = task_k_vals
 
-        plot_grid_comparison_results(
-            k_values, grid_results, slideon_results, self.output_dir
-        )
+    if not grid_results or not k_values:
+        logger.warning("No completed evaluation results found to aggregate.")
+        return None
 
-        # Write combined summary markdown
-        with open(self.output_dir / "grid_results.md", "w") as f:
+    # Build DataFrame rows with tag columns differentiating the rows
+    summary_rows = []
+    numeric_rows = []
+
+    if slideon_results:
+        s_summary = {"model": "SlideOn (22L)"}
+        s_numeric = {"model": "SlideOn (22L)"}
+        for t_k in tag_keys:
+            s_summary[t_k] = "-"
+            s_numeric[t_k] = "-"
+        for k in k_values:
+            s_mse = slideon_results[k]["mse"]
+            s_cos = slideon_results[k]["cos_sim"]
+            s_fvu = slideon_results[k].get("fvu", 0.0) * 100.0
+            s_summary[f"k={k} MSE (CosSim)"] = f"{s_mse:.4f} ({s_cos:.3f})"
+            s_numeric[f"k{k}_mse"] = s_mse
+            s_numeric[f"k{k}_cos"] = s_cos
+            s_numeric[f"k{k}_fvu%"] = round(s_fvu, 2)
+        summary_rows.append(s_summary)
+        numeric_rows.append(s_numeric)
+
+    for (task, tags), (variant_label, m_res) in zip(valid_tasks, grid_results.items()):
+        m_summary = {"model": "MICE"}
+        m_numeric = {"model": "MICE"}
+        for t_k in tag_keys:
+            val = tags.get(t_k, "-")
+            m_summary[t_k] = val
+            m_numeric[t_k] = val
+        for k in k_values:
+            if k in m_res:
+                m_mse = m_res[k]["mse"]
+                m_cos = m_res[k]["cos_sim"]
+                m_fvu = m_res[k].get("fvu", 0.0) * 100.0
+                m_summary[f"k={k} MSE (CosSim)"] = f"{m_mse:.4f} ({m_cos:.3f})"
+                m_numeric[f"k{k}_mse"] = m_mse
+                m_numeric[f"k{k}_cos"] = m_cos
+                m_numeric[f"k{k}_fvu%"] = round(m_fvu, 2)
+        summary_rows.append(m_summary)
+        numeric_rows.append(m_numeric)
+
+    summary_df = pd.DataFrame(summary_rows)
+    numeric_df = pd.DataFrame(numeric_rows)
+
+    if results_dir:
+        res_dir = Path(results_dir)
+        res_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Comparison plots
+        plot_grid_comparison_results(k_values, grid_results, slideon_results, res_dir)
+
+        # 2. Markdown summary table
+        with open(res_dir / "grid_results.md", "w") as f:
             f.write("# Grid Search SAE Reconstruction Summary\n\n")
             f.write(
-                f"Evaluated {len(grid_results)} model variants across Top-k active latents.\n\n"
+                f"Evaluated {len(grid_results)} model variant(s) across Top-k active latents.\n\n"
             )
-            header = f"{'Variant':<25} | " + " | ".join(
-                f"k={k} MSE (CosSim)" for k in k_values
-            )
-            sep = "-" * len(header)
-            f.write(f"{header}\n{sep}\n")
-            if slideon_results:
-                s_cols = [
-                    f"{slideon_results[k]['mse']:.4f} ({slideon_results[k]['cos_sim']:.3f})"
-                    for k in k_values
-                ]
-                f.write(f"{'SlideOn (22L)':<25} | " + " | ".join(s_cols) + "\n")
-            for name, m_res in grid_results.items():
-                m_cols = [
-                    f"{m_res[k]['mse']:.4f} ({m_res[k]['cos_sim']:.3f})"
-                    for k in k_values
-                ]
-                f.write(f"{name:<25} | " + " | ".join(m_cols) + "\n")
+            f.write("### Reconstruction Error (MSE) & Cosine Similarity\n\n")
+            header_cols = [
+                "model",
+                *tag_keys,
+                *[f"k={k} MSE (CosSim)" for k in k_values],
+            ]
+            f.write("| " + " | ".join(header_cols) + " |\n")
+            f.write("| " + " | ".join(["---"] * len(header_cols)) + " |\n")
+            for row in summary_rows:
+                line_cols = [str(row.get(c, "-")) for c in header_cols]
+                f.write("| " + " | ".join(line_cols) + " |\n")
 
-        # Copy to results_dir (in xp.resultspath) if provided
-        if self.results_dir:
-            res_dir = Path(self.results_dir)
-            res_dir.mkdir(parents=True, exist_ok=True)
-            for f in self.output_dir.iterdir():
-                if f.is_file():
-                    shutil.copy(f, res_dir / f.name)
-            logger.info(f"Aggregated grid evaluation results copied to {res_dir}")
+            f.write("\n### Metric Descriptions\n")
+            f.write(
+                "- **MSE (CosSim)**: Mean Squared Error (lower is better) and Cosine Similarity (higher is better).\n"
+            )
+            f.write(
+                "- **FVU (%)**: Fraction of Variance Unexplained `Var(x - recon) / Var(x)`. Lower is better (0% = perfect).\n"
+            )
+
+        # 3. CSV summary table
+        numeric_df.to_csv(res_dir / "grid_results.csv", index=False)
+
+        # 4. JSON structured results
+        json_data = {
+            "tag_keys": tag_keys,
+            "k_values": k_values,
+            "slideon": slideon_results,
+            "variants": [
+                {
+                    "tags": tags,
+                    "label": label,
+                    "metrics": m_res,
+                }
+                for (task, tags), (label, m_res) in zip(
+                    valid_tasks, grid_results.items()
+                )
+            ],
+        }
+        with open(res_dir / "grid_results.json", "w") as f:
+            json.dump(json_data, f, indent=2)
+
+        logger.info(f"[SAETraining] Aggregated evaluation results written to {res_dir}")
+
+    return summary_df

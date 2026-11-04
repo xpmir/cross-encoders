@@ -65,8 +65,8 @@ from xpm_torch.module import ModuleLoader
 from MICE.modeling.mice_v2.modernbert_xpm import SaeConfig
 from MICE.sae.config import SAERecipeConfig
 from MICE.sae.evaluation import (
-    AggregateSAEEvalResults,
     EvaluateSAEReconstruction,
+    aggregate_grid_evaluation_results,
 )
 from MICE.sae.tasks import (
     PrepareSAETokens,
@@ -546,6 +546,7 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
     # 2. Sparse Autoencoder pretraining and reconstruction evaluation tasks loop
     train_tasks = []
     eval_tasks = []
+    eval_tasks_with_tags = []
     for sub_cfg, cfg_tags in zip(all_configs, all_tags):
         tagspath = "_".join(f"{k}={v}" for k, v in cfg_tags.items()) if cfg_tags else ""
         learning_launcher = find_launcher(sub_cfg.get_learning_requirements())
@@ -598,6 +599,7 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
 
             eval_task = eval_task.submit(launcher=eval_launcher)
             eval_tasks.append(eval_task)
+            eval_tasks_with_tags.append((eval_task, cfg_tags))
 
             if helper.xp.run_mode == RunMode.NORMAL:
                 helper.tensorboard_service.add(eval_task, eval_task.logpath)
@@ -611,17 +613,26 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
         f"{len(eval_tasks)} evaluation task(s) across grid."
     )
 
-    # 3. If multiple evaluation tasks in grid, submit aggregate comparison task
-    if len(eval_tasks) > 1:
-        agg_launcher = find_launcher(base_config.get_eval_requirements())
-        agg_task = AggregateSAEEvalResults.C(
-            eval_tasks=eval_tasks,
-            results_dir=results_path,
-        ).submit(launcher=agg_launcher)
-        logger.info(f"[SAETraining] Submitted AggregateSAEEvalResults task: {agg_task}")
-        return agg_task
+    # 3. Aggregate evaluation results in the main process when running in NORMAL mode
+    if eval_tasks and helper.xp.run_mode == RunMode.NORMAL:
+        logger.info(
+            "[SAETraining] Waiting for training and evaluation tasks to finish..."
+        )
+        helper.xp.wait()
+        if results_path:
+            df = aggregate_grid_evaluation_results(
+                eval_tasks_with_tags=eval_tasks_with_tags,
+                results_dir=results_path,
+            )
+            if df is not None and not df.empty:
+                print(
+                    f"\n[SAETraining] Grid Evaluation Summary:\n{df.to_string(index=False)}\n"
+                )
+                logger.info(
+                    f"\n[SAETraining] Grid Evaluation Summary:\n{df.to_string(index=False)}"
+                )
 
     if eval_tasks:
-        return eval_tasks[0]
+        return eval_tasks if len(eval_tasks) > 1 else eval_tasks[0]
 
     return train_tasks if len(train_tasks) > 1 else train_tasks[0]
