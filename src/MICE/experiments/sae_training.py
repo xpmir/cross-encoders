@@ -13,6 +13,25 @@ What this experiment does:
    before the training loop and is shared across all grid variants, each uniquely tagged and logged to TensorBoard.
 5. The trained SAE weights can then be grafted directly into MICE's document bottleneck
    (`SparseTopKSAEDocumentBottleneck`) for downstream retrieval and cross-encoder evaluation.
+6. Evaluates the final trained MICE + SAE representation reconstruction quality across a spectrum of Top-k
+   latents ($k \\in [8, 16, 32, 64, 128]$) side-by-side with SlideOn-SAE (22 ModernBERT layers) on the same figures,
+   saving comparison plots and summary tables (`results.json`, `results.md`) directly into `helper.xp.resultspath`.
+
+Metrics Logged During Pretraining (`TrainSAE`):
+----------------------------------------------
+Periodically logged to TensorBoard (helper.tensorboard_service) and saved in `metrics.jsonl`:
+- `loss/total`: Combined loss L = L_MSE + alpha_aux * L_aux + alpha_balance * L_balance
+- `loss/mse`: Reconstruction Mean Squared Error ||x - x_hat||^2
+- `loss/aux`: AuxK loss on residual error (x - x_hat) using dead latents (> dead_steps inactive)
+- `loss/balance`: Activation entropy regularization preventing latent collapse
+- `sae/fvu`: Fraction of Variance Unexplained Var(x - x_hat) / Var(x) (0 = perfect, 1 = predicting mean)
+- `sae/dead_latents_pct`: Percentage of dictionary features inactive for > dead_steps
+- `sae/sparsity/l0`: Mean number of features with strictly positive activation per token (L_0 <= k)
+- `sae/sparsity/k90`, `k95`: Number of latents required to cover 90% and 95% of total activated mass
+- `sae/sparsity/effective_dims`: Effective dimensionality exp(entropy) of normalized activations
+- `sae/rate_distortion/fvu_k{c}`: Progressive reconstruction FVU using only top c in {1, 2, 4, 8, 16, 32, 64} latents
+- `optim/lr`: Current learning rate under linear warmup + cosine decay schedule
+- `tokens_seen`: Cumulative token representations processed
 
 Credits:
 --------
@@ -29,6 +48,7 @@ Usage:
 """
 
 import logging
+from pathlib import Path
 from typing import List, Optional
 
 import attr
@@ -44,7 +64,14 @@ from xpm_torch.module import ModuleLoader
 
 from MICE.modeling.mice_v2.modernbert_xpm import SaeConfig
 from MICE.sae.config import SAERecipeConfig
-from MICE.sae.tasks import PrepareSAETokens, TrainSAE
+from MICE.sae.evaluation import (
+    AggregateSAEEvalResults,
+    EvaluateSAEReconstruction,
+)
+from MICE.sae.tasks import (
+    PrepareSAETokens,
+    TrainSAE,
+)
 from training_utils import resolve_trained_model_loader
 from xp_utils import setup_logging
 
@@ -175,6 +202,38 @@ class SAERecipeSpecification:
 
 
 @configuration()
+class SAEEvalSpecification:
+    """Specification for post-training SAE reconstruction evaluation in experiment YAMLs."""
+
+    enabled: GridSearch[bool] = True
+    """Whether to evaluate the final MICE + SAE model after training."""
+
+    dataset: GridSearch[str] = "lightonai/arguana-decontaminated"
+    """Evaluation dataset source (HF repo ID, local parquet/jsonl, or Datamaestro collection)."""
+
+    slideon_path: GridSearch[Optional[str]] = "lightonai/SlideOn-SAE"
+    """Reference SlideOn-SAE model to evaluate side-by-side on the same figure."""
+
+    n_samples: GridSearch[int] = 100
+    """Number of document samples to evaluate (default: 100)."""
+
+    batch_size: GridSearch[int] = 16
+    """Batch size for document inference during evaluation."""
+
+    max_length: GridSearch[int] = 256
+    """Max sequence length for document tokenization."""
+
+    token_chunk_size: GridSearch[int] = 256
+    """Token chunk size for SAE projection/reconstruction to cap peak memory."""
+
+    k_values: List[int] = attr.Factory(lambda: [8, 16, 32, 64, 128])
+    """Target Top-k active features to test."""
+
+    requirements: Optional[str] = None
+    """Optional launcher requirements for evaluation (if None, inherits training requirements)."""
+
+
+@configuration()
 class SAETrainingConfig(ConfigurationBase):
     """Configuration for running the SAE training pipeline via Experimaestro."""
 
@@ -182,6 +241,9 @@ class SAETrainingConfig(ConfigurationBase):
         SAERecipeSpecification
     )
     """SAE recipe specifying model source, dataset, token cap, and optimization parameters."""
+
+    evaluation: SAEEvalSpecification = attr.Factory(SAEEvalSpecification)
+    """Configuration for evaluating the final MICE + SAE model reconstruction quality."""
 
     from_experiment: GridSearch[Optional[str]] = None
     """Optional top-level shortcut alias for recipe.model_source."""
@@ -350,7 +412,7 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
         if subsets_to_cache:
             for sub in subsets_to_cache:
                 try:
-                    logger.info(
+                    logger.debug(
                         f"[SAETraining] Pre-caching dataset offline on login node: {base_recipe.dataset_source}[name={sub},streaming=false]"
                     )
                     prepare_dataset(
@@ -372,6 +434,63 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
                     f"[SAETraining] Could not pre-cache dataset '{base_recipe.dataset_source}' on login node: {e}"
                 )
 
+    # Pre-cache evaluation dataset and SlideOn reference on login node
+    if base_config.evaluation.enabled:
+        eval_ds = base_config.evaluation.dataset
+        if isinstance(eval_ds, str):
+            if eval_ds.startswith("cross_encoder.") or eval_ds.startswith("irds."):
+                from datamaestro import prepare_dataset
+
+                try:
+                    logger.debug(
+                        f"[SAETraining] Pre-caching evaluation dataset: {eval_ds}"
+                    )
+                    prepare_dataset(f"{eval_ds}[streaming=false]", download=True)
+                except Exception as e:
+                    logger.warning(
+                        f"[SAETraining] Could not pre-cache evaluation dataset '{eval_ds}': {e}"
+                    )
+            elif not Path(eval_ds).expanduser().exists():
+                try:
+                    from huggingface_hub import hf_hub_download
+
+                    for fn in [
+                        "corpus.parquet",
+                        "data/corpus.parquet",
+                        "corpus/corpus.parquet",
+                    ]:
+                        try:
+                            hf_hub_download(
+                                repo_id=eval_ds, filename=fn, repo_type="dataset"
+                            )
+                            break
+                        except Exception:
+                            continue
+                except Exception as e:
+                    logger.warning(
+                        f"[SAETraining] Could not pre-download evaluation dataset '{eval_ds}': {e}"
+                    )
+
+        slideon_ref = base_config.evaluation.slideon_path
+        if slideon_ref and not Path(slideon_ref).expanduser().exists():
+            try:
+                from huggingface_hub import snapshot_download
+
+                snapshot_download(repo_id=slideon_ref)
+            except Exception as e:
+                logger.warning(
+                    f"[SAETraining] Could not pre-download SlideOn reference '{slideon_ref}': {e}"
+                )
+
+    # Resolve results path if in normal run mode
+    results_path = None
+    if helper.xp.run_mode == RunMode.NORMAL:
+        try:
+            results_path = helper.xp.resultspath
+            results_path.mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            logger.warning(f"[SAETraining] Could not access helper.xp.resultspath: {e}")
+
     # 1. Document token extraction and caching task (run once before the loop)
     tokens_task = PrepareSAETokens.C(
         recipe=base_recipe,
@@ -379,8 +498,9 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
         fabric_config=base_fabric_config,
     ).submit(launcher=launcher)
 
-    # 2. Sparse Autoencoder pretraining tasks loop
+    # 2. Sparse Autoencoder pretraining and reconstruction evaluation tasks loop
     train_tasks = []
+    eval_tasks = []
     for sub_cfg, cfg_tags in zip(all_configs, all_tags):
         tagspath = "_".join(f"{k}={v}" for k, v in cfg_tags.items()) if cfg_tags else ""
         train_task = run_one_config(
@@ -394,7 +514,72 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
         )
         train_tasks.append(train_task)
 
+        if sub_cfg.evaluation.enabled:
+            eval_launcher = find_launcher(
+                sub_cfg.evaluation.requirements or sub_cfg.requirements
+            )
+            eval_results_dir = (
+                (results_path / tagspath)
+                if (results_path and tagspath)
+                else results_path
+            )
+
+            recipe_with_loader = sub_cfg.get_task_recipe(
+                model_source=model_source,
+                model_loader=model_loader,
+            )
+
+            eval_task = EvaluateSAEReconstruction.C(
+                train_task=train_task,
+                recipe=recipe_with_loader,
+                dataset=sub_cfg.evaluation.dataset,
+                slideon_path=sub_cfg.evaluation.slideon_path,
+                n_samples=sub_cfg.evaluation.n_samples,
+                k_values=sub_cfg.evaluation.k_values,
+                batch_size=sub_cfg.evaluation.batch_size,
+                max_length=sub_cfg.evaluation.max_length,
+                token_chunk_size=sub_cfg.evaluation.token_chunk_size,
+                fabric_config=train_task.fabric_config,
+                results_dir=eval_results_dir,
+            ).tag("model", model_source)
+
+            for k, v in cfg_tags.items():
+                eval_task = eval_task.tag(k, str(v))
+            if "k" not in cfg_tags and "sae" not in cfg_tags:
+                eval_task = eval_task.tag("k", str(recipe_with_loader.sae.k))
+            if "features" not in cfg_tags and "sae" not in cfg_tags:
+                eval_task = eval_task.tag(
+                    "features", str(recipe_with_loader.sae.features)
+                )
+
+            eval_task = eval_task.submit(launcher=eval_launcher)
+            eval_tasks.append(eval_task)
+
+            if helper.xp.run_mode == RunMode.NORMAL:
+                helper.tensorboard_service.add(eval_task, eval_task.logpath)
+
+            logger.info(
+                f"[SAETraining] Submitted SAE evaluation task: {eval_task} (tags: {cfg_tags})"
+            )
+
     logger.info(
-        f"[SAETraining] Submitted {len(train_tasks)} SAE training task(s) across grid."
+        f"[SAETraining] Submitted {len(train_tasks)} SAE training task(s) and "
+        f"{len(eval_tasks)} evaluation task(s) across grid."
     )
+
+    # 3. If multiple evaluation tasks in grid, submit aggregate comparison task
+    if len(eval_tasks) > 1:
+        agg_launcher = find_launcher(
+            base_config.evaluation.requirements or base_config.requirements
+        )
+        agg_task = AggregateSAEEvalResults.C(
+            eval_tasks=eval_tasks,
+            results_dir=results_path,
+        ).submit(launcher=agg_launcher)
+        logger.info(f"[SAETraining] Submitted AggregateSAEEvalResults task: {agg_task}")
+        return agg_task
+
+    if eval_tasks:
+        return eval_tasks[0]
+
     return train_tasks if len(train_tasks) > 1 else train_tasks[0]

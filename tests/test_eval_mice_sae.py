@@ -130,3 +130,114 @@ def test_eval_mice_sae_from_experiment_autodetect(
         device=torch.device("cpu"),
     )
     assert model.bottleneck is not None
+
+
+def test_evaluate_sae_reconstruction_task_execution(
+    dummy_sae_checkpoint: Path, dummy_corpus_file: Path, tmp_path: Path
+):
+    """Verify that EvaluateSAEReconstruction task runs, generates plots, and populates results_dir."""
+    from experimaestro import PathGenerator
+    from xpm_torch.configuration import FabricConfiguration
+    from MICE.modeling.mice_v2.modernbert_xpm import SaeConfig
+    from MICE.sae.config import SAERecipeConfig
+    from MICE.sae.evaluation import EvaluateSAEReconstruction
+    from MICE.sae.tasks import TrainSAE, SAETokenCache
+
+    # Create dummy TrainSAE task
+    recipe = SAERecipeConfig.C(
+        model_source="cross-encoder/ettin-reranker-150m-v1",
+        sae=SaeConfig.C(features=512, k=8),
+    )
+    dummy_train_task = TrainSAE.__new__(TrainSAE)
+    dummy_train_task.recipe = recipe
+    dummy_train_task.weights_path = dummy_sae_checkpoint
+    dummy_train_task.output_dir = dummy_sae_checkpoint.parent
+
+    out_dir = tmp_path / "eval_task_output"
+    results_dir = tmp_path / "xp_results"
+    logpath = tmp_path / "eval_runs"
+
+    eval_task = EvaluateSAEReconstruction.__new__(EvaluateSAEReconstruction)
+    eval_task.train_task = dummy_train_task
+    eval_task.recipe = recipe
+    eval_task.dataset = str(dummy_corpus_file)
+    eval_task.slideon_path = None
+    eval_task.n_samples = 2
+    eval_task.k_values = [4, 8]
+    eval_task.batch_size = 2
+    eval_task.max_length = 32
+    eval_task.token_chunk_size = 64
+    eval_task.fabric_config = FabricConfiguration.C(accelerator="cpu")
+    eval_task.output_dir = out_dir
+    eval_task.results_dir = results_dir
+    eval_task.logpath = logpath
+
+    eval_task.execute()
+
+    # 1. Output directory contains results and plots
+    assert (out_dir / "results.json").is_file()
+    assert (out_dir / "results.md").is_file()
+    assert (out_dir / "reconstruction_mse_vs_k.png").is_file()
+    assert (out_dir / "cosine_similarity_vs_k.png").is_file()
+    assert (out_dir / "combined_reconstruction_comparison.png").is_file()
+
+    # 2. Results were copied to results_dir (xp.resultspath)
+    assert (results_dir / "results.json").is_file()
+    assert (results_dir / "results.md").is_file()
+    assert (results_dir / "reconstruction_mse_vs_k.png").is_file()
+    assert (results_dir / "cosine_similarity_vs_k.png").is_file()
+    assert (results_dir / "combined_reconstruction_comparison.png").is_file()
+
+    # 3. TensorBoard event files exist
+    assert any(logpath.glob("events.out.tfevents.*"))
+
+
+def test_aggregate_sae_eval_results_task(tmp_path: Path):
+    """Verify that AggregateSAEEvalResults merges multi-variant results and generates comparison plots."""
+    from MICE.sae.evaluation import AggregateSAEEvalResults, EvaluateSAEReconstruction
+
+    # Create two mock completed EvaluateSAEReconstruction tasks with results.json
+    task1_dir = tmp_path / "task1"
+    task1_dir.mkdir()
+    res1 = [
+        {"k": 8, "mse": 0.05, "cos_sim": 0.95, "fvu": 0.05},
+        {"k": 16, "mse": 0.03, "cos_sim": 0.97, "fvu": 0.03},
+    ]
+    with open(task1_dir / "results.json", "w") as f:
+        json.dump(res1, f)
+
+    task2_dir = tmp_path / "task2"
+    task2_dir.mkdir()
+    res2 = [
+        {"k": 8, "mse": 0.04, "cos_sim": 0.96, "fvu": 0.04},
+        {"k": 16, "mse": 0.02, "cos_sim": 0.98, "fvu": 0.02},
+    ]
+    with open(task2_dir / "results.json", "w") as f:
+        json.dump(res2, f)
+
+    t1 = EvaluateSAEReconstruction.__new__(EvaluateSAEReconstruction)
+    t1.output_dir = task1_dir
+    t1.tags = lambda: {"k": "8"}
+
+    t2 = EvaluateSAEReconstruction.__new__(EvaluateSAEReconstruction)
+    t2.output_dir = task2_dir
+    t2.tags = lambda: {"k": "16"}
+
+    out_dir = tmp_path / "agg_output"
+    results_dir = tmp_path / "xp_results"
+
+    agg_task = AggregateSAEEvalResults.__new__(AggregateSAEEvalResults)
+    agg_task.eval_tasks = [t1, t2]
+    agg_task.output_dir = out_dir
+    agg_task.results_dir = results_dir
+
+    agg_task.execute()
+
+    assert (out_dir / "grid_reconstruction_mse_vs_k.png").is_file()
+    assert (out_dir / "grid_cosine_similarity_vs_k.png").is_file()
+    assert (out_dir / "grid_results.md").is_file()
+
+    # Copied to results_dir
+    assert (results_dir / "grid_reconstruction_mse_vs_k.png").is_file()
+    assert (results_dir / "grid_cosine_similarity_vs_k.png").is_file()
+    assert (results_dir / "grid_results.md").is_file()

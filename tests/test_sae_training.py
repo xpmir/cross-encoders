@@ -256,6 +256,45 @@ def test_sae_training_config_yaml_validation():
     assert task_recipe.sae.k == 16
     assert task_recipe.batch_size == 256
 
+    # Test default evaluation specification
+    assert cfg.evaluation.enabled is True
+    assert cfg.evaluation.n_samples == 100
+    assert cfg.evaluation.dataset == "lightonai/arguana-decontaminated"
+    assert cfg.evaluation.slideon_path == "lightonai/SlideOn-SAE"
+    assert cfg.evaluation.k_values == [8, 16, 32, 64, 128]
+
+
+def test_sae_training_config_yaml_custom_evaluation():
+    """Verify that Experimaestro parses custom evaluation blocks in experiment YAMLs."""
+    import yaml
+    from experimaestro.experiments.grid import generate_grid
+    from experimaestro.utils.config import validate_attrs
+    from MICE.experiments.sae_training import SAETrainingConfig
+
+    yaml_data = """
+    id: test_sae_custom_eval
+    requirements: cpu(cores=2)
+    recipe:
+        model_source: test_model
+        dataset_source: test_dataset
+    evaluation:
+        enabled: true
+        dataset: local/corpus.parquet
+        slideon_path: null
+        n_samples: 200
+        k_values: [16, 32, 64]
+    """
+    raw_dict = yaml.safe_load(yaml_data)
+    raw_cfg = validate_attrs(SAETrainingConfig, raw_dict)
+    all_cfgs, _ = generate_grid(raw_cfg)
+    cfg = all_cfgs[0]
+
+    assert cfg.evaluation.enabled is True
+    assert cfg.evaluation.dataset == "local/corpus.parquet"
+    assert cfg.evaluation.slideon_path is None
+    assert cfg.evaluation.n_samples == 200
+    assert cfg.evaluation.k_values == [16, 32, 64]
+
 
 def test_sae_training_grid_search_and_tagging(tmp_path):
     """Verify that generate_grid expands grid_search configurations and tags TrainSAE tasks."""
