@@ -218,7 +218,10 @@ def test_sae_training_config_yaml_validation():
     module: MICE.experiments.sae_training
     from_experiment: train_micev2_test
     encode_batch_size: 16
-    requirements: cpu(cores=2)
+    requirements:
+        preprocessing: cpu(cores=2)
+        learning: cpu(cores=2)
+        eval: cpu(cores=2)
     recipe:
         model_source: train_micev2_test
         dataset_source: cross_encoder.test
@@ -273,7 +276,10 @@ def test_sae_training_config_yaml_custom_evaluation():
 
     yaml_data = """
     id: test_sae_custom_eval
-    requirements: cpu(cores=2)
+    requirements:
+        preprocessing: cpu(cores=2)
+        learning: cpu(cores=2)
+        eval: cpu(cores=2)
     recipe:
         model_source: test_model
         dataset_source: test_dataset
@@ -296,6 +302,94 @@ def test_sae_training_config_yaml_custom_evaluation():
     assert cfg.evaluation.k_values == [16, 32, 64]
 
 
+def test_sae_training_requirements_separation():
+    """Verify that SAETrainingConfig correctly parses stage-separated requirements and resolves them."""
+    import yaml
+    from experimaestro.experiments.grid import generate_grid
+    from experimaestro.utils.config import validate_attrs
+    from MICE.experiments.sae_training import (
+        SAERequirementsSpecification,
+        SAETrainingConfig,
+    )
+
+    # 1. Default stage requirements
+    cfg_default = SAETrainingConfig()
+    assert isinstance(cfg_default.requirements, SAERequirementsSpecification)
+    assert "duration=2h" in cfg_default.get_preprocessing_requirements()
+    assert "duration=4h" in cfg_default.get_learning_requirements()
+    assert "duration=1h" in cfg_default.get_eval_requirements()
+
+    # 2. Explicit dictionary with preprocessing, learning, eval
+    yaml_explicit = """
+    id: test_reqs
+    requirements:
+        preprocessing: duration=1h & cpu(cores=4)
+        learning: duration=6h & cuda(mem=40G)
+        eval: duration=30m & cuda(mem=16G)
+    recipe:
+        model_source: test_model
+        dataset_source: test_dataset
+    """
+    raw_cfg = validate_attrs(SAETrainingConfig, yaml.safe_load(yaml_explicit))
+    all_cfgs, _ = generate_grid(raw_cfg)
+    cfg = all_cfgs[0]
+    assert cfg.get_preprocessing_requirements() == "duration=1h & cpu(cores=4)"
+    assert cfg.get_learning_requirements() == "duration=6h & cuda(mem=40G)"
+    assert cfg.get_eval_requirements() == "duration=30m & cuda(mem=16G)"
+
+    # 3. Synonyms (learner for learning, evaluation for eval)
+    yaml_synonyms = """
+    id: test_synonyms
+    requirements:
+        preprocessing: duration=1h
+        learner: duration=8h & cuda(mem=48G)
+        evaluation: duration=45m & cuda(mem=24G)
+    recipe:
+        model_source: test_model
+        dataset_source: test_dataset
+    """
+    raw_cfg = validate_attrs(SAETrainingConfig, yaml.safe_load(yaml_synonyms))
+    cfg = generate_grid(raw_cfg)[0][0]
+    assert cfg.get_learning_requirements() == "duration=8h & cuda(mem=48G)"
+    assert cfg.get_eval_requirements() == "duration=45m & cuda(mem=24G)"
+
+    # 4. Evaluation section override takes precedence over requirements.eval
+    yaml_eval_override = """
+    id: test_eval_override
+    requirements:
+        eval: duration=1h & cuda(mem=20G)
+    evaluation:
+        requirements: duration=15m & cpu(cores=8)
+    recipe:
+        model_source: test_model
+        dataset_source: test_dataset
+    """
+    raw_cfg = validate_attrs(SAETrainingConfig, yaml.safe_load(yaml_eval_override))
+    cfg = generate_grid(raw_cfg)[0][0]
+    assert cfg.get_eval_requirements() == "duration=15m & cpu(cores=8)"
+
+    # 5. Grid search over requirements.learning
+    yaml_grid = """
+    id: test_grid_reqs
+    requirements:
+        preprocessing: duration=1h
+        learning: duration=2h
+        eval: duration=30m
+    grid_search:
+        requirements.learning:
+            - duration=2h
+            - duration=4h
+    recipe:
+        model_source: test_model
+        dataset_source: test_dataset
+    """
+    raw_cfg = validate_attrs(SAETrainingConfig, yaml.safe_load(yaml_grid))
+    all_cfgs, all_tags = generate_grid(raw_cfg)
+    assert len(all_cfgs) == 2
+    assert all_cfgs[0].get_learning_requirements() == "duration=2h"
+    assert all_cfgs[1].get_learning_requirements() == "duration=4h"
+
+
 def test_sae_training_grid_search_and_tagging(tmp_path):
     """Verify that generate_grid expands grid_search configurations and tags TrainSAE tasks."""
     import yaml
@@ -307,7 +401,10 @@ def test_sae_training_grid_search_and_tagging(tmp_path):
 
     yaml_data = """
     id: test_sae_grid
-    requirements: cpu(cores=2)
+    requirements:
+        preprocessing: cpu(cores=2)
+        learning: cpu(cores=2)
+        eval: cpu(cores=2)
     grid_search:
         recipe.sae.k: [16, 32]
         recipe.lr: [1.0e-4, 3.0e-4]

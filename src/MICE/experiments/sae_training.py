@@ -234,6 +234,30 @@ class SAEEvalSpecification:
 
 
 @configuration()
+class SAERequirementsSpecification:
+    """Resource launcher requirements for the different stages of the SAE pipeline."""
+
+    preprocessing: GridSearch[str] = (
+        "duration=2h & cpu(cores=8, mem=24G) & cuda(mem=30G) * 1"
+    )
+    """Launcher requirements for token extraction (PrepareSAETokens)."""
+
+    learning: GridSearch[str] = (
+        "duration=4h & cpu(cores=8, mem=24G) & cuda(mem=30G) * 1"
+    )
+    """Launcher requirements for SAE pretraining (TrainSAE)."""
+
+    learner: GridSearch[Optional[str]] = None
+    """Optional alias for learning."""
+
+    eval: GridSearch[str] = "duration=1h & cpu(cores=4, mem=16G) & cuda(mem=20G) * 1"
+    """Launcher requirements for reconstruction evaluation (EvaluateSAEReconstruction)."""
+
+    evaluation: GridSearch[Optional[str]] = None
+    """Optional alias for eval."""
+
+
+@configuration()
 class SAETrainingConfig(ConfigurationBase):
     """Configuration for running the SAE training pipeline via Experimaestro."""
 
@@ -248,8 +272,10 @@ class SAETrainingConfig(ConfigurationBase):
     from_experiment: GridSearch[Optional[str]] = None
     """Optional top-level shortcut alias for recipe.model_source."""
 
-    requirements: str = "gpu"
-    """Experimaestro launcher requirements (e.g. 'gpu', 'cuda', 'gpu_p5')."""
+    requirements: SAERequirementsSpecification = attr.Factory(
+        SAERequirementsSpecification
+    )
+    """Experimaestro launcher requirements for preprocessing, learning, and eval stages."""
 
     encode_batch_size: GridSearch[int] = 32
     """Batch size for document token extraction through the pretrained MICE bottom layers."""
@@ -259,6 +285,26 @@ class SAETrainingConfig(ConfigurationBase):
 
     precision: GridSearch[Optional[str]] = None
     """Optional top-level precision setting (e.g. 'bf16-mixed')."""
+
+    def get_preprocessing_requirements(self) -> str:
+        val = getattr(self.requirements, "preprocessing", "gpu")
+        return str(val.value if hasattr(val, "value") else val)
+
+    def get_learning_requirements(self) -> str:
+        val = getattr(self.requirements, "learner", None) or getattr(
+            self.requirements, "learning", "gpu"
+        )
+        return str(val.value if hasattr(val, "value") else val)
+
+    def get_eval_requirements(self) -> str:
+        if hasattr(self, "evaluation") and getattr(
+            self.evaluation, "requirements", None
+        ):
+            return self.evaluation.requirements
+        val = getattr(self.requirements, "evaluation", None) or getattr(
+            self.requirements, "eval", "gpu"
+        )
+        return str(val.value if hasattr(val, "value") else val)
 
     def get_task_recipe(
         self,
@@ -341,8 +387,6 @@ def run_one_config(
 
 @learning_experiment()
 def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
-    launcher = find_launcher(cfg.requirements)
-
     all_configs, all_tags = generate_grid(cfg)
     if not all_configs:
         raise ValueError(
@@ -492,17 +536,19 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
             logger.warning(f"[SAETraining] Could not access helper.xp.resultspath: {e}")
 
     # 1. Document token extraction and caching task (run once before the loop)
+    prep_launcher = find_launcher(base_config.get_preprocessing_requirements())
     tokens_task = PrepareSAETokens.C(
         recipe=base_recipe,
         encode_batch_size=base_config.encode_batch_size,
         fabric_config=base_fabric_config,
-    ).submit(launcher=launcher)
+    ).submit(launcher=prep_launcher)
 
     # 2. Sparse Autoencoder pretraining and reconstruction evaluation tasks loop
     train_tasks = []
     eval_tasks = []
     for sub_cfg, cfg_tags in zip(all_configs, all_tags):
         tagspath = "_".join(f"{k}={v}" for k, v in cfg_tags.items()) if cfg_tags else ""
+        learning_launcher = find_launcher(sub_cfg.get_learning_requirements())
         train_task = run_one_config(
             helper=helper,
             cfg=sub_cfg,
@@ -510,14 +556,12 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
             cfg_tags=cfg_tags,
             tokens_task=tokens_task,
             model_loader=model_loader,
-            launcher=launcher,
+            launcher=learning_launcher,
         )
         train_tasks.append(train_task)
 
         if sub_cfg.evaluation.enabled:
-            eval_launcher = find_launcher(
-                sub_cfg.evaluation.requirements or sub_cfg.requirements
-            )
+            eval_launcher = find_launcher(sub_cfg.get_eval_requirements())
             eval_results_dir = (
                 (results_path / tagspath)
                 if (results_path and tagspath)
@@ -569,9 +613,7 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
 
     # 3. If multiple evaluation tasks in grid, submit aggregate comparison task
     if len(eval_tasks) > 1:
-        agg_launcher = find_launcher(
-            base_config.evaluation.requirements or base_config.requirements
-        )
+        agg_launcher = find_launcher(base_config.get_eval_requirements())
         agg_task = AggregateSAEEvalResults.C(
             eval_tasks=eval_tasks,
             results_dir=results_path,

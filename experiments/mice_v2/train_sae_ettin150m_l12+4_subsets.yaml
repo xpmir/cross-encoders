@@ -11,7 +11,10 @@ from_experiment: train_micev2_ettin150m_l12+4_v3
 pre_experiment: pre_experiment
 
 encode_batch_size: 32
-requirements: duration=4h & cpu(cores=8, mem=24G) & cuda(mem=40G) * 1
+requirements:
+    preprocessing: duration=2h & cpu(cores=8, mem=24G) & cuda(mem=30G) * 1
+    learning: duration=4h & cpu(cores=8, mem=24G) & cuda(mem=30G) * 1
+    eval: duration=1h & cpu(cores=4, mem=16G) & cuda(mem=20G) * 1
 
 fabric:
     precision: bf16-mixed

@@ -7,7 +7,10 @@ module: MICE.experiments.sae_training
 from_experiment: train_micev2_ettin150m_l12+4_v3
 
 encode_batch_size: 32
-requirements: duration=1h & cpu(cores=8, mem=16G) & cuda(mem=30G) * 1
+requirements:
+    preprocessing: duration=30m & cpu(cores=8, mem=16G) & cuda(mem=30G) * 1
+    learning: duration=1h & cpu(cores=8, mem=16G) & cuda(mem=30G) * 1
+    eval: duration=30m & cpu(cores=4, mem=16G) & cuda(mem=20G) * 1
 
 fabric:
     precision: bf16-mixed
