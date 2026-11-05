@@ -750,3 +750,199 @@ def test_train_sae_multi_device_warning_and_tensorboard(tmp_path, caplog):
     writer.flush()
     writer.close()
     assert any((task_obj.logpath).glob("events.out.tfevents.*"))
+
+
+def test_token_batches_max_tokens(tmp_path):
+    """Verify that TokenBatches with max_tokens strictly respects the boundary and never accesses validation tokens."""
+    total_tokens = 100
+    val_tokens = 20
+    train_tokens = total_tokens - val_tokens
+    d_model = 8
+
+    # Create synthetic token cache with exact integers (< 2048 in float16)
+    raw_tokens = np.arange(total_tokens * d_model, dtype=np.float16).reshape(
+        total_tokens, d_model
+    )
+    bin_path = tmp_path / "tokens.bin"
+    bin_path.write_bytes(raw_tokens.tobytes())
+    manifest = {"d_model": d_model, "total_tokens": total_tokens}
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+
+    cache = TokenCache(tmp_path, d_model=d_model, total_tokens=total_tokens)
+
+    # Batcher restricted to train_tokens (80 tokens)
+    batch_size = 10
+    device = torch.device("cpu")
+    batcher = TokenBatches(
+        token_cache=cache,
+        batch_size=batch_size,
+        device=device,
+        buffer_tokens=40,
+        max_tokens=train_tokens,
+    )
+
+    seen_tokens = 0
+    max_train_val = (train_tokens * d_model) - 1
+    for _ in range(20):  # Multiple batches across epochs
+        batch = next(batcher)
+        seen_tokens += len(batch)
+        # Check that max value in batch belongs strictly to train range [0, (train_tokens * d_model) - 1]
+        assert batch.max().item() <= max_train_val
+
+    assert seen_tokens == 20 * batch_size
+
+
+def test_token_cache_get_validation_tokens(tmp_path):
+    """Verify that get_validation_tokens extracts contiguous tail or random subsets accurately."""
+    total_tokens = 200
+    val_tokens = 40
+    d_model = 8
+
+    raw = np.arange(total_tokens * d_model, dtype=np.float16).reshape(
+        total_tokens, d_model
+    )
+    (tmp_path / "tokens.bin").write_bytes(raw.tobytes())
+    (tmp_path / "manifest.json").write_text(
+        json.dumps({"d_model": d_model, "total_tokens": total_tokens})
+    )
+
+    cache = TokenCache(tmp_path, d_model=d_model, total_tokens=total_tokens)
+
+    # 1. Contiguous tail holdout
+    val_tail = cache.get_validation_tokens(val_tokens=val_tokens, strategy="tail")
+    assert val_tail.shape == (val_tokens, d_model)
+    expected_tail = torch.from_numpy(raw[total_tokens - val_tokens :])
+    assert torch.equal(val_tail, expected_tail)
+
+    # 2. Random holdout
+    val_rand = cache.get_validation_tokens(
+        val_tokens=val_tokens, strategy="random", seed=42
+    )
+    assert val_rand.shape == (val_tokens, d_model)
+
+    # 3. Invalid inputs
+    empty = cache.get_validation_tokens(val_tokens=0)
+    assert empty.shape == (0, d_model)
+
+    import pytest
+
+    with pytest.raises(ValueError, match="strictly less than"):
+        cache.get_validation_tokens(val_tokens=total_tokens)
+
+
+def test_evaluate_sae_on_tokens_metric_properties():
+    """Verify that evaluate_sae_on_tokens computes valid MSE, CosSim, Effective Dims, and FVU."""
+    from MICE.sae.tasks import evaluate_sae_on_tokens
+
+    B, D, M, K = 64, 32, 128, 8
+    model = TopKSAE(d_model=D, features=M, k=K, seed=42)
+    device = torch.device("cpu")
+    model.to(device)
+
+    # Sample random normalized tokens
+    tokens = F.normalize(torch.randn(B, D), dim=-1).to(torch.float16)
+    model.initialize(tokens.float(), rng=random.Random(42))
+
+    metrics = evaluate_sae_on_tokens(
+        model=model,
+        val_tokens=tokens,
+        batch_size=16,
+        device=device,
+    )
+
+    # Check metric keys
+    assert "mse" in metrics
+    assert "cos_sim" in metrics
+    assert "effective_dims" in metrics
+    assert "fvu" in metrics
+    assert "r2" in metrics
+    assert "l0" in metrics
+    assert "k90" in metrics
+    assert "k95" in metrics
+    assert "dead_latents_pct" in metrics
+
+    # Value range checks
+    assert metrics["mse"] > 0.0
+    assert -1.0 <= metrics["cos_sim"] <= 1.0
+    assert 1.0 <= metrics["effective_dims"] <= K
+    assert metrics["l0"] <= K
+    assert 0.0 <= metrics["dead_latents_pct"] <= 100.0
+
+
+def test_train_sae_validation_loop(tmp_path):
+    """End-to-end unit test executing TrainSAE with validation and checkpoint-best tracking."""
+    from xpm_torch.configuration import FabricConfiguration
+    from MICE.sae.tasks import TrainSAE, SAETokenCache
+    from MICE.modeling.mice_v2.modernbert_xpm import SaeConfig as ModernBertSaeConfig
+
+    total_tokens = 500
+    val_tokens = 100
+    d_model = 16
+
+    # Create dummy token cache
+    raw = np.random.randn(total_tokens, d_model).astype(np.float16)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / "tokens.bin").write_bytes(raw.tobytes())
+    (cache_dir / "manifest.json").write_text(
+        json.dumps({"d_model": d_model, "total_tokens": total_tokens})
+    )
+
+    recipe = SAERecipeTaskConfig.C(
+        sae=ModernBertSaeConfig.C(features=32, k=4),
+        load_from_experiment="dummy_model",
+        batch_size=50,
+        epochs=2,
+        val_tokens=val_tokens,
+        val_steps=2,
+        val_batch_size=50,
+        val_strategy="tail",
+    )
+
+    output_dir = tmp_path / "output"
+    logpath = tmp_path / "runs"
+
+    task_obj = TrainSAE.__new__(TrainSAE)
+    task_obj.token_cache = SAETokenCache.C(
+        path=cache_dir,
+        d_model=d_model,
+        total_tokens=total_tokens,
+    )
+    task_obj.recipe = recipe
+    task_obj.fabric_config = FabricConfiguration.C(devices="1", precision="32-true")
+    task_obj.output_dir = output_dir
+    task_obj.logpath = logpath
+    task_obj.log_steps = 2
+    task_obj.save_steps = 100
+
+    task_obj.execute()
+
+    # Check that final weights and config were saved
+    final_dir = output_dir / "final"
+    assert (final_dir / "sae.safetensors").exists()
+    assert (final_dir / "config.json").exists()
+    final_cfg = json.loads((final_dir / "config.json").read_text())
+    assert final_cfg["val_tokens"] == val_tokens
+    assert final_cfg["best_val_step"] is not None
+
+    # Check that checkpoint-best exists with val_metrics.json
+    best_dir = output_dir / "checkpoint-best"
+    assert (best_dir / "sae.safetensors").exists()
+    assert (best_dir / "val_metrics.json").exists()
+    best_metrics = json.loads((best_dir / "val_metrics.json").read_text())
+    assert "mse" in best_metrics
+    assert "cos_sim" in best_metrics
+    assert "effective_dims" in best_metrics
+
+    # Check that val_metrics.jsonl was created and has step 0 (initial baseline) + step updates
+    val_jsonl = output_dir / "val_metrics.jsonl"
+    assert val_jsonl.exists()
+    lines = [json.loads(line) for line in val_jsonl.read_text().splitlines() if line]
+    assert len(lines) >= 2  # Baseline step 0 + at least one periodic validation
+    assert lines[0]["step"] == 0
+    assert "mse" in lines[0]
+    assert "cos_sim" in lines[0]
+    assert "effective_dims" in lines[0]
+
+    # Check that TensorBoard logs were produced
+    assert any(logpath.glob("events.out.tfevents.*"))

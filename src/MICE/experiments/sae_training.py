@@ -33,6 +33,16 @@ Periodically logged to TensorBoard (helper.tensorboard_service) and saved in `me
 - `optim/lr`: Current learning rate under linear warmup + cosine decay schedule
 - `tokens_seen`: Cumulative token representations processed
 
+Held-out Test Set Validation Metrics (Logged every `val_steps` under `val/`):
+- `val/mse`: Reconstruction Mean Squared Error (1/N * sum ||x - x_hat||^2) on held-out test tokens
+- `val/loss_mse`: Coordinate-level MSE (comparable to loss/mse) on held-out test tokens
+- `val/cos_sim`: Mean Cosine Similarity between original and reconstructed tokens on test set
+- `val/effective_dims`: Effective dimensionality exp(entropy) of normalized activations on test set
+- `val/fvu`: Fraction of Variance Unexplained on held-out test set (R^2 = 1 - FVU)
+- `val/l0`: Mean number of active latents per token on test set
+- `val/k90`, `k95`: Number of latents required to cover 90% and 95% of activated mass on test set
+- `val/dead_latents_pct`: Percentage of dictionary features inactive on the held-out test set
+
 Credits:
 --------
 The SAE architecture, pretraining hyperparameters (batch_size=4096, features=32768, aux_k=1024,

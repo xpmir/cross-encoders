@@ -1,13 +1,15 @@
 """Experimaestro Tasks for token extraction and Sparse Autoencoder training."""
 
+from contextlib import nullcontext
 import json
 import logging
 import math
 from pathlib import Path
 import random
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 import torch
+import torch.nn.functional as F
 from experimaestro import Config, Meta, Param, PathGenerator, Task, field, tqdm
 from xpm_torch import ModuleLoader
 from xpm_torch.configuration import FabricConfiguration
@@ -202,6 +204,162 @@ class PrepareSAETokens(Task):
         )
 
 
+@torch.no_grad()
+def evaluate_sae_on_tokens(
+    model: TopKSAE,
+    val_tokens: torch.Tensor,
+    batch_size: int,
+    device: torch.device,
+    fabric: Optional[Any] = None,
+) -> Dict[str, float]:
+    """Evaluates SAE reconstruction MSE, cosine similarity, effective dimension, and sparsity on held-out tokens."""
+    model.eval()
+
+    total_samples = len(val_tokens)
+    if total_samples == 0:
+        model.train()
+        return {}
+
+    sum_token_sq_err = 0.0
+    sum_cos_sim = 0.0
+    sum_l0 = 0.0
+    sum_k90 = 0.0
+    sum_k95 = 0.0
+    sum_entropy = 0.0
+    sum_loss = 0.0
+    sum_coord_mse = 0.0
+    sum_aux = 0.0
+    sum_balance = 0.0
+
+    sum_x = torch.zeros(model.d_model, device=device, dtype=torch.float32)
+    sum_x_sq = torch.zeros(model.d_model, device=device, dtype=torch.float32)
+    active_latents = torch.zeros(model.features, dtype=torch.bool, device=device)
+
+    autocast_ctx = fabric.autocast() if fabric is not None else nullcontext()
+
+    for start in range(0, total_samples, batch_size):
+        end = min(start + batch_size, total_samples)
+        x = val_tokens[start:end].to(device).float()
+        n_batch = x.size(0)
+
+        sum_x += x.sum(dim=0, dtype=torch.float32)
+        sum_x_sq += x.square().sum(dim=0, dtype=torch.float32)
+
+        with autocast_ctx:
+            loss, recon, values, indices, mse, aux, balance = model(x)
+
+        # 1. Reconstruction MSE:
+        # Per-token squared error: sum over d_model
+        diff = recon.float() - x.float()
+        token_sq_err = diff.square().sum(dim=-1)
+        sum_token_sq_err += float(token_sq_err.sum().item())
+
+        # 2. Cosine Similarity
+        cos = F.cosine_similarity(recon.float(), x.float(), dim=-1, eps=1e-8)
+        sum_cos_sim += float(cos.sum().item())
+
+        # 3. Effective Dimension & Sparsity
+        pos_values = values.clamp_min(0.0)
+        val_sums = pos_values.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        probs = (pos_values / val_sums).clamp_min(1e-12)
+        batch_entropy = -(probs * probs.log()).sum(dim=-1)
+        sum_entropy += float(batch_entropy.sum().item())
+
+        l0 = (values > 0).float().sum(dim=-1)
+        sum_l0 += float(l0.sum().item())
+
+        val_cumsum = pos_values.cumsum(dim=-1)
+        normed_cumsum = val_cumsum / val_sums
+        k90 = (
+            (normed_cumsum < 0.90)
+            .sum(dim=-1)
+            .float()
+            .add(1.0)
+            .clamp_max(float(model.k))
+        )
+        k95 = (
+            (normed_cumsum < 0.95)
+            .sum(dim=-1)
+            .float()
+            .add(1.0)
+            .clamp_max(float(model.k))
+        )
+        sum_k90 += float(k90.sum().item())
+        sum_k95 += float(k95.sum().item())
+
+        # Latent activity on validation set
+        if (values > 0).any():
+            active_latents[indices[values > 0]] = True
+
+        sum_loss += float(loss.item()) * n_batch
+        sum_coord_mse += float(mse.item()) * n_batch
+        sum_aux += float(aux.item()) * n_batch
+        sum_balance += float(balance.item()) * n_batch
+
+    model.train()
+
+    mean_token_mse = sum_token_sq_err / total_samples
+    mean_cos_sim = sum_cos_sim / total_samples
+    mean_entropy = sum_entropy / total_samples
+    effective_dims = math.exp(mean_entropy)
+    mean_l0 = sum_l0 / total_samples
+    mean_k90 = sum_k90 / total_samples
+    mean_k95 = sum_k95 / total_samples
+
+    mean_x = sum_x / total_samples
+    mean_var = (sum_x_sq / total_samples - mean_x.square()).sum().item()
+    var_total = max(mean_var * total_samples, 1e-12)
+    fvu = sum_token_sq_err / var_total
+    r2 = 1.0 - fvu
+
+    dead_pct = float((~active_latents).float().mean().item() * 100.0)
+
+    return {
+        "mse": float(mean_token_mse),
+        "loss_mse": float(sum_coord_mse / total_samples),
+        "cos_sim": float(mean_cos_sim),
+        "effective_dims": float(effective_dims),
+        "fvu": float(fvu),
+        "r2": float(r2),
+        "l0": float(mean_l0),
+        "k90": float(mean_k90),
+        "k95": float(mean_k95),
+        "loss_total": float(sum_loss / total_samples),
+        "loss_aux": float(sum_aux / total_samples),
+        "loss_balance": float(sum_balance / total_samples),
+        "dead_latents_pct": float(dead_pct),
+    }
+
+
+def _log_val_metrics(
+    step: int,
+    metrics: Dict[str, float],
+    writer: Optional[Any],
+    output_dir: Path,
+) -> None:
+    """Logs validation metrics to TensorBoard and jsonl files."""
+    if writer is not None:
+        writer.add_scalar("val/mse", metrics["mse"], step)
+        writer.add_scalar("val/loss_mse", metrics["loss_mse"], step)
+        writer.add_scalar("val/cos_sim", metrics["cos_sim"], step)
+        writer.add_scalar("val/effective_dims", metrics["effective_dims"], step)
+        writer.add_scalar("val/fvu", metrics["fvu"], step)
+        writer.add_scalar("val/r2", metrics["r2"], step)
+        writer.add_scalar("val/l0", metrics["l0"], step)
+        writer.add_scalar("val/k90", metrics["k90"], step)
+        writer.add_scalar("val/k95", metrics["k95"], step)
+        writer.add_scalar("val/loss_total", metrics["loss_total"], step)
+        writer.add_scalar("val/loss_aux", metrics["loss_aux"], step)
+        writer.add_scalar("val/loss_balance", metrics["loss_balance"], step)
+        writer.add_scalar("val/dead_latents_pct", metrics["dead_latents_pct"], step)
+
+    record = {"step": step, "split": "val", **metrics}
+    with (output_dir / "val_metrics.jsonl").open("a") as f:
+        f.write(json.dumps(record) + "\n")
+    with (output_dir / "metrics.jsonl").open("a") as f:
+        f.write(json.dumps(record) + "\n")
+
+
 class TrainSAE(Task):
     """Trains a Top-k Sparse Autoencoder on cached MICE token representations.
 
@@ -290,8 +448,39 @@ class TrainSAE(Task):
             total_tokens=self.token_cache.total_tokens,
         )
 
+        val_tokens_cfg = recipe.val_tokens
+        if recipe.val_ratio is not None and recipe.val_ratio > 0.0:
+            val_count = int(cache.total_tokens * recipe.val_ratio)
+        else:
+            val_count = val_tokens_cfg
+
+        # Ensure val_count does not exceed 20% of total cached tokens
+        max_allowed_val = max(0, int(cache.total_tokens * 0.2))
+        if val_count > max_allowed_val:
+            logger.warning(
+                f"[TrainSAE] Requested val_tokens ({val_count:,}) exceeds 20% of cache ({max_allowed_val:,}). "
+                f"Capping validation tokens to {max_allowed_val:,}."
+            )
+            val_count = max_allowed_val
+
+        has_val = val_count > 0 and recipe.val_steps > 0
+        train_tokens = cache.total_tokens - val_count if has_val else cache.total_tokens
+
+        if has_val:
+            logger.info(
+                f"[TrainSAE] Reserving {val_count:,} held-out validation tokens ({recipe.val_strategy} split). "
+                f"Training on {train_tokens:,} tokens."
+            )
+            val_tensor = cache.get_validation_tokens(
+                val_tokens=val_count,
+                strategy=recipe.val_strategy,
+                seed=recipe.seed,
+            )
+        else:
+            val_tensor = None
+
         total_steps = (
-            int(cache.total_tokens * recipe.schedule_token_fraction)
+            int(train_tokens * recipe.schedule_token_fraction)
             // recipe.batch_size
             * recipe.epochs
         )
@@ -317,19 +506,22 @@ class TrainSAE(Task):
             seed=recipe.seed,
         ).to(device)
 
-        # 1. Initialize dictionary atoms from sampled tokens
+        # 1. Initialize dictionary atoms from sampled training tokens
         logger.info(
             f"[TrainSAE] Sampling {features * 2} tokens to initialize dictionary atoms..."
         )
-        init_tokens = cache.sample_tokens(features * 2, rng=random.Random(recipe.seed))
+        init_tokens = cache.sample_tokens(
+            features * 2, rng=random.Random(recipe.seed), max_index=train_tokens
+        )
         model.initialize(init_tokens, rng=random.Random(recipe.seed))
 
-        # 2. Setup streaming batcher
+        # 2. Setup streaming batcher strictly over training tokens
         batcher = TokenBatches(
             token_cache=cache,
             batch_size=recipe.batch_size,
             device=device,
             seed=recipe.seed,
+            max_tokens=train_tokens,
         )
 
         # 3. Initialize b_dec with the mean of the first token batch (LightOn recipe)
@@ -363,6 +555,28 @@ class TrainSAE(Task):
             f"{recipe.epochs} epochs (batch_size={recipe.batch_size}, lr={recipe.lr}, warmup={warmup_steps}, "
             f"precision={self.fabric_config.precision}, device={device})"
         )
+
+        best_val_fvu = float("inf")
+        best_step = 0
+
+        # Initial validation baseline at step 0
+        if has_val and val_tensor is not None:
+            logger.info("[TrainSAE] Running initial validation baseline at step 0...")
+            init_val_metrics = evaluate_sae_on_tokens(
+                model=model,
+                val_tokens=val_tensor,
+                batch_size=recipe.val_batch_size,
+                device=device,
+                fabric=fabric,
+            )
+            _log_val_metrics(0, init_val_metrics, writer, self.output_dir)
+            logger.info(
+                f"[TrainSAE] Initial Baseline (Step 0): "
+                f"MSE={init_val_metrics['mse']:.4f}, "
+                f"CosSim={init_val_metrics['cos_sim']:.4f}, "
+                f"EffDims={init_val_metrics['effective_dims']:.2f}, "
+                f"FVU={init_val_metrics['fvu']:.4f}"
+            )
 
         # 4. Pretraining Loop
         pending_batch: Optional[torch.Tensor] = first_batch
@@ -518,6 +732,39 @@ class TrainSAE(Task):
                         refresh=False,
                     )
 
+                # In-training validation on held-out test tokens
+                if (
+                    has_val
+                    and val_tensor is not None
+                    and (
+                        (step + 1) % recipe.val_steps == 0 or (step + 1) == total_steps
+                    )
+                ):
+                    val_metrics = evaluate_sae_on_tokens(
+                        model=model,
+                        val_tokens=val_tensor,
+                        batch_size=recipe.val_batch_size,
+                        device=device,
+                        fabric=fabric,
+                    )
+                    _log_val_metrics(step + 1, val_metrics, writer, self.output_dir)
+                    logger.info(
+                        f"[TrainSAE] Validation @ step {step + 1}/{total_steps}: "
+                        f"MSE={val_metrics['mse']:.4f}, "
+                        f"CosSim={val_metrics['cos_sim']:.4f}, "
+                        f"EffDims={val_metrics['effective_dims']:.2f}, "
+                        f"FVU={val_metrics['fvu']:.4f}, "
+                        f"L0={val_metrics['l0']:.1f}"
+                    )
+                    if val_metrics["fvu"] < best_val_fvu:
+                        best_val_fvu = val_metrics["fvu"]
+                        best_step = step + 1
+                        best_dir = self.output_dir / "checkpoint-best"
+                        best_dir.mkdir(parents=True, exist_ok=True)
+                        model.save_bottleneck_state(best_dir / "sae.safetensors")
+                        with (best_dir / "val_metrics.json").open("w") as f:
+                            json.dump({"step": best_step, **val_metrics}, f, indent=2)
+
                 pbar.update(1)
 
                 if (step + 1) % self.save_steps == 0 and (step + 1) != total_steps:
@@ -536,6 +783,9 @@ class TrainSAE(Task):
             "d_model": cache.d_model,
             "load_from_experiment": recipe.load_from_experiment,
             "steps": total_steps,
+            "val_tokens": val_count if has_val else 0,
+            "best_val_step": best_step if has_val else None,
+            "best_val_fvu": best_val_fvu if has_val else None,
         }
         (final_dir / "config.json").write_text(json.dumps(config_dict, indent=2))
         logger.info(f"[TrainSAE] Saved final trained weights to {final_dir}")
