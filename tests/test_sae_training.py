@@ -13,7 +13,7 @@ from MICE.modeling.mice_v2.modernbert_hf import (
     ModernBertMiceForSequenceClassification,
     SparseTopKSAEDocumentBottleneck,
 )
-from MICE.sae.config import SAERecipeConfig, SAERecipeTaskConfig
+from MICE.sae.config import SAERecipeTaskConfig
 from MICE.sae.data import TokenBatches, TokenCache
 from MICE.sae.model import TopKSAE
 
@@ -28,7 +28,9 @@ def test_topk_sae_forward_and_shapes():
 
     assert recon.shape == (B, D), f"Expected recon shape {(B, D)}, got {recon.shape}"
     assert values.shape == (B, K), f"Expected values shape {(B, K)}, got {values.shape}"
-    assert indices.shape == (B, K), f"Expected indices shape {(B, K)}, got {indices.shape}"
+    assert indices.shape == (B, K), (
+        f"Expected indices shape {(B, K)}, got {indices.shape}"
+    )
     assert (values >= 0).all(), "All activated values must be non-negative (ReLU)"
     assert mse > 0, "MSE reconstruction error must be positive"
     assert loss >= mse, "Total loss must be at least MSE loss"
@@ -78,9 +80,9 @@ def test_topk_sae_decoder_gradient_projection():
     model.project_decoder_gradient()
 
     dot_after = (model.W_dec.grad * model.W_dec).sum(dim=-1)
-    assert torch.allclose(
-        dot_after, torch.zeros_like(dot_after), atol=1e-6
-    ), "Projected gradient must be orthogonal to decoder atoms (dot product = 0)"
+    assert torch.allclose(dot_after, torch.zeros_like(dot_after), atol=1e-6), (
+        "Projected gradient must be orthogonal to decoder atoms (dot product = 0)"
+    )
 
 
 def test_topk_sae_unit_sphere_normalization():
@@ -99,9 +101,9 @@ def test_topk_sae_unit_sphere_normalization():
     model.after_step(values, indices)
 
     norms = model.W_dec.norm(dim=-1)
-    assert torch.allclose(
-        norms, torch.ones_like(norms), atol=1e-5
-    ), f"Decoder atoms must have unit L2 norm after after_step, got {norms}"
+    assert torch.allclose(norms, torch.ones_like(norms), atol=1e-5), (
+        f"Decoder atoms must have unit L2 norm after after_step, got {norms}"
+    )
 
     # Fired latents must have steps_since_fired == 0
     active_unique = indices[values > 0].unique()
@@ -186,12 +188,18 @@ def test_init_mice_with_sae_grafting(tmp_path):
     safetensors.torch.save_file(state, str(sae_dir / "sae.safetensors"))
 
     # Graft weights directly into bottleneck
-    with safetensors.torch.safe_open(str(sae_dir / "sae.safetensors"), framework="pt") as f:
-        model.bottleneck.compress.W_enc.weight.data.copy_(f.get_tensor("head.W_enc").t().contiguous())
+    with safetensors.torch.safe_open(
+        str(sae_dir / "sae.safetensors"), framework="pt"
+    ) as f:
+        model.bottleneck.compress.W_enc.weight.data.copy_(
+            f.get_tensor("head.W_enc").t().contiguous()
+        )
         model.bottleneck.compress.W_enc.bias.data.copy_(f.get_tensor("head.b_enc"))
         model.bottleneck.compress.b_pre.data.copy_(f.get_tensor("head.b_dec"))
         model.bottleneck.decompress.b_dec.data.copy_(f.get_tensor("head.b_dec"))
-        model.bottleneck.decompress.codebook.weight.data.copy_(f.get_tensor("head.W_dec"))
+        model.bottleneck.decompress.codebook.weight.data.copy_(
+            f.get_tensor("head.W_dec")
+        )
 
     # Verify loaded parameters match
     assert torch.allclose(model.bottleneck.compress.W_enc.weight, w_enc.t())
@@ -527,7 +535,10 @@ def test_stream_document_texts_streaming_false_call(monkeypatch):
     )
 
     assert texts == ["offline doc text", "offline doc text"]
-    assert ("cross_encoder.test_dataset[name=subset_a,streaming=false]", False) in called_ids
+    assert (
+        "cross_encoder.test_dataset[name=subset_a,streaming=false]",
+        False,
+    ) in called_ids
 
 
 def test_resolve_dataset_subsets_and_precache(monkeypatch):
@@ -561,10 +572,8 @@ def test_resolve_dataset_subsets_and_precache(monkeypatch):
     assert called == [("cross_encoder.single_source[streaming=false]", True)]
 
 
-
 def test_clean_corrupted_hf_cache(tmp_path, monkeypatch):
     """Verify _clean_corrupted_hf_cache removes corrupted directories missing dataset_info.json."""
-    from pathlib import Path
     import datasets.config
     from MICE.sae.data import _clean_corrupted_hf_cache
 
@@ -585,7 +594,9 @@ def test_clean_corrupted_hf_cache(tmp_path, monkeypatch):
 
     _clean_corrupted_hf_cache("cross_encoder.ettin_reranker_v1_data", ["agnews"])
 
-    assert not corrupted.exists(), "Corrupted directory missing dataset_info.json must be pruned"
+    assert not corrupted.exists(), (
+        "Corrupted directory missing dataset_info.json must be pruned"
+    )
     assert valid.exists(), "Valid directory with dataset_info.json must be preserved"
 
 
@@ -618,7 +629,7 @@ def test_mice_pretrained_token_extractor_encode_batch():
     extractor = MICEPretrainedTokenExtractor.__new__(MICEPretrainedTokenExtractor)
     extractor.fabric = None
     extractor.device = torch.device("cpu")
-    extractor.recipe = SAERecipeConfig.C(max_doc_length=32)
+    extractor.recipe = SAERecipeTaskConfig.C(max_doc_length=32)
     extractor.model = model
     extractor.tokenizer = tokenizer
     extractor.d_model = d_model
@@ -673,7 +684,7 @@ def test_mice_pretrained_token_extractor_with_fabric():
     extractor = MICEPretrainedTokenExtractor.__new__(MICEPretrainedTokenExtractor)
     extractor.fabric = fabric
     extractor.device = fabric.device
-    extractor.recipe = SAERecipeConfig.C(max_doc_length=32)
+    extractor.recipe = SAERecipeTaskConfig.C(max_doc_length=32)
     extractor.model = model
     extractor.tokenizer = tokenizer
     extractor.d_model = d_model
@@ -695,11 +706,11 @@ def test_train_sae_multi_device_warning_and_tensorboard(tmp_path, caplog):
     task = TrainSAE.C(
         token_cache=SAETokenCache.C(
             path=tmp_path / "cache",
-            recipe=SAERecipeConfig.C(),
+            recipe=SAERecipeTaskConfig.C(),
             d_model=64,
             total_tokens=1000,
         ),
-        recipe=SAERecipeConfig.C(),
+        recipe=SAERecipeTaskConfig.C(),
         fabric_config=fabric_multi,
     )
 

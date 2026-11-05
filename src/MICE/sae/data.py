@@ -10,7 +10,7 @@ from typing import Any, Iterator, List, Optional, Union
 import numpy as np
 import torch
 
-from MICE.sae.config import SAERecipeConfig, SAERecipeTaskConfig
+from MICE.sae.config import SAERecipeTaskConfig
 from MICE.modeling.mice import QueryDocInput
 from xpmir.text.tokenizers import TokenizerOptions
 from training_utils import resolve_trained_model_loader
@@ -30,7 +30,7 @@ class MICEPretrainedTokenExtractor:
 
     def __init__(
         self,
-        recipe: SAERecipeConfig | SAERecipeTaskConfig,
+        recipe: SAERecipeTaskConfig,
         device: Optional[torch.device] = None,
         fabric: Optional[Any] = None,
     ):
