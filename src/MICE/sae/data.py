@@ -179,15 +179,66 @@ class TokenCache:
         return cls(root, d_model=d_model, total_tokens=total_tokens)
 
     def sample_tokens(
-        self, num_samples: int, rng: Optional[random.Random] = None
+        self,
+        num_samples: int,
+        rng: Optional[random.Random] = None,
+        max_index: Optional[int] = None,
     ) -> torch.Tensor:
-        """Randomly samples token representations for atom initialization."""
+        """Randomly samples token representations for atom initialization.
+
+        Args:
+            num_samples: Number of tokens to sample.
+            rng: Random generator instance.
+            max_index: Optional upper bound on token index (e.g. to sample only from training tokens).
+        """
         rng = rng or random.Random(42)
-        k = min(num_samples, self.total_tokens)
-        indices = sorted(rng.sample(range(self.total_tokens), k))
+        upper = max_index if max_index is not None else self.total_tokens
+        if upper <= 0:
+            raise ValueError(f"max_index must be > 0, got {upper}")
+        k = min(num_samples, upper)
+        indices = sorted(rng.sample(range(upper), k))
         sampled = np.array(self.mmap[indices], copy=True)
         perm = rng.sample(range(k), k)
         return torch.from_numpy(sampled[perm]).float()
+
+    def get_validation_tokens(
+        self,
+        val_tokens: int,
+        strategy: str = "tail",
+        seed: int = 42,
+    ) -> torch.Tensor:
+        """Extracts held-out validation tokens from the cache into CPU RAM.
+
+        Args:
+            val_tokens: Number of tokens to hold out.
+            strategy: 'tail' for contiguous document-level holdout from the end,
+                      or 'random' for pseudo-randomly sampled tokens.
+            seed: Random seed if strategy='random'.
+
+        Returns:
+            CPU float16 Tensor of shape (val_tokens, d_model).
+        """
+        if val_tokens <= 0:
+            return torch.empty((0, self.d_model), dtype=torch.float16)
+        if val_tokens >= self.total_tokens:
+            raise ValueError(
+                f"Requested val_tokens ({val_tokens:,}) must be strictly less than "
+                f"total_tokens in cache ({self.total_tokens:,})."
+            )
+
+        if strategy == "tail":
+            start_idx = self.total_tokens - val_tokens
+            tokens = np.array(self.mmap[start_idx : self.total_tokens], copy=True)
+            return torch.from_numpy(tokens)
+        elif strategy == "random":
+            rng = random.Random(seed)
+            indices = sorted(rng.sample(range(self.total_tokens), val_tokens))
+            tokens = np.array(self.mmap[indices], copy=True)
+            return torch.from_numpy(tokens)
+        else:
+            raise ValueError(
+                f"Unknown validation split strategy '{strategy}'. Supported: 'tail', 'random'."
+            )
 
 
 class TokenBatches:
@@ -205,6 +256,7 @@ class TokenBatches:
         device: torch.device,
         buffer_tokens: int = 4_000_000,
         seed: int = 42,
+        max_tokens: Optional[int] = None,
     ):
         self.cache = token_cache
         self.batch_size = batch_size
@@ -212,7 +264,16 @@ class TokenBatches:
         self.buffer_tokens = buffer_tokens
         self.seed = seed
 
-        self.total_tokens = token_cache.total_tokens
+        total = token_cache.total_tokens
+        if max_tokens is not None:
+            if max_tokens <= 0 or max_tokens > total:
+                raise ValueError(
+                    f"max_tokens must be in [1, {total}], got {max_tokens}"
+                )
+            self.total_tokens = max_tokens
+        else:
+            self.total_tokens = total
+
         self.d_model = token_cache.d_model
         self.rng = np.random.default_rng(seed)
 

@@ -99,6 +99,22 @@ class SAERecipeTaskConfig(Config):
     seed: Param[int] = field(default=42, ignore_default=True)
     """Random seed for weight initialization and document batch shuffling."""
 
+    # Validation on held-out test tokens
+    val_tokens: Param[int] = field(default=50_000, ignore_default=True)
+    """Number of tokens held out from the cached tokens for validation during training."""
+
+    val_ratio: Param[Optional[float]] = field(default=None, ignore_default=True)
+    """Optional fraction of total cached tokens to hold out for validation (overrides val_tokens)."""
+
+    val_steps: Param[int] = field(default=500, ignore_default=True)
+    """Step interval for running validation on held-out tokens (0 to disable)."""
+
+    val_batch_size: Param[int] = field(default=4096, ignore_default=True)
+    """Batch size for validation inference."""
+
+    val_strategy: Param[str] = field(default="tail", ignore_default=True)
+    """Splitting strategy for validation tokens ('tail' for document-level holdout or 'random')."""
+
 
 @configuration()
 class SAERecipeConfig:
@@ -134,6 +150,13 @@ class SAERecipeConfig:
     warmup_ratio: GridSearch[float] = 0.05
     schedule_token_fraction: GridSearch[float] = 0.995
     seed: GridSearch[int] = 42
+
+    # Validation on held-out test tokens
+    val_tokens: GridSearch[int] = 50_000
+    val_ratio: GridSearch[Optional[float]] = None
+    val_steps: GridSearch[int] = 500
+    val_batch_size: GridSearch[int] = 4096
+    val_strategy: GridSearch[str] = "tail"
 
     sae: Optional["SaeConfig"] = None
     """Optional embedded SaeConfig (used when defined inside recipe in standalone SAE experiments)."""
@@ -172,6 +195,11 @@ class SAERecipeConfig:
             warmup_ratio=self.warmup_ratio,
             schedule_token_fraction=self.schedule_token_fraction,
             seed=self.seed,
+            val_tokens=self.val_tokens,
+            val_ratio=self.val_ratio,
+            val_steps=self.val_steps,
+            val_batch_size=self.val_batch_size,
+            val_strategy=self.val_strategy,
         )
 
     @classmethod
