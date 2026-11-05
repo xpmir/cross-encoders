@@ -32,7 +32,7 @@ def dummy_sae_checkpoint(tmp_path: Path):
         json.dump(
             {
                 "recipe": {
-                    "model_source": "cross-encoder/ettin-reranker-150m-v1",
+                    "load_from_experiment": "cross-encoder/ettin-reranker-150m-v1",
                     "sae": {"features": features, "k": k},
                 }
             },
@@ -118,11 +118,12 @@ def test_eval_mice_sae_from_experiment_autodetect(
 
     # Simulate CLI with only --sae_path
     sae_file, metadata = resolve_sae_weights_file(str(dummy_sae_checkpoint))
-    assert metadata["model_source"] == "cross-encoder/ettin-reranker-150m-v1"
+    detected = metadata.get("load_from_experiment", metadata.get("model_source"))
+    assert detected == "cross-encoder/ettin-reranker-150m-v1"
 
-    # Verify model loading works using auto-detected model_source
+    # Verify model loading works using auto-detected load_from_experiment
     model, tokenizer = load_mice_model_with_sae(
-        mice_source=metadata["model_source"],
+        mice_source=detected,
         sae_file=sae_file,
         sae_metadata=metadata,
         n_ctx=12,
@@ -139,13 +140,13 @@ def test_evaluate_sae_reconstruction_task_execution(
     from experimaestro import PathGenerator
     from xpm_torch.configuration import FabricConfiguration
     from MICE.modeling.mice_v2.modernbert_xpm import SaeConfig
-    from MICE.sae.config import SAERecipeConfig
+    from MICE.sae.config import SAERecipeTaskConfig
     from MICE.sae.evaluation import EvaluateSAEReconstruction
     from MICE.sae.tasks import TrainSAE, SAETokenCache
 
     # Create dummy TrainSAE task
-    recipe = SAERecipeConfig.C(
-        model_source="cross-encoder/ettin-reranker-150m-v1",
+    recipe = SAERecipeTaskConfig.C(
+        load_from_experiment="cross-encoder/ettin-reranker-150m-v1",
         sae=SaeConfig.C(features=512, k=8),
     )
     dummy_train_task = TrainSAE.__new__(TrainSAE)

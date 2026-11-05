@@ -10,9 +10,9 @@ from typing import Any, Iterator, List, Optional, Union
 import numpy as np
 import torch
 
-from MICE.sae.config import SAERecipeTaskConfig
 from MICE.modeling.mice import QueryDocInput
 from xpmir.text.tokenizers import TokenizerOptions
+from xpm_torch import ModuleLoader
 from training_utils import resolve_trained_model_loader
 
 logger = logging.getLogger("mice.sae.data")
@@ -30,16 +30,29 @@ class MICEPretrainedTokenExtractor:
 
     def __init__(
         self,
-        recipe: SAERecipeTaskConfig,
+        load_from_experiment: Union[str, Any],
+        max_doc_length: int = 512,
+        model_loader: Optional[ModuleLoader] = None,
         device: Optional[torch.device] = None,
         fabric: Optional[Any] = None,
     ):
-        self.recipe = recipe
-
-        if recipe.model_loader is not None:
-            loader = recipe.model_loader
+        if hasattr(load_from_experiment, "load_from_experiment"):
+            # Backwards compatibility if recipe object was passed
+            recipe = load_from_experiment
+            load_from_exp = recipe.load_from_experiment
+            model_loader = model_loader or getattr(recipe, "model_loader", None)
+            max_doc_length = getattr(recipe, "max_doc_length", max_doc_length)
         else:
-            loader = resolve_trained_model_loader(recipe.model_source)
+            load_from_exp = str(load_from_experiment)
+
+        self.load_from_experiment = load_from_exp
+        self.max_doc_length = max_doc_length
+        self.model_loader = model_loader
+
+        if model_loader is not None:
+            loader = model_loader
+        else:
+            loader = resolve_trained_model_loader(load_from_exp)
 
         loader_inst = loader.instance() if hasattr(loader, "instance") else loader
         if hasattr(loader_inst, "execute"):
@@ -49,7 +62,7 @@ class MICEPretrainedTokenExtractor:
             scorer = scorer.instance()
         if not getattr(scorer, "_initialized", False):
             scorer.initialize()
-        model_dir = Path(getattr(loader_inst, "path", recipe.model_source))
+        model_dir = Path(getattr(loader_inst, "path", load_from_exp))
         if (
             hasattr(scorer, "load_model")
             and model_dir.is_dir()
@@ -78,7 +91,7 @@ class MICEPretrainedTokenExtractor:
         # Dynamic hidden dimension from the model config
         self.d_model = self.model.config.hidden_size
         logger.info(
-            f"[MICEPretrainedTokenExtractor] Initialized with model '{recipe.model_source}', "
+            f"[MICEPretrainedTokenExtractor] Initialized with model '{load_from_exp}', "
             f"d_model={self.d_model}, n_ctx={self.model.config.n_contextualization_layers}"
         )
 
@@ -95,7 +108,12 @@ class MICEPretrainedTokenExtractor:
         if not texts:
             return []
 
-        options = TokenizerOptions(max_length=self.recipe.max_doc_length)
+        max_doc_len = getattr(
+            self,
+            "max_doc_length",
+            getattr(getattr(self, "recipe", None), "max_doc_length", 512),
+        )
+        options = TokenizerOptions(max_length=max_doc_len)
         tokenized = self.tokenizer.tokenize(
             texts,
             options=options,

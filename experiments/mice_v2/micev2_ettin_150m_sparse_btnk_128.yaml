@@ -28,6 +28,7 @@ base: cross-encoder/ettin-reranker-150m-v1
 n_contextualization_layers: 12
 n_interaction_layers: 4
 
+eval_sparsity: true
 evaluation: #default = Minified tests
     eval_checkpoint:
         - last

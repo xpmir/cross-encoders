@@ -73,6 +73,12 @@ def parse_args():
         help="Path to trained sae.safetensors, checkpoint dir, or Experimaestro task workdir",
     )
     parser.add_argument(
+        "--load_from_experiment",
+        type=str,
+        default=None,
+        help="Experiment ID to load pretrained MICE checkpoint from",
+    )
+    parser.add_argument(
         "--mice_source",
         type=str,
         default=None,
@@ -82,7 +88,7 @@ def parse_args():
         "--from_experiment",
         type=str,
         default=None,
-        help="Experiment ID to load pretrained MICE checkpoint from (alias for --mice_source)",
+        help="Deprecated alias for --load_from_experiment",
     )
     parser.add_argument(
         "--n_contextualization_layers",
@@ -193,17 +199,18 @@ def main():
     sae_file, sae_meta = resolve_sae_weights_file(args.sae_path)
 
     # 2. Determine MICE source (CLI override or auto-detect from SAE metadata / params.json)
-    mice_source = args.from_experiment or args.mice_source
+    mice_source = args.load_from_experiment or args.from_experiment or args.mice_source
     if not mice_source:
-        if sae_meta.get("model_source"):
-            mice_source = sae_meta["model_source"]
+        detected = sae_meta.get("load_from_experiment") or sae_meta.get("model_source")
+        if detected:
+            mice_source = detected
             logger.info(
-                f"Auto-detected mice_source '{mice_source}' from SAE params.json"
+                f"Auto-detected mice_source '{mice_source}' from SAE metadata"
             )
         else:
             mice_source = "cross-encoder/ettin-reranker-150m-v1"
             logger.info(
-                f"No mice_source or from_experiment specified; defaulting to '{mice_source}'"
+                f"No mice_source or load_from_experiment specified; defaulting to '{mice_source}'"
             )
 
     # 3. Load MICE model and graft SAE weights into bottleneck

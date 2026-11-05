@@ -841,6 +841,9 @@ def test_validate_and_align_config_pinned_run_tags(monkeypatch, tmp_path):
 def test_load_from_experiment_config_normalization():
     """Test parsing load_from_experiment with dict, str, and legacy from_experiment."""
     from configuration import LoadFromExperiment
+    from types import SimpleNamespace
+
+    dummy_model = SimpleNamespace()
 
     # 1. Dict format
     cfg1 = MiceV2_FineTuning(
@@ -849,23 +852,23 @@ def test_load_from_experiment_config_normalization():
             "override_model_params": {"doc_bottleneck_dim": 128},
         }
     )
+    validate_and_align_config(cfg1, dummy_model)
     assert isinstance(cfg1.load_from_experiment, LoadFromExperiment)
     assert cfg1.load_from_experiment.id == "exp_1"
     assert cfg1.load_from_experiment.override_model_params == {"doc_bottleneck_dim": 128}
-    assert cfg1.from_experiment == "exp_1"
 
     # 2. String format
     cfg2 = MiceV2_FineTuning(load_from_experiment="exp_2")
+    validate_and_align_config(cfg2, dummy_model)
     assert isinstance(cfg2.load_from_experiment, LoadFromExperiment)
     assert cfg2.load_from_experiment.id == "exp_2"
     assert cfg2.load_from_experiment.override_model_params == {}
-    assert cfg2.from_experiment == "exp_2"
 
     # 3. Legacy from_experiment format
     cfg3 = MiceV2_FineTuning(from_experiment="legacy_exp")
+    validate_and_align_config(cfg3, dummy_model)
     assert isinstance(cfg3.load_from_experiment, LoadFromExperiment)
     assert cfg3.load_from_experiment.id == "legacy_exp"
-    assert cfg3.from_experiment == "legacy_exp"
 
 
 def test_validate_and_align_config_with_override_model_params(caplog):

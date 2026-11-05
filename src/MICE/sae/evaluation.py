@@ -225,7 +225,10 @@ def resolve_sae_weights_file(
                             metadata["d_model"] = cfg_data["d_model"]
                         if "recipe" in cfg_data:
                             r = cfg_data["recipe"]
-                            metadata["model_source"] = r.get("model_source")
+                            metadata["load_from_experiment"] = r.get(
+                                "load_from_experiment"
+                            ) or r.get("model_source")
+                            metadata["model_source"] = metadata["load_from_experiment"]
                             metadata["sae_k"] = r.get("sae", {}).get(
                                 "k", metadata.get("sae_k")
                             )
@@ -1003,7 +1006,7 @@ class EvaluateSAEReconstruction(Task):
     """Trained TrainSAE task providing weights_path."""
 
     recipe: Param[SAERecipeTaskConfig]
-    """Training recipe containing model_source and architecture settings."""
+    """Training recipe containing load_from_experiment and architecture settings."""
 
     dataset: Param[str] = field(
         default="lightonai/arguana-decontaminated", ignore_default=True
@@ -1088,7 +1091,7 @@ class EvaluateSAEReconstruction(Task):
 
         # 2. Load MICE model and graft trained SAE into its bottleneck
         mice_model, tokenizer = load_mice_model_with_sae(
-            mice_source=self.recipe.model_source,
+            mice_source=self.recipe.load_from_experiment,
             sae_file=sae_file,
             sae_metadata=sae_meta,
             model_loader=self.recipe.model_loader,

@@ -4,7 +4,8 @@ description:
     💡 Debug config for Top-k SAE training directly on top of contextualized representations from pretrained train_micev2_ettin150m_l12+4_v3
 
 module: MICE.experiments.sae_training
-from_experiment: train_micev2_ettin150m_l12+4_v3
+load_from_experiment:
+    id: train_micev2_ettin150m_l12+4_v3
 
 encode_batch_size: 32
 requirements:
@@ -16,7 +17,6 @@ fabric:
     precision: bf16-mixed
 
 recipe:
-    model_source: train_micev2_ettin150m_l12+4_v3
     dataset_source: cross_encoder.ettin_reranker_v1_data
     ettin_subsets:
         - agnews
