@@ -66,6 +66,7 @@ from experimaestro import RunMode
 from experimaestro.experiments import ConfigurationBase, configuration
 from experimaestro.experiments.grid import GridSearch, generate_grid
 from experimaestro.launcherfinder import find_launcher
+from configuration import LoadFromExperiment
 from xpm_torch.configuration import FabricConfiguration
 from xpm_torch.experiments.configuration import Fabric
 from xpm_torch.experiments.helpers import LearningExperimentHelper, learning_experiment
@@ -164,13 +165,16 @@ class SAETrainingConfig(ConfigurationBase):
     """Configuration for running the SAE training pipeline via Experimaestro."""
 
     recipe: SAERecipeConfig = attr.Factory(SAERecipeConfig)
-    """SAE recipe specifying model source, dataset, token cap, and optimization parameters."""
+    """SAE recipe specifying dataset, token cap, and optimization parameters."""
 
     evaluation: SAEEvalSpecification = attr.Factory(SAEEvalSpecification)
     """Configuration for evaluating the final MICE + SAE model reconstruction quality."""
 
+    load_from_experiment: Optional[LoadFromExperiment] = None
+    """Configuration for loading from a pre-trained experiment, including optional override_model_params."""
+
     from_experiment: GridSearch[Optional[str]] = None
-    """Optional top-level shortcut alias for recipe.model_source."""
+    """Deprecated alias for load_from_experiment."""
 
     requirements: SAERequirementsSpecification = attr.Factory(
         SAERequirementsSpecification
@@ -185,6 +189,18 @@ class SAETrainingConfig(ConfigurationBase):
 
     precision: GridSearch[Optional[str]] = None
     """Optional top-level precision setting (e.g. 'bf16-mixed')."""
+
+    def get_load_from_experiment_id(self) -> str:
+        """Extract the model ID or path from load_from_experiment or from_experiment."""
+        if self.load_from_experiment is not None:
+            if isinstance(self.load_from_experiment, LoadFromExperiment):
+                if self.load_from_experiment.id:
+                    return self.load_from_experiment.id
+            elif isinstance(self.load_from_experiment, str):
+                return self.load_from_experiment
+        if self.from_experiment is not None:
+            return self.from_experiment
+        return "train_micev2_ettin150m_l12+4_v3"
 
     def get_preprocessing_requirements(self) -> str:
         val = getattr(self.requirements, "preprocessing", "gpu")
@@ -208,11 +224,11 @@ class SAETrainingConfig(ConfigurationBase):
 
     def get_task_recipe(
         self,
-        model_source: str,
+        load_from_experiment: str,
         model_loader: Optional[ModuleLoader] = None,
     ) -> SAERecipeTaskConfig:
         return self.recipe.to_task_config(
-            model_source=model_source,
+            load_from_experiment=load_from_experiment,
             model_loader=model_loader,
         )
 
@@ -221,7 +237,7 @@ def train_mice_sae(
     helper: LearningExperimentHelper,
     recipe: SAERecipeConfig,
     tokens_task: PrepareSAETokens,
-    model_source: str,
+    load_from_experiment: str,
     model_loader: Optional[ModuleLoader] = None,
     sae_model_config: Optional[ModernBertSaeConfig] = None,
     fabric_config: Optional[FabricConfiguration] = None,
@@ -233,7 +249,7 @@ def train_mice_sae(
     Registers the task to TensorBoard if running in normal mode.
     """
     task_recipe = recipe.to_task_config(
-        model_source=model_source,
+        load_from_experiment=load_from_experiment,
         model_loader=model_loader,
         sae_config=sae_model_config,
     )
@@ -242,7 +258,7 @@ def train_mice_sae(
         token_cache=tokens_task,
         recipe=task_recipe,
         fabric_config=fabric_config or FabricConfiguration.C(),
-    ).tag("model", model_source)
+    ).tag("model", load_from_experiment)
 
     if cfg_tags:
         for k, v in cfg_tags.items():
@@ -263,9 +279,7 @@ def train_mice_sae(
     else:
         logger.debug("Skipping TensorBoard service registration in dry-run mode")
 
-    logger.info(
-        f"[SAETraining] Submitted SAE training task: {train_task} (tags: {cfg_tags})"
-    )
+    logger.info(f"[SAETraining] Submitted SAE training task: (tags: {cfg_tags})")
     return train_task
 
 
@@ -279,7 +293,7 @@ def run_one_config(
     launcher,
 ) -> TrainSAE:
     """Backwards compatibility wrapper calling train_mice_sae."""
-    model_source = cfg.from_experiment or cfg.recipe.model_source
+    load_from_exp = cfg.get_load_from_experiment_id()
     fabric_config = (
         cfg.fabric.get_config()
         if hasattr(cfg, "fabric") and cfg.fabric is not None
@@ -302,7 +316,7 @@ def run_one_config(
         helper=helper,
         recipe=cfg.recipe,
         tokens_task=tokens_task,
-        model_source=model_source,
+        load_from_experiment=load_from_exp,
         model_loader=model_loader,
         sae_model_config=sae_model_config,
         fabric_config=fabric_config,
@@ -334,12 +348,12 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
     all_tags = new_all_tags
 
     base_config = all_configs[0]
-    model_source = base_config.from_experiment or base_config.recipe.model_source
-    logger.info(f"[SAETraining] Resolving pretrained MICE model: {model_source}")
-    model_loader = resolve_trained_model_loader(model_source)
+    load_from_exp = base_config.get_load_from_experiment_id()
+    logger.info(f"[SAETraining] Resolving pretrained MICE model: {load_from_exp}")
+    model_loader = resolve_trained_model_loader(load_from_exp)
 
     base_recipe = base_config.get_task_recipe(
-        model_source=model_source,
+        load_from_experiment=load_from_exp,
         model_loader=model_loader,
     )
 
@@ -409,8 +423,10 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
 
     # 1. Document token extraction and caching task (run once before the loop)
     prep_launcher = find_launcher(base_config.get_preprocessing_requirements())
-    tokens_task = PrepareSAETokens.C(
-        recipe=base_recipe,
+    tokens_task = PrepareSAETokens.from_recipe(
+        recipe=base_config.recipe,
+        load_from_experiment=load_from_exp,
+        model_loader=model_loader,
         encode_batch_size=base_config.encode_batch_size,
         fabric_config=base_fabric_config,
     ).submit(launcher=prep_launcher)
@@ -442,7 +458,7 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
             )
 
             recipe_with_loader = sub_cfg.get_task_recipe(
-                model_source=model_source,
+                load_from_experiment=load_from_exp,
                 model_loader=model_loader,
             )
 
@@ -458,7 +474,7 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
                 token_chunk_size=sub_cfg.evaluation.token_chunk_size,
                 fabric_config=train_task.fabric_config,
                 results_dir=eval_results_dir,
-            ).tag("model", model_source)
+            ).tag("model", load_from_exp)
 
             for k, v in cfg_tags.items():
                 eval_task = eval_task.tag(k, str(v))

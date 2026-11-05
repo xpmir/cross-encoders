@@ -1,4 +1,4 @@
-id: train_micev2_ettin150m_l12+4_sae_joint
+id: train_micev2_ettin150m_l0_sae
 title: "Mice-150m with Joint SAE Bottleneck Pretraining and Retrieval Evaluation"
 description: >-
     End-to-end experiment: trains a Top-k Sparse Autoencoder (SAE) bottleneck
@@ -9,7 +9,8 @@ description: >-
 module: MICE.experiments.micev2_training
 parent: _common_mice_v3.yaml
 
-from_experiment: train_micev2_ettin150m_l12+4_v3
+load_from_experiment:
+    id: train_micev2_ettin150m_l0
 base: cross-encoder/ettin-reranker-150m-v1
 n_contextualization_layers: 12
 n_interaction_layers: 4
@@ -20,23 +21,35 @@ freeze_sae: true
 
 sae:
     features: 32768
-    k: 32
+    k: 16
     backend: native
     train: true
     recipe:
-        max_cached_tokens: 2_000_000
+        dataset_source: cross_encoder.ettin_reranker_v1_data
+        max_cached_tokens: 10_000_000
         batch_size: 4096
         lr: 3.0e-4
-        epochs: 20
+        epochs: 10
         aux_k: 1024
         aux_coef: 0.0625
-        dead_steps: 2500
+        dead_steps: 1500
 
-grid_search:
-    sae.k:
-        - 32
-        - 16
-        - 8
+
+# Smaller training
+learner:
+    optimization:
+        max_epochs: 2000 # 3k x 256 x 100 = 77M < 143M in dataset
+        num_warmup_steps: 10000 # Follows the original setup
+        # Values from Ettin Rerankers: https://huggingface.co/blog/ettin-reranker
+        lr: 1.5e-5
+        batch_size: 256
+    requirements: duration=20h & cpu(cores=16, mem=10G) & cuda(mem=50G) * 1
+
+# grid_search:
+#     sae.k:
+#         - 32
+#         - 16
+#         - 8
 
 evaluation:
     eval_checkpoint: "last"

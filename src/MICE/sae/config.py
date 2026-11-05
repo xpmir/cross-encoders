@@ -26,7 +26,7 @@ class SAERecipeTaskConfig(Config):
     """Sparse Autoencoder architecture configuration (number of latents, top-k, backend)."""
 
     # Pretrained MICE model specification
-    model_source: Param[str] = field(
+    load_from_experiment: Param[str] = field(
         default="train_micev2_ettin150m_l12+4_v3",
         ignore_default=True,
     )
@@ -124,7 +124,6 @@ class SAERecipeConfig:
     SlideOn-SAE (https://github.com/lightonai/slideon-mslideon).
     """
 
-    model_source: GridSearch[str] = "train_micev2_ettin150m_l12+4_v3"
     model_loader: Optional[ModuleLoader] = None
 
     dataset_source: GridSearch[str] = "cross_encoder.ettin_reranker_v1_data"
@@ -163,7 +162,7 @@ class SAERecipeConfig:
 
     def to_task_config(
         self,
-        model_source: str,
+        load_from_experiment: str,
         model_loader: Optional[ModuleLoader] = None,
         sae_config: Optional[ModernBertSaeConfig] = None,
     ) -> SAERecipeTaskConfig:
@@ -174,7 +173,7 @@ class SAERecipeConfig:
 
         return SAERecipeTaskConfig.C(
             sae=final_sae or ModernBertSaeConfig.C(features=32768, k=32),
-            model_source=model_source,
+            load_from_experiment=load_from_experiment,
             model_loader=model_loader,
             dataset_source=self.dataset_source,
             ettin_subsets=self.ettin_subsets,

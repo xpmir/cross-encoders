@@ -1,4 +1,4 @@
-id: train_micev2_ettin150m_l12+4_v3_plaid_128
+id: train_micev2_ettin150m_l0_218
 title: "Mice-Ettin-150m Training"
 description:
     Long Training for Mice-l12+4
@@ -8,8 +8,9 @@ export_trained_models: true
 pre_experiment: ""
 
 
-from_experiment: train_micev2_ettin150m_l0
-doc_bottleneck_dim: 128
+load_from_experiment:
+    id: train_micev2_ettin150m_l0
+    override_model_params: {doc_bottleneck_dim: 128}
 freeze_bottom_layers: true
 freeze_top_layers: false
 
@@ -21,12 +22,13 @@ learner:
         # Values from Ettin Rerankers: https://huggingface.co/blog/ettin-reranker
         lr: 1.5e-5
         batch_size: 256
-    requirements: duration=20h & cpu(cores=16, mem=10G) & cuda(mem=50G) * 4
+    requirements: duration=20h & cpu(cores=16, mem=10G) & cuda(mem=50G) * 1
 
 base: cross-encoder/ettin-reranker-150m-v1
 n_contextualization_layers: 12
 n_interaction_layers: 4
 
+eval_sparsity: true
 evaluation: #default = Minified tests
     eval_checkpoint:
         - last

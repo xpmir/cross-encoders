@@ -6,11 +6,12 @@ import logging
 import math
 from pathlib import Path
 import random
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import torch
 import torch.nn.functional as F
 from experimaestro import Config, Meta, Param, PathGenerator, Task, field, tqdm
+from xpm_torch import ModuleLoader
 from xpm_torch.configuration import FabricConfiguration
 
 from MICE.sae.config import SAERecipeTaskConfig
@@ -31,9 +32,6 @@ class SAETokenCache(Config):
     path: Param[Path]
     """Path to the token cache directory containing tokens.bin and manifest.json."""
 
-    recipe: Param[SAERecipeTaskConfig]
-    """Configuration used during extraction."""
-
     d_model: Param[int]
     """Hidden dimension of the extracted tokens."""
 
@@ -44,12 +42,31 @@ class SAETokenCache(Config):
 class PrepareSAETokens(Task):
     """Extracts and writes document representations from a pretrained MICE model to disk.
 
-    Enforces strict token limits (recipe.max_cached_tokens) to prevent disk explosion
+    Enforces strict token limits (max_cached_tokens) to prevent disk explosion
     while ensuring reproducible representation spaces.
     """
 
-    recipe: Param[SAERecipeTaskConfig]
-    """Extraction recipe specifying the source model and dataset."""
+    load_from_experiment: Param[str]
+    """Pretrained MICE checkpoint/experiment to load contextualized representations from."""
+
+    dataset_source: Param[str] = field(
+        default="cross_encoder.ettin_reranker_v1_data", ignore_default=True
+    )
+    """Dataset source for document streaming (Datamaestro identifier)."""
+
+    max_cached_tokens: Param[int] = field(default=10_000_000, ignore_default=True)
+    """Maximum number of tokens to extract and store in the cache."""
+
+    max_doc_length: Param[int] = field(default=512, ignore_default=True)
+    """Maximum document length for tokenization during extraction."""
+
+    ettin_subsets: Param[Optional[List[str]]] = field(default=None, ignore_default=True)
+    """Optional list of subset names (e.g. ['agnews', 'scidocs']) to restrict token extraction."""
+
+    model_loader: Param[Optional[ModuleLoader]] = field(
+        default=None, ignore_default=True
+    )
+    """Optional explicit ModuleLoader (if already resolved in the DAG)."""
 
     encode_batch_size: Meta[int] = field(default=32, ignore_default=True)
     """Document batch size for inference through the pretrained MICE bottom layers."""
@@ -62,11 +79,36 @@ class PrepareSAETokens(Task):
     )
     """Fabric configuration for device management and mixed-precision inference."""
 
+    @classmethod
+    def from_recipe(
+        cls,
+        recipe: Any,
+        load_from_experiment: str,
+        model_loader: Optional[ModuleLoader] = None,
+        encode_batch_size: int = 32,
+        fabric_config: Optional[FabricConfiguration] = None,
+    ) -> "PrepareSAETokens":
+        """Factory method constructing PrepareSAETokens strictly from extraction parameters in recipe."""
+        return cls.C(
+            load_from_experiment=load_from_experiment,
+            model_loader=model_loader or getattr(recipe, "model_loader", None),
+            dataset_source=recipe.dataset_source,
+            ettin_subsets=recipe.ettin_subsets,
+            max_cached_tokens=recipe.max_cached_tokens,
+            max_doc_length=recipe.max_doc_length,
+            encode_batch_size=encode_batch_size,
+            fabric_config=fabric_config or FabricConfiguration.C(),
+        )
+
     def execute(self) -> None:
         fabric = self.fabric_config.get_fabric()
         fabric.launch()
 
-        extractor = MICEPretrainedTokenExtractor(self.recipe, fabric=fabric)
+        extractor = MICEPretrainedTokenExtractor(
+            load_from_experiment=self.load_from_experiment,
+            model_loader=self.model_loader,
+            fabric=fabric,
+        )
         d_model = extractor.d_model
 
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -75,10 +117,10 @@ class PrepareSAETokens(Task):
         manifest_path = self.cache_dir / "manifest.json"
 
         total_tokens = 0
-        cap = self.recipe.max_cached_tokens
+        cap = self.max_cached_tokens
 
         logger.info(
-            f"[PrepareSAETokens] Starting token extraction from '{self.recipe.model_source}' "
+            f"[PrepareSAETokens] Starting token extraction from '{self.load_from_experiment}' "
             f"(target cap: {cap:,} tokens, d_model: {d_model})"
         )
 
@@ -86,8 +128,8 @@ class PrepareSAETokens(Task):
         with tqdm(total=cap, desc="Caching SAE tokens", unit="tok") as pbar:
             with temp_bin.open("wb") as stream:
                 for text in stream_document_texts(
-                    dataset_source=self.recipe.dataset_source,
-                    subsets=self.recipe.ettin_subsets,
+                    dataset_source=self.dataset_source,
+                    subsets=self.ettin_subsets,
                 ):
                     batch_texts.append(text)
                     if len(batch_texts) >= self.encode_batch_size:
@@ -128,8 +170,8 @@ class PrepareSAETokens(Task):
             "d_model": d_model,
             "total_tokens": total_tokens,
             "max_cached_tokens": cap,
-            "model_source": self.recipe.model_source,
-            "dataset_source": self.recipe.dataset_source,
+            "load_from_experiment": self.load_from_experiment,
+            "dataset_source": self.dataset_source,
             "complete": True,
         }
         manifest_path.write_text(json.dumps(manifest, indent=2))
@@ -141,7 +183,7 @@ class PrepareSAETokens(Task):
     def __submit__(self, dep, add_action, **kwargs):
         manifest_file = self.cache_dir / "manifest.json"
         d_model = 768
-        total_tokens = self.recipe.max_cached_tokens
+        total_tokens = self.max_cached_tokens
         if manifest_file.exists():
             try:
                 data = json.loads(manifest_file.read_text())
@@ -155,7 +197,6 @@ class PrepareSAETokens(Task):
         return dep(
             SAETokenCache.C(
                 path=self.cache_dir,
-                recipe=self.recipe,
                 d_model=d_model,
                 total_tokens=total_tokens,
             )
@@ -739,7 +780,7 @@ class TrainSAE(Task):
             "features": features,
             "k": k,
             "d_model": cache.d_model,
-            "model_source": recipe.model_source,
+            "load_from_experiment": recipe.load_from_experiment,
             "steps": total_steps,
             "val_tokens": val_count if has_val else 0,
             "best_val_step": best_step if has_val else None,
