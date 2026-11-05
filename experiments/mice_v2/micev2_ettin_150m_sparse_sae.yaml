@@ -1,4 +1,4 @@
-id: train_micev2_ettin150m_l12+4_sae_joint
+id: train_micev2_ettin150m_l0_sae
 title: "Mice-150m with Joint SAE Bottleneck Pretraining and Retrieval Evaluation"
 description: >-
     End-to-end experiment: trains a Top-k Sparse Autoencoder (SAE) bottleneck
@@ -20,11 +20,11 @@ freeze_sae: true
 
 sae:
     features: 32768
-    k: 32
+    k: 16
     backend: native
     train: true
     recipe:
-        max_cached_tokens: 2_000_000
+        max_cached_tokens: 10_000_000
         batch_size: 4096
         lr: 3.0e-4
         epochs: 20
@@ -32,11 +32,11 @@ sae:
         aux_coef: 0.0625
         dead_steps: 2500
 
-grid_search:
-    sae.k:
-        - 32
-        - 16
-        - 8
+# grid_search:
+#     sae.k:
+#         - 32
+#         - 16
+#         - 8
 
 evaluation:
     eval_checkpoint: "last"

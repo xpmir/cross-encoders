@@ -410,6 +410,21 @@ class SeismicConfiguration:
 
 
 @configuration()
+class LoadFromExperiment:
+    """Configuration for loading and fine-tuning/evaluating from a pre-trained experiment checkpoint."""
+
+    id: GridSearch[Optional[str]] = None
+    """Optional experiment ID (e.g. 'exp_id' or 'exp_id/run_id' to pin a specific run), local model directory path, or HF Hub model ID to instantiate a trained model from results/models"""
+
+    run_id: Optional[str] = None
+    """Optional run ID within id (e.g. '20260924_180227')"""
+
+    override_model_params: Dict[str, Any] = Factory(dict)
+    """Dictionary of architectural or model parameter overrides to apply onto the loaded checkpoint (e.g. {'doc_bottleneck_dim': 128}).
+    Only parameters specified here will override the checkpoint's architecture."""
+
+
+@configuration()
 class CE_FineTuning(RerankerMSMarcoV1Configuration):
     use_plaid: GridSearch[bool] = False
     """Whether to evaluate with PLAID index and retriever."""
@@ -470,6 +485,9 @@ class CE_FineTuning(RerankerMSMarcoV1Configuration):
 
     precompute_first_stage: bool = True
     """If true, will save the run for the first stage - just reload it for evaluation rather than recomputing"""
+
+    load_from_experiment: Optional[LoadFromExperiment] = field(default=None)
+    """Configuration for loading from a pre-trained experiment, including optional override_model_params."""
 
     from_experiment: GridSearch[Optional[str]] = None
     """Optional experiment ID (e.g. 'exp_id' or 'exp_id/run_id' to pin a specific run), local model directory path, or HF Hub model ID to instantiate a trained model from results/models"""

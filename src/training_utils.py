@@ -1610,7 +1610,42 @@ def validate_and_align_config(
         tags: Optional dict of tracking tags to synchronize with the resolved model.
         from_ref: Optional string identifier of the checkpoint source for logging.
     """
-    source_label = from_ref or getattr(xp_config, "from_experiment", "loaded model")
+    from configuration import LoadFromExperiment
+
+    load_cfg = getattr(xp_config, "load_from_experiment", None)
+    if isinstance(load_cfg, dict):
+        load_cfg = LoadFromExperiment(**load_cfg)
+        xp_config.load_from_experiment = load_cfg
+    elif isinstance(load_cfg, str):
+        load_cfg = LoadFromExperiment(id=load_cfg)
+        xp_config.load_from_experiment = load_cfg
+    elif not load_cfg and getattr(xp_config, "from_experiment", None):
+        load_cfg = LoadFromExperiment(
+            id=xp_config.from_experiment,
+            run_id=getattr(xp_config, "from_run_id", None),
+        )
+        xp_config.load_from_experiment = load_cfg
+
+    source_label = from_ref
+    if not source_label:
+        if load_cfg and getattr(load_cfg, "id", None):
+            source_label = load_cfg.id
+        else:
+            source_label = getattr(xp_config, "from_experiment", "loaded model")
+
+    explicit_overrides = (
+        dict(load_cfg.override_model_params)
+        if load_cfg and getattr(load_cfg, "override_model_params", None)
+        else {}
+    )
+
+    # If any key in explicit_overrides targets xp_config, apply it
+    for k, v in explicit_overrides.items():
+        if hasattr(xp_config, k):
+            setattr(xp_config, k, v)
+        elif k == "utility_temp" and hasattr(xp_config, "temp_start"):
+            setattr(xp_config, "temp_start", v)
+
     default_cfg = type(xp_config)()
 
     # 1. Base model alignment / override detection
@@ -1662,14 +1697,43 @@ def validate_and_align_config(
         "hard_pruning",
         "hard_prune_threshold",
         "attn_implementation",
+        "utility_bias",
+        "use_hard_concrete",
+        "normalize_doc_embeds",
+        "hc_gamma",
+        "hc_zeta",
+        "temp_start",
     ]
 
     for attr in aligned_attrs:
         if not hasattr(xp_config, attr):
             continue
 
-        src_val = getattr(xpm_model_config, attr, None)
-        if src_val is None or isinstance(src_val, FieldSpec):
+        if attr == "temp_start":
+            src_val = getattr(xpm_model_config, "utility_temp", None)
+            if src_val is None or isinstance(src_val, FieldSpec):
+                src_val = getattr(xpm_model_config, "temp_start", None)
+        else:
+            src_val = getattr(xpm_model_config, attr, None)
+
+        if isinstance(src_val, FieldSpec):
+            continue
+
+        if src_val is None:
+            if explicit_overrides and (
+                attr in explicit_overrides
+                or (attr == "temp_start" and "utility_temp" in explicit_overrides)
+            ):
+                cfg_val = getattr(xp_config, attr)
+                if cfg_val is not None:
+                    logger.warning(
+                        "[PARAM OVERRIDE] Config explicitly overrides loaded model parameter '%s'! "
+                        "Loaded model (%s) value: %r -> Config override value: %r.",
+                        attr,
+                        source_label,
+                        src_val,
+                        cfg_val,
+                    )
             continue
 
         cfg_val = getattr(xp_config, attr)
@@ -1688,28 +1752,53 @@ def validate_and_align_config(
                 )
             continue
 
-        if cfg_val == default_val:
-            # Parameter was left at default -> inherit from loaded model
-            if cfg_val != src_val:
-                logger.info(
-                    "[Model Alignment] Inherited '%s' from loaded model '%s': %r (was default %r)",
-                    attr,
-                    source_label,
-                    src_val,
-                    default_val,
-                )
-                setattr(xp_config, attr, src_val)
+        if explicit_overrides:
+            is_overridden = (attr in explicit_overrides) or (
+                attr == "temp_start" and "utility_temp" in explicit_overrides
+            )
+            if is_overridden:
+                if cfg_val != src_val:
+                    logger.warning(
+                        "[PARAM OVERRIDE] Config explicitly overrides loaded model parameter '%s'! "
+                        "Loaded model (%s) value: %r -> Config override value: %r.",
+                        attr,
+                        source_label,
+                        src_val,
+                        cfg_val,
+                    )
+            else:
+                if cfg_val != src_val:
+                    logger.info(
+                        "[Model Alignment] Inherited '%s' from loaded model '%s': %r (was %r)",
+                        attr,
+                        source_label,
+                        src_val,
+                        cfg_val,
+                    )
+                    setattr(xp_config, attr, src_val)
         else:
-            # Parameter was explicitly set by user in config
-            if cfg_val != src_val:
-                logger.warning(
-                    "[PARAM OVERRIDE] Config explicitly overrides loaded model parameter '%s'! "
-                    "Loaded model (%s) value: %r -> Config override value: %r.",
-                    attr,
-                    source_label,
-                    src_val,
-                    cfg_val,
-                )
+            if cfg_val == default_val:
+                # Parameter was left at default -> inherit from loaded model
+                if cfg_val != src_val:
+                    logger.info(
+                        "[Model Alignment] Inherited '%s' from loaded model '%s': %r (was default %r)",
+                        attr,
+                        source_label,
+                        src_val,
+                        default_val,
+                    )
+                    setattr(xp_config, attr, src_val)
+            else:
+                # Parameter was explicitly set by user in config
+                if cfg_val != src_val:
+                    logger.warning(
+                        "[PARAM OVERRIDE] Config explicitly overrides loaded model parameter '%s'! "
+                        "Loaded model (%s) value: %r -> Config override value: %r.",
+                        attr,
+                        source_label,
+                        src_val,
+                        cfg_val,
+                    )
 
     # 3. Context/tokenization lengths and prompt attributes
     tok = getattr(xpm_model_config, "tokenizer", None)
@@ -1731,29 +1820,68 @@ def validate_and_align_config(
         if (src_val is None or isinstance(src_val, FieldSpec)) and tok is not None:
             src_val = getattr(tok, attr, None)
 
-        if src_val is None or isinstance(src_val, FieldSpec):
+        if isinstance(src_val, FieldSpec):
             continue
 
-        if cfg_val == default_val:
-            if cfg_val != src_val:
-                logger.info(
-                    "[Model Alignment] Inherited '%s' from loaded model '%s': %r (was default %r)",
-                    attr,
-                    source_label,
-                    src_val,
-                    default_val,
-                )
-                setattr(xp_config, attr, src_val)
+        if src_val is None:
+            if explicit_overrides and (
+                attr in explicit_overrides
+                or (attr == "temp_start" and "utility_temp" in explicit_overrides)
+            ):
+                cfg_val = getattr(xp_config, attr)
+                if cfg_val is not None:
+                    logger.warning(
+                        "[PARAM OVERRIDE] Config explicitly overrides loaded model parameter '%s'! "
+                        "Loaded model (%s) value: %r -> Config override value: %r.",
+                        attr,
+                        source_label,
+                        src_val,
+                        cfg_val,
+                    )
+            continue
+
+        if explicit_overrides:
+            if attr in explicit_overrides:
+                if cfg_val != src_val:
+                    logger.warning(
+                        "[PARAM OVERRIDE] Config explicitly overrides loaded model parameter '%s'! "
+                        "Loaded model (%s) value: %r -> Config override value: %r.",
+                        attr,
+                        source_label,
+                        src_val,
+                        cfg_val,
+                    )
+            else:
+                if cfg_val != src_val:
+                    logger.info(
+                        "[Model Alignment] Inherited '%s' from loaded model '%s': %r (was %r)",
+                        attr,
+                        source_label,
+                        src_val,
+                        cfg_val,
+                    )
+                    setattr(xp_config, attr, src_val)
         else:
-            if cfg_val != src_val:
-                logger.warning(
-                    "[PARAM OVERRIDE] Config explicitly overrides loaded model parameter '%s'! "
-                    "Loaded model (%s) value: %r -> Config override value: %r.",
-                    attr,
-                    source_label,
-                    src_val,
-                    cfg_val,
-                )
+            if cfg_val == default_val:
+                if cfg_val != src_val:
+                    logger.info(
+                        "[Model Alignment] Inherited '%s' from loaded model '%s': %r (was default %r)",
+                        attr,
+                        source_label,
+                        src_val,
+                        default_val,
+                    )
+                    setattr(xp_config, attr, src_val)
+            else:
+                if cfg_val != src_val:
+                    logger.warning(
+                        "[PARAM OVERRIDE] Config explicitly overrides loaded model parameter '%s'! "
+                        "Loaded model (%s) value: %r -> Config override value: %r.",
+                        attr,
+                        source_label,
+                        src_val,
+                        cfg_val,
+                    )
 
     # 4. Synchronize tags
     if tags is not None:
@@ -1767,6 +1895,9 @@ def validate_and_align_config(
                 tags["from_run_id"] = run_id
             if hasattr(xp_config, "from_run_id") and run_id:
                 xp_config.from_run_id = run_id
+            if getattr(xp_config, "load_from_experiment", None) and run_id:
+                if not xp_config.load_from_experiment.run_id:
+                    xp_config.load_from_experiment.run_id = run_id
 
 
 def is_rank_zero() -> bool:

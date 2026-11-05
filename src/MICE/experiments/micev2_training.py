@@ -214,7 +214,11 @@ def build_mice_v2(
     sae_source: Optional[Any] = None,
 ):
     """Factory helper to build MICE V2 scorer with all architectural flags."""
-    from_exp = getattr(cfg, "from_experiment", None)
+    from_exp = (
+        cfg.load_from_experiment.id
+        if (getattr(cfg, "load_from_experiment", None) and cfg.load_from_experiment.id)
+        else getattr(cfg, "from_experiment", None)
+    )
     base = getattr(cfg, "base", "")
     checkpoint_loader = None
     is_slideon_source = None

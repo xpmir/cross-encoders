@@ -7,7 +7,7 @@ description:
     are credited to LightOn SlideOn-SAE (https://github.com/lightonai/slideon-mslideon).
 
 module: MICE.experiments.sae_training
-from_experiment: train_micev2_ettin150m_l12+4_v3
+from_experiment: train_micev2_ettin150m_l0
 pre_experiment: pre_experiment
 
 encode_batch_size: 32
@@ -20,10 +20,9 @@ fabric:
     precision: bf16-mixed
 
 recipe:
-    model_source: train_micev2_ettin150m_l12+4_v3
+    model_source: train_micev2_ettin150m_l0
     dataset_source: cross_encoder.ettin_reranker_v1_data
-    max_cached_tokens: 20_000_000 # ~50k tokens per subset for limited sample regime (~3 GB tensors in FP16)
-    max_doc_length: 512
+    max_cached_tokens: 10_000_000 # ~50k tokens per subset for limited sample regime (~3 GB tensors in FP16)
     batch_size: 4096 # LightOn SlideOn default token batch size
     lr: 3.0e-4 # LightOn SlideOn default learning rate
     epochs: 10 # 20 passes over 2M tokens ~ 9.7k update steps
@@ -34,7 +33,7 @@ recipe:
         backend: native
     aux_k: 1024 # LightOn SlideOn default dead-latent recovery count
     aux_coef: 0.0625 # LightOn SlideOn default auxiliary loss weight (1/16)
-    dead_steps: 2500 # Threshold steps without firing before aux recovery engages
+    dead_steps: 1500 # Threshold steps without firing before aux recovery engages
 
 evaluation:
     n_samples: 100 # Number of document samples to evaluate (default: 100)
@@ -49,3 +48,4 @@ grid_search:
     - {recipe.sae.k: 32}
     - {recipe.sae.k: 16}
     - {recipe.sae.k: 8}
+    - {recipe.sae.k: 4}

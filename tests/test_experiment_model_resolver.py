@@ -836,3 +836,135 @@ def test_validate_and_align_config_pinned_run_tags(monkeypatch, tmp_path):
     assert tags["from_experiment"] == "train_micev2_ettin68m_l10+4_v3"
     assert tags["from_run_id"] == "20260924_180227"
     assert cfg.from_run_id == "20260924_180227"
+
+
+def test_load_from_experiment_config_normalization():
+    """Test parsing load_from_experiment with dict, str, and legacy from_experiment."""
+    from configuration import LoadFromExperiment
+
+    # 1. Dict format
+    cfg1 = MiceV2_FineTuning(
+        load_from_experiment={
+            "id": "exp_1",
+            "override_model_params": {"doc_bottleneck_dim": 128},
+        }
+    )
+    assert isinstance(cfg1.load_from_experiment, LoadFromExperiment)
+    assert cfg1.load_from_experiment.id == "exp_1"
+    assert cfg1.load_from_experiment.override_model_params == {"doc_bottleneck_dim": 128}
+    assert cfg1.from_experiment == "exp_1"
+
+    # 2. String format
+    cfg2 = MiceV2_FineTuning(load_from_experiment="exp_2")
+    assert isinstance(cfg2.load_from_experiment, LoadFromExperiment)
+    assert cfg2.load_from_experiment.id == "exp_2"
+    assert cfg2.load_from_experiment.override_model_params == {}
+    assert cfg2.from_experiment == "exp_2"
+
+    # 3. Legacy from_experiment format
+    cfg3 = MiceV2_FineTuning(from_experiment="legacy_exp")
+    assert isinstance(cfg3.load_from_experiment, LoadFromExperiment)
+    assert cfg3.load_from_experiment.id == "legacy_exp"
+    assert cfg3.from_experiment == "legacy_exp"
+
+
+def test_validate_and_align_config_with_override_model_params(caplog):
+    """Test that validate_and_align_config inherits unmentioned params from checkpoint
+    and only overrides parameters specified in override_model_params without false-positive warnings."""
+    from types import SimpleNamespace
+
+    dummy_model = SimpleNamespace(
+        hf_id="cross-encoder/ettin-reranker-150m-v1",
+        n_contextualization_layers=12,
+        n_interaction_layers=4,
+        utility_bias=0.0,
+        use_hard_concrete=True,
+        normalize_doc_embeds=True,
+        doc_bottleneck_dim=None,
+    )
+
+    cfg = MiceV2_FineTuning(
+        load_from_experiment={
+            "id": "train_micev2_ettin150m_l0",
+            "override_model_params": {"doc_bottleneck_dim": 128},
+        }
+    )
+
+    with caplog.at_level(logging.WARNING):
+        validate_and_align_config(cfg, dummy_model)
+
+    # 1. doc_bottleneck_dim was explicitly overridden
+    assert cfg.doc_bottleneck_dim == 128
+    assert "Config explicitly overrides loaded model parameter 'doc_bottleneck_dim'" in caplog.text
+
+    # 2. utility_bias, use_hard_concrete, normalize_doc_embeds were inherited and NOT overridden
+    assert cfg.utility_bias == 0.0
+    assert cfg.use_hard_concrete is True
+    assert cfg.normalize_doc_embeds is True
+    assert "utility_bias" not in caplog.text
+    assert "use_hard_concrete" not in caplog.text
+    assert "normalize_doc_embeds" not in caplog.text
+
+
+def test_upstream_alignment_prevents_unintended_scorer_overrides(caplog):
+    """Test that upstream alignment in validate_and_align_config ensures ModernBertMiceScorer
+    only overrides intentional parameters (doc_bottleneck_dim) at model load time, without altering
+    inherited checkpoint architecture (utility_bias, use_hard_concrete)."""
+    from types import SimpleNamespace
+    from MICE.modeling.mice_v2.modernbert_hf import ModernBertMiceConfig
+    from MICE.modeling.mice_v2.modernbert_xpm import mice_v2_scorer
+
+    checkpoint_model = SimpleNamespace(
+        hf_id="jhu-clsp/ettin-encoder-17m",
+        n_contextualization_layers=4,
+        n_interaction_layers=4,
+        utility_bias=0.0,
+        use_hard_concrete=True,
+        normalize_doc_embeds=True,
+        doc_bottleneck_dim=None,
+    )
+
+    # 1. Upstream config with explicit bottleneck override
+    cfg = MiceV2_FineTuning(
+        load_from_experiment={
+            "id": "train_micev2_ettin150m_l0",
+            "override_model_params": {"doc_bottleneck_dim": 128},
+        }
+    )
+    validate_and_align_config(cfg, checkpoint_model)
+
+    # 2. Scorer built with aligned cfg values
+    scorer_cfg, _ = mice_v2_scorer(
+        hf_id=cfg.base,
+        n_contextualization_layers=cfg.n_contextualization_layers,
+        n_interaction_layers=cfg.n_interaction_layers,
+        utility_bias=cfg.utility_bias,
+        use_hard_concrete=cfg.use_hard_concrete,
+        normalize_doc_embeds=cfg.normalize_doc_embeds,
+        doc_bottleneck_dim=cfg.doc_bottleneck_dim,
+    )
+    scorer = scorer_cfg.instance()
+
+    # 3. Simulate checkpoint config.json loaded from disk
+    mice_config = ModernBertMiceConfig(
+        n_contextualization_layers=4,
+        n_interaction_layers=4,
+        utility_bias=0.0,
+        use_hard_concrete=True,
+        normalize_doc_embeds=True,
+        doc_bottleneck_dim=None,
+    )
+
+    with caplog.at_level(logging.WARNING):
+        scorer.apply_config_overrides(mice_config, source_path_or_id="dummy_checkpoint")
+
+    # Only doc_bottleneck_dim should be overridden on mice_config
+    assert mice_config.doc_bottleneck_dim == 128
+    assert mice_config.utility_bias == 0.0
+    assert mice_config.use_hard_concrete is True
+    assert mice_config.normalize_doc_embeds is True
+
+    # Warning logged ONLY for doc_bottleneck_dim
+    assert "Overriding checkpoint parameter 'doc_bottleneck_dim'" in caplog.text
+    assert "utility_bias" not in caplog.text
+    assert "use_hard_concrete" not in caplog.text
