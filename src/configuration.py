@@ -441,14 +441,17 @@ class CE_FineTuning(RerankerMSMarcoV1Configuration):
     subset_exclude: List[str] = field(factory=list)
     """The subset config names of the training dataset (e.g. cross_encoder.ettin_reranker_v1_data or ai.lighton.embeddings_fine_tuning) to exclude from training"""
 
-    lateon_negatives_per_query: int = field(default=7)
-    """Number of hard negatives sampled per query (out of 10) for infoNCE_LateOn (default: 7, matching LateOn Stage 2)."""
+    negatives_per_query: int = field(default=7)
+    """Number of hard negatives sampled per query for InfoNCE recipes (default: 7)."""
 
     infonce_temperature: float = field(default=0.02)
-    """Temperature scaling factor τ for InfoNCE loss in infoNCE_LateOn (default: 0.02)."""
+    """Temperature scaling factor τ for InfoNCE loss in InfoNCE recipes (default: 0.02)."""
 
-    lateon_in_batch_negatives: bool = field(default=True)
-    """Whether to include in-batch negatives alongside mined hard negatives in infoNCE_LateOn (default: True)."""
+    in_batch_negatives: bool = field(default=True)
+    """Whether to include in-batch negatives via full Cartesian product in InfoNCE recipes (default: True). Overridden to False if sampled_inbatch_negs is specified."""
+
+    sampled_inbatch_negs: Optional[int] = field(default=None)
+    """Number of in-batch negatives to sample per query in listwise InfoNCE recipes (default: None). When set (even to 0), overrides in_batch_negatives to False and performs listwise InfoNCE (with mined hard negatives plus sampled_inbatch_negs sampled in-batch negatives), avoiding costly full Cartesian product."""
 
     indexation: Indexation = Factory(Indexation)
     retrieval: Retrieval = Factory(Retrieval)

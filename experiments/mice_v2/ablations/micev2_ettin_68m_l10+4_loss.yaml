@@ -14,8 +14,7 @@ query_prompt: "[Q] "
 doc_prompt: "[D] "
 freeze_LN: false #don't change much here, needed for bigger models
 
-
-
+in_batch_negatives: true
 
 ### Compute requirements for various other steps of the experiment.
 preprocessing:
@@ -31,22 +30,31 @@ learner:
         max_epochs: 6000 # 6k x 256 x 100 =  153M > 143M in dataset
         batch_size: 128
         re_no_l2_regularization: ['\.bias$', '(?i)norm' ]
-    requirements: duration=20h & cpu(cores=16) & cuda(mem=80G) # H100
+    requirements: duration=2h & cpu(cores=16) & cuda(mem=80G) # H100
 
 evaluation: #default = Minified tests
     eval_checkpoint: "last"
     all_datasets: false
     in_domain: false
     beir13: false
-    beir13_decontaminated: false
+    beir13_decontaminated: true
 
 # Exceptionally use H100 for eval
 # retrieval:
 #     requirements: duration=1h & cpu(cores=16) & cuda(mem=40G)
 grid_search:
-    lateon_in_batch_negatives:
-        - true
-        - false
-    learner.optimization.lr:
-        - 1e-5 # best value for Mice-Ettin-68m (v1)
-        - 3e-5 # value for ettin rerankers
+    config_dicts:
+        - {learner.loss: MSE_mixedbread_large, sampled_inbatch_negs: 0, learner.optimization.lr: 3e-5, learner.optimization.batch_size: 256}
+
+        - {learner.loss: infoNCE_LateOn, sampled_inbatch_negs: null, learner.optimization.lr: 3e-5, learner.optimization.batch_size: 128 }
+        - {learner.loss: infoNCE_LateOn, sampled_inbatch_negs: null, learner.optimization.lr: 1e-5, learner.optimization.batch_size: 128 }
+        - {learner.loss: infoNCE_LateOn, sampled_inbatch_negs: null, learner.optimization.lr: 5e-6, learner.optimization.batch_size: 128 }
+        - {learner.loss: infoNCE_LateOn, sampled_inbatch_negs: null, learner.optimization.lr: 5e-6, learner.optimization.batch_size: 256 }
+
+        # test with listwise + some sampled in batch negatives.
+        - {learner.loss: infoNCE_LateOn, sampled_inbatch_negs: 7, learner.optimization.lr: 5e-6, learner.optimization.batch_size: 256 }
+
+        - {learner.loss: infoNCE_LateOn, sampled_inbatch_negs: 0, learner.optimization.lr: 1e-5, learner.optimization.batch_size: 128 }
+        - {learner.loss: infoNCE_LateOn, sampled_inbatch_negs: 0, learner.optimization.lr: 5e-6, learner.optimization.batch_size: 128 }
+        - {learner.loss: infoNCE_LateOn, sampled_inbatch_negs: 0, learner.optimization.lr: 5e-6, learner.optimization.batch_size: 256 }
+        # - {sampled_inbatch_negs: false, learner.optimization.lr: 3e-5} #Diverges

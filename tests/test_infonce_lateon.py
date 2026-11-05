@@ -21,6 +21,7 @@ from xpm_torch.losses.batchwise import SoftmaxCrossEntropy
 from xpmir.letor.distillation.listwise import (
     DistillationListwiseTrainer,
     ListwiseSoftmaxCrossEntropy,
+    distillation_listwise_collate,
 )
 from xpmir.letor.records import PairwiseItem, ProductItems
 from xpmir.letor.trainers.batchwise import BatchwiseTrainer, batchwise_collate
@@ -283,9 +284,9 @@ def test_build_trainer_infonce_lateon(tmp_path):
         cfg.learner.loss = Losses.infoNCE_LateOn.value
         cfg.learner.optimization.batch_size = 128
         cfg.normalize_docs_per_batch = False
-        cfg.lateon_negatives_per_query = 7
+        cfg.negatives_per_query = 7
         cfg.infonce_temperature = 0.02
-        cfg.lateon_in_batch_negatives = True
+        cfg.in_batch_negatives = True
         cfg.scorer_type = ScorerType.stMultiVectorEncoder.value
 
         trainer_cfg = build_trainer(cfg)
@@ -296,8 +297,8 @@ def test_build_trainer_infonce_lateon(tmp_path):
         assert isinstance(trainer_cfg.sampler, LateOnFineTuningSampler)
         assert trainer_cfg.sampler.negatives_per_query == 7
 
-        # Test with lateon_in_batch_negatives=False and normalize_docs_per_batch=True
-        cfg.lateon_in_batch_negatives = False
+        # Test with in_batch_negatives=False and normalize_docs_per_batch=True
+        cfg.in_batch_negatives = False
         cfg.normalize_docs_per_batch = True
         trainer_listwise = build_trainer(cfg)
         assert isinstance(trainer_listwise, DistillationListwiseTrainer)
@@ -305,15 +306,44 @@ def test_build_trainer_infonce_lateon(tmp_path):
         assert isinstance(trainer_listwise.lossfn, ListwiseSoftmaxCrossEntropy)
         assert trainer_listwise.lossfn.temperature == pytest.approx(0.02)
 
-        # Test with lateon_in_batch_negatives=True and normalize_docs_per_batch=True
+        # Test with in_batch_negatives=True and normalize_docs_per_batch=True (sampled_inbatch_negs is None)
         # Budget = 128 pairs, passages_per_query = 8 -> queries = isqrt(128 // 8) = 4
         # Total pairs scored = 4 * (4 * 8) = 128 pairs
-        cfg.lateon_in_batch_negatives = True
+        cfg.in_batch_negatives = True
+        cfg.sampled_inbatch_negs = None
         cfg.normalize_docs_per_batch = True
         trainer_in_batch_norm = build_trainer(cfg)
         assert isinstance(trainer_in_batch_norm, BatchwiseTrainer)
         assert trainer_in_batch_norm.batch_size == math.isqrt(128 // 8)  # 4
         assert trainer_in_batch_norm.batch_size * (trainer_in_batch_norm.batch_size * 8) == 128
+
+        # Test with in_batch_negatives=True overridden by sampled_inbatch_negs == 0
+        cfg.in_batch_negatives = True
+        cfg.sampled_inbatch_negs = 0
+        cfg.normalize_docs_per_batch = True
+        trainer_override_zero = build_trainer(cfg)
+        assert isinstance(trainer_override_zero, DistillationListwiseTrainer)
+        assert cfg.in_batch_negatives is False
+        assert trainer_override_zero.batch_size == 128 // 8
+        assert isinstance(trainer_override_zero.lossfn, ListwiseSoftmaxCrossEntropy)
+
+        # Test with in_batch_negatives=True overridden by sampled_inbatch_negs > 0
+        # Budget = 128 pairs, passages_per_query = 1 + 7 + 8 = 16 -> queries = 128 // 16 = 8
+        # Total pairs scored = 8 * 16 = 128 pairs
+        cfg.in_batch_negatives = True
+        cfg.sampled_inbatch_negs = 8
+        cfg.normalize_docs_per_batch = True
+        trainer_sampled = build_trainer(cfg)
+        assert isinstance(trainer_sampled, DistillationListwiseTrainer)
+        assert cfg.in_batch_negatives is False
+        assert trainer_sampled.batch_size == 128 // 16  # 8
+        assert trainer_sampled.sampled_inbatch_negs == 8
+        assert isinstance(trainer_sampled.lossfn, ListwiseSoftmaxCrossEntropy)
+
+        # Test validation for negative sampled_inbatch_negs
+        cfg.sampled_inbatch_negs = -1
+        with pytest.raises(ValueError, match="sampled_inbatch_negs must be >= 0 or None"):
+            build_trainer(cfg)
 
 
 from xpm_torch.base import Sampler
@@ -413,3 +443,109 @@ def test_fabric_apply_to_collection_product_and_base_items():
         assert not isinstance(container, Sequence)
         out = apply_to_collection(container, dtype=torch.Tensor, function=lambda t: t)
         assert out is container
+
+
+def test_distillation_listwise_collate_sampled_inbatch_negs():
+    """Verify distillation_listwise_collate samples in-batch negatives from the full pool of other queries' documents."""
+    batch_size = 4
+    num_hard_neg = 3
+    samples = []
+    for q_idx in range(batch_size):
+        docs = [
+            ScoredDocument(TextRecord(text_item=SimpleTextItem(f"pos_{q_idx}")), 1.0)
+        ]
+        for n_idx in range(num_hard_neg):
+            docs.append(
+                ScoredDocument(
+                    TextRecord(text_item=SimpleTextItem(f"neg_{q_idx}_{n_idx}")), 0.0
+                )
+            )
+        samples.append(
+            ListwiseDistillationSample(
+                query=TextRecord(text_item=SimpleTextItem(f"query_{q_idx}")),
+                documents=docs,
+            )
+        )
+
+    # 1. Zero in-batch negatives: exact standard listwise behavior
+    zero_collated = distillation_listwise_collate(samples, sampled_inbatch_negs=0)
+    assert zero_collated["teacher_scores"].shape == (batch_size, 1 + num_hard_neg)
+    assert len(list(zero_collated["records"])) == batch_size * (1 + num_hard_neg)
+
+    # 2. Sample M=2 in-batch negatives from other queries' documents (pool size per query = 3 * 4 = 12)
+    sampled_m = 2
+    collated = distillation_listwise_collate(samples, sampled_inbatch_negs=sampled_m)
+    teacher_scores = collated["teacher_scores"]
+    records = list(collated["records"])
+
+    expected_docs_per_query = 1 + num_hard_neg + sampled_m  # 1 + 3 + 2 = 6
+    assert teacher_scores.shape == (batch_size, expected_docs_per_query)
+    assert len(records) == batch_size * expected_docs_per_query
+
+    for q_idx in range(batch_size):
+        # First column is 1.0 (positive), rest are 0.0
+        assert teacher_scores[q_idx, 0].item() == 1.0
+        assert torch.all(teacher_scores[q_idx, 1:] == 0.0)
+
+        # Slice records for this query
+        q_records = records[q_idx * expected_docs_per_query : (q_idx + 1) * expected_docs_per_query]
+        assert q_records[0].query["text_item"].text == f"query_{q_idx}"
+        assert q_records[0].document["text_item"].text == f"pos_{q_idx}"
+        assert q_records[0].relevance == 1.0
+
+        # Next num_hard_neg records are mined hard negatives
+        for n_idx in range(num_hard_neg):
+            assert q_records[1 + n_idx].document["text_item"].text == f"neg_{q_idx}_{n_idx}"
+            assert q_records[1 + n_idx].relevance == 0.0
+
+        # Last sampled_m records are in-batch negatives sampled from other queries
+        for m_idx in range(sampled_m):
+            inbatch_doc_text = q_records[1 + num_hard_neg + m_idx].document["text_item"].text
+            assert q_records[1 + num_hard_neg + m_idx].relevance == 0.0
+            # Ensure it did NOT come from this query's own positive or own hard negatives
+            assert inbatch_doc_text != f"pos_{q_idx}"
+            assert inbatch_doc_text not in {f"neg_{q_idx}_{k}" for k in range(num_hard_neg)}
+
+
+def test_distillation_listwise_collate_validation():
+    """Verify validation checks on distillation_listwise_collate."""
+    with pytest.raises(ValueError, match="empty samples list"):
+        distillation_listwise_collate([])
+
+    single_sample = [
+        ListwiseDistillationSample(
+            query=TextRecord(text_item=SimpleTextItem("q0")),
+            documents=[
+                ScoredDocument(TextRecord(text_item=SimpleTextItem("p0")), 1.0),
+                ScoredDocument(TextRecord(text_item=SimpleTextItem("n0")), 0.0),
+            ],
+        )
+    ]
+    with pytest.raises(ValueError, match="Expected batch_size >= 2"):
+        distillation_listwise_collate(single_sample, sampled_inbatch_negs=1)
+
+    # 2 samples with 2 docs each -> pool from other query is 1 * 2 = 2 docs
+    samples_pair = [
+        ListwiseDistillationSample(
+            query=TextRecord(text_item=SimpleTextItem(f"q{i}")),
+            documents=[
+                ScoredDocument(TextRecord(text_item=SimpleTextItem(f"p{i}")), 1.0),
+                ScoredDocument(TextRecord(text_item=SimpleTextItem(f"n{i}")), 0.0),
+            ],
+        )
+        for i in range(2)
+    ]
+    with pytest.raises(ValueError, match="cannot exceed available documents"):
+        distillation_listwise_collate(samples_pair, sampled_inbatch_negs=3)
+
+
+def test_distillation_listwise_trainer_hash_invariance():
+    """Verify Experimaestro hash invariance when sampled_inbatch_negs uses default 0."""
+    sampler = _DummyPairwiseSampler.C()
+    loss = ListwiseSoftmaxCrossEntropy.C()
+    t_default = DistillationListwiseTrainer.C(lossfn=loss, sampler=sampler)
+    t_zero = DistillationListwiseTrainer.C(lossfn=loss, sampler=sampler, sampled_inbatch_negs=0)
+    t_sampled = DistillationListwiseTrainer.C(lossfn=loss, sampler=sampler, sampled_inbatch_negs=4)
+
+    assert t_default.__xpm__.identifier == t_zero.__xpm__.identifier
+    assert t_default.__xpm__.identifier != t_sampled.__xpm__.identifier

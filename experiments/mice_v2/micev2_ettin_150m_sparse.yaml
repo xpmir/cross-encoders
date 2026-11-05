@@ -6,8 +6,8 @@ description:
 module: MICE.experiments.micev2_training
 parent: _common_mice_v3.yaml
 nb_repetitions: 2
-# export_trained_models: true
-# pre_experiment: ""
+export_trained_models: true
+pre_experiment: ""
 
 # Start ftom
 # from_experiment: train_micev2_ettin150m_l12+4_v3
