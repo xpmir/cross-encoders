@@ -224,14 +224,14 @@ def test_sae_training_config_yaml_validation():
     title: "Test SAE Debug"
     description: "Testing SAE config validation"
     module: MICE.experiments.sae_training
-    from_experiment: train_micev2_test
+    load_from_experiment:
+        id: train_micev2_test
     encode_batch_size: 16
     requirements:
         preprocessing: cpu(cores=2)
         learning: cpu(cores=2)
         eval: cpu(cores=2)
     recipe:
-        model_source: train_micev2_test
         dataset_source: cross_encoder.test
         max_cached_tokens: 50000
         max_doc_length: 256
@@ -259,9 +259,9 @@ def test_sae_training_config_yaml_validation():
     assert cfg.recipe.sae.features == 1024
     assert cfg.recipe.sae.k == 16
 
-    task_recipe = cfg.get_task_recipe(model_source=cfg.from_experiment)
+    task_recipe = cfg.get_task_recipe(load_from_experiment=cfg.get_load_from_experiment_id())
     assert isinstance(task_recipe, SAERecipeTaskConfig)
-    assert task_recipe.model_source == "train_micev2_test"
+    assert task_recipe.load_from_experiment == "train_micev2_test"
     assert task_recipe.max_cached_tokens == 50000
     assert task_recipe.sae.features == 1024
     assert task_recipe.sae.k == 16
@@ -284,12 +284,13 @@ def test_sae_training_config_yaml_custom_evaluation():
 
     yaml_data = """
     id: test_sae_custom_eval
+    load_from_experiment:
+        id: test_model
     requirements:
         preprocessing: cpu(cores=2)
         learning: cpu(cores=2)
         eval: cpu(cores=2)
     recipe:
-        model_source: test_model
         dataset_source: test_dataset
     evaluation:
         enabled: true
@@ -330,12 +331,13 @@ def test_sae_training_requirements_separation():
     # 2. Explicit dictionary with preprocessing, learning, eval
     yaml_explicit = """
     id: test_reqs
+    load_from_experiment:
+        id: test_model
     requirements:
         preprocessing: duration=1h & cpu(cores=4)
         learning: duration=6h & cuda(mem=40G)
         eval: duration=30m & cuda(mem=16G)
     recipe:
-        model_source: test_model
         dataset_source: test_dataset
     """
     raw_cfg = validate_attrs(SAETrainingConfig, yaml.safe_load(yaml_explicit))
@@ -348,12 +350,13 @@ def test_sae_training_requirements_separation():
     # 3. Synonyms (learner for learning, evaluation for eval)
     yaml_synonyms = """
     id: test_synonyms
+    load_from_experiment:
+        id: test_model
     requirements:
         preprocessing: duration=1h
         learner: duration=8h & cuda(mem=48G)
         evaluation: duration=45m & cuda(mem=24G)
     recipe:
-        model_source: test_model
         dataset_source: test_dataset
     """
     raw_cfg = validate_attrs(SAETrainingConfig, yaml.safe_load(yaml_synonyms))
@@ -364,12 +367,13 @@ def test_sae_training_requirements_separation():
     # 4. Evaluation section override takes precedence over requirements.eval
     yaml_eval_override = """
     id: test_eval_override
+    load_from_experiment:
+        id: test_model
     requirements:
         eval: duration=1h & cuda(mem=20G)
     evaluation:
         requirements: duration=15m & cpu(cores=8)
     recipe:
-        model_source: test_model
         dataset_source: test_dataset
     """
     raw_cfg = validate_attrs(SAETrainingConfig, yaml.safe_load(yaml_eval_override))
@@ -379,6 +383,8 @@ def test_sae_training_requirements_separation():
     # 5. Grid search over requirements.learning
     yaml_grid = """
     id: test_grid_reqs
+    load_from_experiment:
+        id: test_model
     requirements:
         preprocessing: duration=1h
         learning: duration=2h
@@ -388,7 +394,6 @@ def test_sae_training_requirements_separation():
             - duration=2h
             - duration=4h
     recipe:
-        model_source: test_model
         dataset_source: test_dataset
     """
     raw_cfg = validate_attrs(SAETrainingConfig, yaml.safe_load(yaml_grid))
@@ -409,6 +414,8 @@ def test_sae_training_grid_search_and_tagging(tmp_path):
 
     yaml_data = """
     id: test_sae_grid
+    load_from_experiment:
+        id: test_model
     requirements:
         preprocessing: cpu(cores=2)
         learning: cpu(cores=2)
@@ -417,7 +424,6 @@ def test_sae_training_grid_search_and_tagging(tmp_path):
         recipe.sae.k: [16, 32]
         recipe.lr: [1.0e-4, 3.0e-4]
     recipe:
-        model_source: test_model
         dataset_source: test_dataset
         sae:
             features: 2048
@@ -432,14 +438,13 @@ def test_sae_training_grid_search_and_tagging(tmp_path):
 
     dummy_tokens_task = SAETokenCache.C(
         path=tmp_path / "cache",
-        recipe=all_configs[0].get_task_recipe(model_source="test_model"),
         d_model=64,
         total_tokens=1000,
     )
 
     for sub_cfg, cfg_tags in zip(all_configs, all_tags):
         simple_tags = {k.split(".")[-1]: v for k, v in cfg_tags.items()}
-        task_recipe = sub_cfg.get_task_recipe(model_source="test_model")
+        task_recipe = sub_cfg.get_task_recipe(load_from_experiment="test_model")
         train_task = TrainSAE.C(
             token_cache=dummy_tokens_task,
             recipe=task_recipe,
@@ -706,7 +711,6 @@ def test_train_sae_multi_device_warning_and_tensorboard(tmp_path, caplog):
     task = TrainSAE.C(
         token_cache=SAETokenCache.C(
             path=tmp_path / "cache",
-            recipe=SAERecipeTaskConfig.C(),
             d_model=64,
             total_tokens=1000,
         ),

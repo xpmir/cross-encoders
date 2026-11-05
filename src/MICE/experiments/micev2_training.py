@@ -186,7 +186,7 @@ class MiceV2_FineTuning(CE_FineTuning):
     """Whether to freeze the SAE encoder and decoder weights (e.g. when evaluating or fine-tuning only interaction layers)."""
 
     sae_source: GridSearch[Optional[Any]] = None
-    """Optional source of trained SAE weights (TrainSAE task, path, or None). When specified alongside from_experiment, grafts the trained SAE bottleneck onto the loaded MICE model."""
+    """Optional source of trained SAE weights (TrainSAE task, path, or None). When specified alongside load_from_experiment, grafts the trained SAE bottleneck onto the loaded MICE model."""
 
     use_cross_attn: GridSearch[bool] = True
     """Whether top layers use Cross+Self attention (True) or Concatenated Self-Attention only (False)"""
@@ -580,14 +580,20 @@ def TrainEvaluateMiceV2(
         and base_config.sae.train
         and base_config.sae_source is None
     ):
-        model_source = base_config.from_experiment or base_config.base
+        load_from_exp = (
+            base_config.load_from_experiment.id
+            if (
+                getattr(base_config, "load_from_experiment", None)
+                and base_config.load_from_experiment.id
+            )
+            else getattr(base_config, "from_experiment", None)
+        )
+        target_model = load_from_exp or base_config.base
         model_loader = (
-            resolve_trained_model_loader(base_config.from_experiment)
-            if base_config.from_experiment
-            else None
+            resolve_trained_model_loader(load_from_exp) if load_from_exp else None
         )
         base_task_recipe = base_config.sae.recipe.to_task_config(
-            model_source=model_source,
+            load_from_experiment=target_model,
             model_loader=model_loader,
             sae_config=base_config.sae.build_sae_config(),
         )
@@ -597,8 +603,10 @@ def TrainEvaluateMiceV2(
             base_task_recipe.dataset_source, base_task_recipe.ettin_subsets
         )
 
-        tokens_task = PrepareSAETokens.C(
-            recipe=base_task_recipe,
+        tokens_task = PrepareSAETokens.from_recipe(
+            recipe=base_config.sae.recipe,
+            load_from_experiment=target_model,
+            model_loader=model_loader,
             encode_batch_size=32,
             fabric_config=base_config.learner.fabric.get_config(),
         ).submit(launcher=launcher_preprocessing)
@@ -678,17 +686,23 @@ def TrainEvaluateMiceV2(
                 if cfg.sae.requirements
                 else launcher_learner
             )
-            model_source = cfg.from_experiment or cfg.base
+            load_from_exp = (
+                cfg.load_from_experiment.id
+                if (
+                    getattr(cfg, "load_from_experiment", None)
+                    and cfg.load_from_experiment.id
+                )
+                else getattr(cfg, "from_experiment", None)
+            )
+            target_model = load_from_exp or cfg.base
             checkpoint_loader = (
-                resolve_trained_model_loader(cfg.from_experiment)
-                if cfg.from_experiment
-                else None
+                resolve_trained_model_loader(load_from_exp) if load_from_exp else None
             )
             effective_sae_source = train_mice_sae(
                 helper=helper,
                 recipe=cfg.sae.recipe,
                 tokens_task=tokens_task,
-                model_source=model_source,
+                load_from_experiment=target_model,
                 model_loader=checkpoint_loader,
                 sae_model_config=cfg.sae.build_sae_config(),
                 fabric_config=cfg.learner.fabric.get_config(),

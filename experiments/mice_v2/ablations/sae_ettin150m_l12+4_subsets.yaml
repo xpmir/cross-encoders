@@ -7,7 +7,8 @@ description:
     are credited to LightOn SlideOn-SAE (https://github.com/lightonai/slideon-mslideon).
 
 module: MICE.experiments.sae_training
-from_experiment: train_micev2_ettin150m_l0
+load_from_experiment:
+    id: train_micev2_ettin150m_l0
 pre_experiment: pre_experiment
 
 encode_batch_size: 32
@@ -20,7 +21,6 @@ fabric:
     precision: bf16-mixed
 
 recipe:
-    model_source: train_micev2_ettin150m_l0
     dataset_source: cross_encoder.ettin_reranker_v1_data
     max_cached_tokens: 10_000_000 # ~50k tokens per subset for limited sample regime (~3 GB tensors in FP16)
     batch_size: 4096 # LightOn SlideOn default token batch size
