@@ -53,7 +53,6 @@ from typing import List, Optional
 
 import attr
 from experimaestro import RunMode
-from experimaestro.core.objects.config import copyconfig
 from experimaestro.experiments import ConfigurationBase, configuration
 from experimaestro.experiments.grid import GridSearch, generate_grid
 from experimaestro.launcherfinder import find_launcher
@@ -62,8 +61,9 @@ from xpm_torch.experiments.configuration import Fabric
 from xpm_torch.experiments.helpers import LearningExperimentHelper, learning_experiment
 from xpm_torch.module import ModuleLoader
 
-from MICE.modeling.mice_v2.modernbert_xpm import SaeConfig
-from MICE.sae.config import SAERecipeConfig
+from MICE.modeling.mice_v2.modernbert_xpm import SaeConfig as ModernBertSaeConfig
+from MICE.sae.config import SaeConfig, SAERecipeConfig, SAERecipeTaskConfig
+from MICE.sae.data import precache_dataset
 from MICE.sae.evaluation import (
     EvaluateSAEReconstruction,
     aggregate_grid_evaluation_results,
@@ -79,126 +79,18 @@ logger = logging.getLogger("mice.sae.experiment")
 setup_logging(level=logging.INFO)
 
 
-@configuration()
-class SaeSpecification:
-    """Specification for Sparse Autoencoder hyperparameters in experiment YAMLs."""
+# Backward compatibility aliases
+SaeSpecification = SaeConfig
+SAERecipeSpecification = SAERecipeConfig
 
-    features: GridSearch[int] = 32768
-    """Number of dictionary features (M)."""
-
-    k: GridSearch[int] = 32
-    """Top-k active latents per token."""
-
-    backend: GridSearch[str] = "native"
-    """Implementation backend ('native' or 'custom')."""
-
-
-@configuration()
-class SAERecipeSpecification:
-    """Specification for token caching and SAE pretraining in experiment YAMLs.
-
-    Hyperparameters and training recipes are credited to LightOn SlideOn-SAE
-    (https://github.com/lightonai/slideon-mslideon).
-    """
-
-    model_source: GridSearch[str] = "train_micev2_ettin150m_l12+4_v3"
-    """Experiment ID, local checkpoint directory, or Hugging Face Hub repo of the pretrained MICE model."""
-
-    dataset_source: GridSearch[str] = "cross_encoder.ettin_reranker_v1_data"
-    """Datamaestro collection identifier for document text streaming."""
-
-    ettin_subsets: GridSearch[Optional[List[str]]] = None
-    """Optional list of subset names (e.g. ['msmarco_passages']) to restrict extraction."""
-
-    max_cached_tokens: GridSearch[int] = 10_000_000
-    """Strict upper bound on cached tokens (~15 GB for d=768 in FP16, ~10 GB for d=512)."""
-
-    max_doc_length: GridSearch[int] = 512
-    """Maximum sequence length when tokenizing documents."""
-
-    # AuxK dead latent recovery (LightOn defaults)
-    aux_k: GridSearch[int] = 1024
-    """Number of dead latents to activate for residual error reconstruction."""
-
-    aux_coef: GridSearch[float] = 0.0625
-    """Weight coefficient for auxiliary reconstruction loss."""
-
-    dead_steps: GridSearch[int] = 2500
-    """Number of steps without firing before a latent is declared dead."""
-
-    balance_weight: GridSearch[float] = 0.0
-    """Weight coefficient for latent activation balance loss (default: 0.0)."""
-
-    balance_temperature: GridSearch[float] = 1.0
-    """Softmax temperature for latent activation balance loss."""
-
-    # Optimization
-    batch_size: GridSearch[int] = 4096
-    """Global token batch size."""
-
-    lr: GridSearch[float] = 3e-4
-    """Peak learning rate for AdamW optimizer."""
-
-    weight_decay: GridSearch[float] = 0.0
-    """AdamW weight decay."""
-
-    adam_beta1: GridSearch[float] = 0.9
-    """AdamW beta1."""
-
-    adam_beta2: GridSearch[float] = 0.999
-    """AdamW beta2."""
-
-    adam_epsilon: GridSearch[float] = 1e-8
-    """AdamW numerical stability epsilon."""
-
-    epochs: GridSearch[int] = 3
-    """Number of training passes over the cached tokens."""
-
-    warmup_ratio: GridSearch[float] = 0.05
-    """Fraction of total training steps dedicated to linear warmup."""
-
-    schedule_token_fraction: GridSearch[float] = 0.995
-    """Fraction of cached tokens used to compute the cosine decay schedule."""
-
-    seed: GridSearch[int] = 42
-    """Random seed for weight initialization and document batch shuffling."""
-
-    sae: SaeSpecification = attr.Factory(SaeSpecification)
-    """Sparse Autoencoder architecture configuration (number of latents, top-k, backend)."""
-
-    def to_task_config(
-        self,
-        model_source: str,
-        model_loader: Optional[ModuleLoader] = None,
-    ) -> SAERecipeConfig:
-        return SAERecipeConfig.C(
-            sae=SaeConfig.C(
-                features=self.sae.features,
-                k=self.sae.k,
-                backend=self.sae.backend,
-            ),
-            model_source=model_source,
-            model_loader=model_loader,
-            dataset_source=self.dataset_source,
-            ettin_subsets=self.ettin_subsets,
-            max_cached_tokens=self.max_cached_tokens,
-            max_doc_length=self.max_doc_length,
-            aux_k=self.aux_k,
-            aux_coef=self.aux_coef,
-            dead_steps=self.dead_steps,
-            balance_weight=self.balance_weight,
-            balance_temperature=self.balance_temperature,
-            batch_size=self.batch_size,
-            lr=self.lr,
-            weight_decay=self.weight_decay,
-            adam_beta1=self.adam_beta1,
-            adam_beta2=self.adam_beta2,
-            adam_epsilon=self.adam_epsilon,
-            epochs=self.epochs,
-            warmup_ratio=self.warmup_ratio,
-            schedule_token_fraction=self.schedule_token_fraction,
-            seed=self.seed,
-        )
+__all__ = [
+    "SAETrainingConfig",
+    "SaeConfig",
+    "SAERecipeConfig",
+    "train_mice_sae",
+    "run_one_config",
+    "run",
+]
 
 
 @configuration()
@@ -261,9 +153,7 @@ class SAERequirementsSpecification:
 class SAETrainingConfig(ConfigurationBase):
     """Configuration for running the SAE training pipeline via Experimaestro."""
 
-    recipe: SAERecipeSpecification | SAERecipeConfig = attr.Factory(
-        SAERecipeSpecification
-    )
+    recipe: SAERecipeConfig = attr.Factory(SAERecipeConfig)
     """SAE recipe specifying model source, dataset, token cap, and optimization parameters."""
 
     evaluation: SAEEvalSpecification = attr.Factory(SAEEvalSpecification)
@@ -310,17 +200,63 @@ class SAETrainingConfig(ConfigurationBase):
         self,
         model_source: str,
         model_loader: Optional[ModuleLoader] = None,
-    ) -> SAERecipeConfig:
-        if isinstance(self.recipe, SAERecipeConfig):
-            return copyconfig(
-                self.recipe,
-                model_source=model_source,
-                model_loader=model_loader,
-            )
+    ) -> SAERecipeTaskConfig:
         return self.recipe.to_task_config(
             model_source=model_source,
             model_loader=model_loader,
         )
+
+
+def train_mice_sae(
+    helper: LearningExperimentHelper,
+    recipe: SAERecipeConfig,
+    tokens_task: PrepareSAETokens,
+    model_source: str,
+    model_loader: Optional[ModuleLoader] = None,
+    sae_model_config: Optional[ModernBertSaeConfig] = None,
+    fabric_config: Optional[FabricConfiguration] = None,
+    launcher=None,
+    cfg_tags: Optional[dict] = None,
+) -> TrainSAE:
+    """Submit a single TrainSAE task configured with given hyperparameters and tags.
+
+    Registers the task to TensorBoard if running in normal mode.
+    """
+    task_recipe = recipe.to_task_config(
+        model_source=model_source,
+        model_loader=model_loader,
+        sae_config=sae_model_config,
+    )
+
+    train_task = TrainSAE.C(
+        token_cache=tokens_task,
+        recipe=task_recipe,
+        fabric_config=fabric_config or FabricConfiguration.C(),
+    ).tag("model", model_source)
+
+    if cfg_tags:
+        for k, v in cfg_tags.items():
+            train_task = train_task.tag(k, str(v))
+        if "k" not in cfg_tags and "sae" not in cfg_tags:
+            train_task = train_task.tag("k", str(task_recipe.sae.k))
+        if "features" not in cfg_tags and "sae" not in cfg_tags:
+            train_task = train_task.tag("features", str(task_recipe.sae.features))
+    else:
+        train_task = train_task.tag("k", str(task_recipe.sae.k)).tag(
+            "features", str(task_recipe.sae.features)
+        )
+
+    train_task = train_task.submit(launcher=launcher)
+
+    if helper.xp.run_mode == RunMode.NORMAL:
+        helper.tensorboard_service.add(train_task, train_task.logpath)
+    else:
+        logger.debug("Skipping TensorBoard service registration in dry-run mode")
+
+    logger.info(
+        f"[SAETraining] Submitted SAE training task: {train_task} (tags: {cfg_tags})"
+    )
+    return train_task
 
 
 def run_one_config(
@@ -332,17 +268,8 @@ def run_one_config(
     model_loader: Optional[ModuleLoader],
     launcher,
 ) -> TrainSAE:
-    """Submit a single TrainSAE task configured with given hyperparameters and tags."""
-    model_source = cfg.from_experiment or (
-        cfg.recipe.model_source
-        if isinstance(cfg.recipe, (SAERecipeSpecification, SAERecipeConfig))
-        else "train_micev2_ettin150m_l12+4_v3"
-    )
-    recipe_with_loader = cfg.get_task_recipe(
-        model_source=model_source,
-        model_loader=model_loader,
-    )
-
+    """Backwards compatibility wrapper calling train_mice_sae."""
+    model_source = cfg.from_experiment or cfg.recipe.model_source
     fabric_config = (
         cfg.fabric.get_config()
         if hasattr(cfg, "fabric") and cfg.fabric is not None
@@ -357,30 +284,21 @@ def run_one_config(
     ):
         fabric_config.precision = cfg.precision
 
-    # Sparse Autoencoder pretraining task
-    train_task = TrainSAE.C(
-        token_cache=tokens_task,
-        recipe=recipe_with_loader,
+    sae_model_config = None
+    if cfg.recipe.sae is not None:
+        sae_model_config = cfg.recipe.sae.build_sae_config()
+
+    return train_mice_sae(
+        helper=helper,
+        recipe=cfg.recipe,
+        tokens_task=tokens_task,
+        model_source=model_source,
+        model_loader=model_loader,
+        sae_model_config=sae_model_config,
         fabric_config=fabric_config,
-    ).tag("model", model_source)
-
-    for k, v in cfg_tags.items():
-        train_task = train_task.tag(k, str(v))
-
-    if "k" not in cfg_tags and "sae" not in cfg_tags:
-        train_task = train_task.tag("k", str(recipe_with_loader.sae.k))
-    if "features" not in cfg_tags and "sae" not in cfg_tags:
-        train_task = train_task.tag("features", str(recipe_with_loader.sae.features))
-
-    train_task = train_task.submit(launcher=launcher)
-
-    if helper.xp.run_mode == RunMode.NORMAL:
-        helper.tensorboard_service.add(train_task, train_task.logpath)
-    else:
-        logger.debug("Skipping TensorBoard service registration in dry-run mode")
-
-    logger.info(f"[SAETraining] Submitted SAE training task: (tags: {cfg_tags})")
-    return train_task
+        launcher=launcher,
+        cfg_tags=cfg_tags,
+    )
 
 
 @learning_experiment()
@@ -406,11 +324,7 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
     all_tags = new_all_tags
 
     base_config = all_configs[0]
-    model_source = base_config.from_experiment or (
-        base_config.recipe.model_source
-        if isinstance(base_config.recipe, (SAERecipeSpecification, SAERecipeConfig))
-        else "train_micev2_ettin150m_l12+4_v3"
-    )
+    model_source = base_config.from_experiment or base_config.recipe.model_source
     logger.info(f"[SAETraining] Resolving pretrained MICE model: {model_source}")
     model_loader = resolve_trained_model_loader(model_source)
 
@@ -434,64 +348,14 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
         base_fabric_config.precision = base_config.precision
 
     # Pre-cache dataset offline on login node before job submission
-    if isinstance(base_recipe.dataset_source, str):
-        from datamaestro import prepare_dataset
-
-        subsets_to_cache = base_recipe.ettin_subsets
-        if not subsets_to_cache:
-            try:
-                from datamaestro.definitions import AbstractDataset
-
-                declared = AbstractDataset.find(base_recipe.dataset_source)
-                variants = getattr(declared, "variants", None)
-                if variants and hasattr(variants, "axes"):
-                    name_axis = variants.axes.get("name")
-                    if name_axis and getattr(name_axis, "domain", None):
-                        subsets_to_cache = list(name_axis.domain)
-            except Exception as e:
-                logger.debug(f"[SAETraining] Could not auto-resolve subsets: {e}")
-
-        if subsets_to_cache:
-            for sub in subsets_to_cache:
-                try:
-                    logger.debug(
-                        f"[SAETraining] Pre-caching dataset offline on login node: {base_recipe.dataset_source}[name={sub},streaming=false]"
-                    )
-                    prepare_dataset(
-                        f"{base_recipe.dataset_source}[name={sub},streaming=false]",
-                        download=True,
-                    )
-                except Exception as e:
-                    logger.warning(
-                        f"[SAETraining] Could not pre-cache subset '{sub}' on login node: {e}"
-                    )
-        else:
-            try:
-                prepare_dataset(
-                    f"{base_recipe.dataset_source}[streaming=false]",
-                    download=True,
-                )
-            except Exception as e:
-                logger.warning(
-                    f"[SAETraining] Could not pre-cache dataset '{base_recipe.dataset_source}' on login node: {e}"
-                )
+    precache_dataset(base_recipe.dataset_source, base_recipe.ettin_subsets)
 
     # Pre-cache evaluation dataset and SlideOn reference on login node
     if base_config.evaluation.enabled:
         eval_ds = base_config.evaluation.dataset
         if isinstance(eval_ds, str):
             if eval_ds.startswith("cross_encoder.") or eval_ds.startswith("irds."):
-                from datamaestro import prepare_dataset
-
-                try:
-                    logger.debug(
-                        f"[SAETraining] Pre-caching evaluation dataset: {eval_ds}"
-                    )
-                    prepare_dataset(f"{eval_ds}[streaming=false]", download=True)
-                except Exception as e:
-                    logger.warning(
-                        f"[SAETraining] Could not pre-cache evaluation dataset '{eval_ds}': {e}"
-                    )
+                precache_dataset(eval_ds)
             elif not Path(eval_ds).expanduser().exists():
                 try:
                     from huggingface_hub import hf_hub_download

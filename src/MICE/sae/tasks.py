@@ -11,7 +11,7 @@ import torch
 from experimaestro import Config, Meta, Param, PathGenerator, Task, field, tqdm
 from xpm_torch.configuration import FabricConfiguration
 
-from MICE.sae.config import SAERecipeConfig
+from MICE.sae.config import SAERecipeTaskConfig
 from MICE.sae.data import (
     MICEPretrainedTokenExtractor,
     TokenBatches,
@@ -29,7 +29,7 @@ class SAETokenCache(Config):
     path: Param[Path]
     """Path to the token cache directory containing tokens.bin and manifest.json."""
 
-    recipe: Param[SAERecipeConfig]
+    recipe: Param[SAERecipeTaskConfig]
     """Configuration used during extraction."""
 
     d_model: Param[int]
@@ -46,7 +46,7 @@ class PrepareSAETokens(Task):
     while ensuring reproducible representation spaces.
     """
 
-    recipe: Param[SAERecipeConfig]
+    recipe: Param[SAERecipeTaskConfig]
     """Extraction recipe specifying the source model and dataset."""
 
     encode_batch_size: Meta[int] = field(default=32, ignore_default=True)
@@ -174,7 +174,7 @@ class TrainSAE(Task):
     token_cache: Param[SAETokenCache]
     """Cached tokens to train on."""
 
-    recipe: Param[SAERecipeConfig]
+    recipe: Param[SAERecipeTaskConfig]
     """Training recipe and hyperparameters."""
 
     output_dir: Meta[Path] = field(default_factory=PathGenerator("sae_output"))

@@ -13,7 +13,7 @@ from MICE.modeling.mice_v2.modernbert_hf import (
     ModernBertMiceForSequenceClassification,
     SparseTopKSAEDocumentBottleneck,
 )
-from MICE.sae.config import SAERecipeConfig
+from MICE.sae.config import SAERecipeConfig, SAERecipeTaskConfig
 from MICE.sae.data import TokenBatches, TokenCache
 from MICE.sae.model import TopKSAE
 
@@ -252,7 +252,7 @@ def test_sae_training_config_yaml_validation():
     assert cfg.recipe.sae.k == 16
 
     task_recipe = cfg.get_task_recipe(model_source=cfg.from_experiment)
-    assert isinstance(task_recipe, SAERecipeConfig)
+    assert isinstance(task_recipe, SAERecipeTaskConfig)
     assert task_recipe.model_source == "train_micev2_test"
     assert task_recipe.max_cached_tokens == 50000
     assert task_recipe.sae.features == 1024
@@ -528,6 +528,38 @@ def test_stream_document_texts_streaming_false_call(monkeypatch):
 
     assert texts == ["offline doc text", "offline doc text"]
     assert ("cross_encoder.test_dataset[name=subset_a,streaming=false]", False) in called_ids
+
+
+def test_resolve_dataset_subsets_and_precache(monkeypatch):
+    """Verify resolve_dataset_subsets and precache_dataset."""
+    import datamaestro
+    from MICE.sae.data import (
+        precache_dataset,
+        resolve_dataset_subsets,
+    )
+
+    # 1. Explicit subsets are returned as-is
+    assert resolve_dataset_subsets("any.dataset", ["sub1", "sub2"]) == ["sub1", "sub2"]
+
+    # 2. Precache variant-partitioned dataset calls prepare_dataset(..., download=True)
+    called = []
+
+    def mock_prepare(dataset_id, download=None):
+        called.append((dataset_id, download))
+
+    monkeypatch.setattr(datamaestro, "prepare_dataset", mock_prepare)
+
+    precache_dataset("cross_encoder.sample", subsets=["subA", "subB"])
+    assert called == [
+        ("cross_encoder.sample[name=subA,streaming=false]", True),
+        ("cross_encoder.sample[name=subB,streaming=false]", True),
+    ]
+
+    # 3. Precache non-variant dataset
+    called.clear()
+    precache_dataset("cross_encoder.single_source", subsets=None)
+    assert called == [("cross_encoder.single_source[streaming=false]", True)]
+
 
 
 def test_clean_corrupted_hf_cache(tmp_path, monkeypatch):

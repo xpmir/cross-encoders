@@ -4655,19 +4655,18 @@ wheels = [
 
 [[package]]
 name = "xpm-mlboard"
-version = "0.2.0"
+version = "0.4.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "experimaestro", marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c4/e1/9b7c0f43d9968cb0d2f9021414b3bde764e00124d348e1ca651a78dc4146/xpm_mlboard-0.2.0.tar.gz", hash = "sha256:53dc5fec447f4408584ed50268e0f5898c8dc45fcdd2f26216c28bd4c3b8c1b2", size = 122610, upload-time = "2026-06-21T06:30:32.451Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/85/ef/4c8e90412ff32ebe6db89b7c6f02bb5a7d82d85fc2073ee50d72ac8098b4/xpm_mlboard-0.4.1.tar.gz", hash = "sha256:1e2689ac0fd7e6f09bc5af5c37ce1704d745709230edfae5c0a8c4f2f34ff408", size = 152694, upload-time = "2026-11-05T09:26:40.745Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cc/63/8be424961fc71fc06db71249c8f83bf40ec1d6e3ceb5aa26185975c9bae9/xpm_mlboard-0.2.0-py3-none-any.whl", hash = "sha256:cc2e086b6a010449dde2732145903b78d3e075302019c80ccf2bd36d72f543e4", size = 5804, upload-time = "2026-06-21T06:30:31.228Z" },
+    { url = "https://files.pythonhosted.org/packages/a6/5b/d12764157ce330c6745c5dea011cac54ca19ce0f8d17b6dfc05200d9a2cc/xpm_mlboard-0.4.1-py3-none-any.whl", hash = "sha256:098b58718ae998c2d48277f70f3d91f374c383665c9cf1d28064ad8cc3d1baf2", size = 30547, upload-time = "2026-11-05T09:26:39.396Z" },
 ]
 
 [package.optional-dependencies]
 tensorboard = [
-    { name = "setuptools", marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },
     { name = "tensorboard", marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },
 ]
 
@@ -4692,7 +4691,7 @@ requires-dist = [
     { name = "safetensors", specifier = ">=0.4" },
     { name = "tensorboard", specifier = ">=2.21" },
     { name = "torchdata", specifier = ">=0.10" },
-    { name = "xpm-mlboard", extras = ["tensorboard"], specifier = ">=0.2.0" },
+    { name = "xpm-mlboard", extras = ["tensorboard"], specifier = ">=0.4.0" },
 ]
 
 [package.metadata.requires-dev]

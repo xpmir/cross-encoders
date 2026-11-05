@@ -8,7 +8,7 @@ import logging
 import os
 import shutil
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -510,8 +510,8 @@ class InitMiceWithSAE(LightweightTask):
     and document bottleneck from a trained Top-k Sparse Autoencoder (TrainSAE)."""
 
     scorer: Param["ModernBertMiceScorer"]
-    mice_source: Param[Any]
-    sae_source: Param[Any]
+    mice_source: Param[Union[ModuleLoader, str, Path]]
+    sae_source: Param[Union[Config, str, Path]]
 
     freeze_bottom_layers: Param[bool] = field(default=True, ignore_default=True)
     freeze_sae: Param[bool] = field(default=True, ignore_default=True)

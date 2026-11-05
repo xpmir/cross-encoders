@@ -10,7 +10,7 @@ from typing import Any, Iterator, List, Optional, Union
 import numpy as np
 import torch
 
-from MICE.sae.config import SAERecipeConfig
+from MICE.sae.config import SAERecipeConfig, SAERecipeTaskConfig
 from MICE.modeling.mice import QueryDocInput
 from xpmir.text.tokenizers import TokenizerOptions
 from training_utils import resolve_trained_model_loader
@@ -30,7 +30,7 @@ class MICEPretrainedTokenExtractor:
 
     def __init__(
         self,
-        recipe: SAERecipeConfig,
+        recipe: SAERecipeConfig | SAERecipeTaskConfig,
         device: Optional[torch.device] = None,
         fabric: Optional[Any] = None,
     ):
@@ -310,6 +310,75 @@ def _clean_corrupted_hf_cache(
         )
 
 
+def resolve_dataset_subsets(
+    dataset_source: str,
+    subsets: Optional[List[str]] = None,
+) -> Optional[List[str]]:
+    """Resolves all available subset names for a Datamaestro dataset if not explicitly specified.
+
+    If subsets is provided, returns it as-is. If subsets is None, queries the dataset's 'name'
+    variant axis in Datamaestro. Returns None if the dataset is not partitioned by 'name'.
+    """
+    if subsets is not None:
+        return subsets
+    try:
+        from datamaestro.definitions import AbstractDataset
+
+        declared = AbstractDataset.find(dataset_source)
+        variants = getattr(declared, "variants", None)
+        if variants and hasattr(variants, "axes"):
+            name_axis = variants.axes.get("name")
+            if name_axis and getattr(name_axis, "domain", None):
+                return list(name_axis.domain)
+    except Exception as e:
+        logger.debug(f"Could not auto-resolve subsets for '{dataset_source}': {e}")
+    return None
+
+
+def precache_dataset(
+    dataset_source: Union[str, Any],
+    subsets: Optional[List[str]] = None,
+) -> None:
+    """Pre-caches Datamaestro / HuggingFace dataset shards offline on login node before job submission.
+
+    Handles both variant-partitioned datasets (e.g. cross_encoder.ettin_reranker_v1_data across 39 subsets)
+    and single-source datasets.
+    """
+    if not isinstance(dataset_source, str):
+        return
+
+    from datamaestro import prepare_dataset
+
+    resolved_subsets = resolve_dataset_subsets(dataset_source, subsets)
+    if resolved_subsets:
+        for sub in resolved_subsets:
+            try:
+                logger.debug(
+                    f"[precache_dataset] Pre-caching dataset on login node: {dataset_source}[name={sub},streaming=false]"
+                )
+                prepare_dataset(
+                    f"{dataset_source}[name={sub},streaming=false]",
+                    download=True,
+                )
+            except Exception as e:
+                logger.warning(
+                    f"[precache_dataset] Could not pre-cache subset '{sub}' on login node: {e}"
+                )
+    else:
+        try:
+            logger.debug(
+                f"[precache_dataset] Pre-caching dataset on login node: {dataset_source}[streaming=false]"
+            )
+            prepare_dataset(
+                f"{dataset_source}[streaming=false]",
+                download=True,
+            )
+        except Exception as e:
+            logger.warning(
+                f"[precache_dataset] Could not pre-cache dataset '{dataset_source}' on login node: {e}"
+            )
+
+
 def stream_document_texts(
     dataset_source: Union[str, Any, List[Any]],
     subsets: Optional[List[str]] = None,
@@ -352,20 +421,11 @@ def stream_document_texts(
 
     # Auto-resolve subsets if None and dataset declares a mandatory name axis
     if not subsets:
-        try:
-            from datamaestro.definitions import AbstractDataset
-
-            declared = AbstractDataset.find(dataset_source)
-            variants = getattr(declared, "variants", None)
-            if variants and hasattr(variants, "axes"):
-                name_axis = variants.axes.get("name")
-                if name_axis and getattr(name_axis, "domain", None):
-                    subsets = list(name_axis.domain)
-                    logger.info(
-                        f"[stream_document_texts] Auto-resolved {len(subsets)} subsets for '{dataset_source}'"
-                    )
-        except Exception as e:
-            logger.debug(f"[stream_document_texts] Could not auto-resolve subsets: {e}")
+        subsets = resolve_dataset_subsets(dataset_source)
+        if subsets:
+            logger.info(
+                f"[stream_document_texts] Auto-resolved {len(subsets)} subsets for '{dataset_source}'"
+            )
 
     # Prune corrupted cache directories missing dataset_info.json before loading
     _clean_corrupted_hf_cache(dataset_source, subsets)

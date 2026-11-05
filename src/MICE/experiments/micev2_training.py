@@ -47,7 +47,7 @@ from training_utils import (
 
 from MICE.modeling.mice_v2.modernbert_xpm import (
     mice_v2_scorer,
-    SaeConfig,
+    SaeConfig as ModernBertSaeConfig,
     UtilityRegularizer,
     GatedValueRegularizer,
     InitMICEV2FromCheckpoint,
@@ -56,6 +56,10 @@ from MICE.modeling.mice_v2.modernbert_xpm import (
     InitMiceWithSAE,
     is_slideon_checkpoint,
 )
+from MICE.sae.config import SaeConfig
+from MICE.sae.data import precache_dataset
+from MICE.sae.tasks import PrepareSAETokens
+from MICE.experiments.sae_training import train_mice_sae
 from xp_utils import setup_logging
 
 setup_logging(level=logging.INFO)
@@ -172,7 +176,7 @@ class MiceV2_FineTuning(CE_FineTuning):
     doc_bottleneck_dim: GridSearch[Optional[int]] = None
     """Optional bottleneck dimension for document token embeddings (d). If set, compresses document embeddings to d dimensions before storage/cross-attention."""
 
-    sae: GridSearch[Optional[SaeConfig]] = None
+    sae: Optional[SaeConfig] = None
     """Optional document Sparse Autoencoder (SAE) bottleneck configuration."""
 
     doc_norm_mode: GridSearch[str] = "mean_l2"
@@ -207,6 +211,7 @@ def build_mice_v2(
     cfg: MiceV2_FineTuning,
     phase_2: bool = False,
     cfg_tags: Optional[dict] = None,
+    sae_source: Optional[Any] = None,
 ):
     """Factory helper to build MICE V2 scorer with all architectural flags."""
     from_exp = getattr(cfg, "from_experiment", None)
@@ -225,11 +230,11 @@ def build_mice_v2(
         )
 
     # SlideOn defaults if loading from SlideOn
-    sae_config = getattr(cfg, "sae", None)
+    sae_config = cfg.sae.build_sae_config() if cfg.sae is not None else None
     doc_norm_mode = cfg.doc_norm_mode
     if is_slideon_source is not None:
         if sae_config is None and cfg.doc_bottleneck_dim is None:
-            sae_config = SaeConfig.C(features=32768, k=32)
+            sae_config = ModernBertSaeConfig.C(features=32768, k=32)
         if doc_norm_mode == "mean_l2" or doc_norm_mode is None:
             doc_norm_mode = "l2"
 
@@ -312,7 +317,7 @@ def build_mice_v2(
 
     scorer, init_tasks = mice_v2_scorer(**kwargs)
 
-    sae_source = getattr(cfg, "sae_source", None)
+    effective_sae_source = sae_source if sae_source is not None else cfg.sae_source
     if is_slideon_source is not None:
         init_tasks = [
             InitMiceFromSlideOn.C(
@@ -320,18 +325,22 @@ def build_mice_v2(
                 slideon_source=is_slideon_source,
                 freeze_bottom_layers=freeze_bottom,
                 freeze_top_layers=cfg.freeze_top_layers,
-                freeze_sae=getattr(cfg, "freeze_sae", False),
+                freeze_sae=cfg.freeze_sae,
             )
         ]
-    elif sae_source is not None and (checkpoint_loader is not None or from_exp):
-        source = checkpoint_loader if checkpoint_loader is not None else from_exp
+    elif effective_sae_source is not None:
+        source = (
+            checkpoint_loader
+            if checkpoint_loader is not None
+            else (from_exp if from_exp else cfg.base)
+        )
         init_tasks = [
             InitMiceWithSAE.C(
                 scorer=scorer,
                 mice_source=source,
-                sae_source=sae_source,
+                sae_source=effective_sae_source,
                 freeze_bottom_layers=freeze_bottom,
-                freeze_sae=getattr(cfg, "freeze_sae", True),
+                freeze_sae=cfg.freeze_sae,
                 freeze_top_layers=cfg.freeze_top_layers,
             )
         ]
@@ -560,6 +569,36 @@ def TrainEvaluateMiceV2(
         retriever_tag, val_runs
     )
 
+    # II.b - Prepare SAE tokens once before config loop (if SAE training is requested)
+    tokens_task = None
+    if (
+        base_config.sae is not None
+        and base_config.sae.train
+        and base_config.sae_source is None
+    ):
+        model_source = base_config.from_experiment or base_config.base
+        model_loader = (
+            resolve_trained_model_loader(base_config.from_experiment)
+            if base_config.from_experiment
+            else None
+        )
+        base_task_recipe = base_config.sae.recipe.to_task_config(
+            model_source=model_source,
+            model_loader=model_loader,
+            sae_config=base_config.sae.build_sae_config(),
+        )
+
+        # Pre-cache dataset offline on login node before job submission
+        precache_dataset(
+            base_task_recipe.dataset_source, base_task_recipe.ettin_subsets
+        )
+
+        tokens_task = PrepareSAETokens.C(
+            recipe=base_task_recipe,
+            encode_batch_size=32,
+            fabric_config=base_config.learner.fabric.get_config(),
+        ).submit(launcher=launcher_preprocessing)
+
     def run_one_config(
         helper: LearningExperimentHelper,
         cfg: CE_FineTuning,
@@ -628,8 +667,35 @@ def TrainEvaluateMiceV2(
                     f"Unknown reg_target: '{cfg.reg_target}'. Expected 'u' or 'u_wv_h'."
                 )
 
+        effective_sae_source = cfg.sae_source
+        if effective_sae_source is None and cfg.sae is not None and cfg.sae.train:
+            launcher_sae = (
+                find_launcher(cfg.sae.requirements)
+                if cfg.sae.requirements
+                else launcher_learner
+            )
+            model_source = cfg.from_experiment or cfg.base
+            checkpoint_loader = (
+                resolve_trained_model_loader(cfg.from_experiment)
+                if cfg.from_experiment
+                else None
+            )
+            effective_sae_source = train_mice_sae(
+                helper=helper,
+                recipe=cfg.sae.recipe,
+                tokens_task=tokens_task,
+                model_source=model_source,
+                model_loader=checkpoint_loader,
+                sae_model_config=cfg.sae.build_sae_config(),
+                fabric_config=cfg.learner.fabric.get_config(),
+                launcher=launcher_sae,
+                cfg_tags=cfg_tags,
+            )
+
         # Build the model using the provided factory
-        model, model_init_tasks = build_mice_v2(cfg, cfg_tags=cfg_tags)
+        model, model_init_tasks = build_mice_v2(
+            cfg, cfg_tags=cfg_tags, sae_source=effective_sae_source
+        )
 
         # tag the model with the configuration tags for monitoring and logging
         for k, v in cfg_tags.items():

@@ -20,7 +20,7 @@ from xpm_torch.module import ModuleLoader
 
 from MICE.modeling.mice_v2.modernbert_hf import SparseTopKSAEDocumentBottleneck
 from MICE.modeling.mice_v2.modernbert_xpm import SaeConfig, mice_v2_scorer
-from MICE.sae.config import SAERecipeConfig
+from MICE.sae.config import SAERecipeTaskConfig
 from MICE.sae.tasks import TrainSAE
 
 try:
@@ -1002,7 +1002,7 @@ class EvaluateSAEReconstruction(Task):
     train_task: Param[TrainSAE]
     """Trained TrainSAE task providing weights_path."""
 
-    recipe: Param[SAERecipeConfig]
+    recipe: Param[SAERecipeTaskConfig]
     """Training recipe containing model_source and architecture settings."""
 
     dataset: Param[str] = field(

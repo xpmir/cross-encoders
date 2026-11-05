@@ -1,0 +1,43 @@
+id: train_micev2_ettin150m_l12+4_sae_joint
+title: "Mice-150m with Joint SAE Bottleneck Pretraining and Retrieval Evaluation"
+description: >-
+    End-to-end experiment: trains a Top-k Sparse Autoencoder (SAE) bottleneck
+    directly on bottom contextualization representations from train_micev2_ettin150m_l12+4_v3,
+    grafts the trained weights into MICE via InitMiceWithSAE, fine-tunes top interaction layers,
+    and evaluates on BEIR IR retrieval benchmarks.
+
+module: MICE.experiments.micev2_training
+parent: _common_mice_v3.yaml
+
+from_experiment: train_micev2_ettin150m_l12+4_v3
+base: cross-encoder/ettin-reranker-150m-v1
+n_contextualization_layers: 12
+n_interaction_layers: 4
+
+freeze_bottom_layers: true
+freeze_top_layers: false
+freeze_sae: true
+
+sae:
+    features: 32768
+    k: 32
+    backend: native
+    train: true
+    recipe:
+        max_cached_tokens: 2_000_000
+        batch_size: 4096
+        lr: 3.0e-4
+        epochs: 20
+        aux_k: 1024
+        aux_coef: 0.0625
+        dead_steps: 2500
+
+grid_search:
+    sae.k:
+        - 32
+        - 16
+        - 8
+
+evaluation:
+    eval_checkpoint: "last"
+    beir13_decontaminated: true

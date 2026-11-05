@@ -1,13 +1,16 @@
 """Configuration definitions for Sparse Autoencoder (SAE) training on pretrained MICE models."""
 
-from typing import Optional
+from typing import List, Optional
+import attr
 from experimaestro import Config, Param, field
+from experimaestro.experiments import configuration
+from experimaestro.experiments.grid import GridSearch
 from xpm_torch.module import ModuleLoader
-from MICE.modeling.mice_v2.modernbert_xpm import SaeConfig
+from MICE.modeling.mice_v2.modernbert_xpm import SaeConfig as ModernBertSaeConfig
 
 
-class SAERecipeConfig(Config):
-    """Configuration for token caching and SAE pretraining on top of a pretrained MICE model.
+class SAERecipeTaskConfig(Config):
+    """Task-level Experimaestro Config with Param attributes for TrainSAE / PrepareSAETokens.
 
     Hyperparameters and pretraining recipe are credited to and adapted from LightOn's
     SlideOn-SAE (https://github.com/lightonai/slideon-mslideon).
@@ -16,8 +19,8 @@ class SAERecipeConfig(Config):
     """
 
     # Embedded SaeConfig (features=32768, k=32, backend="native")
-    sae: Param[SaeConfig] = field(
-        default_factory=lambda: SaeConfig.C(features=32768, k=32),
+    sae: Param[ModernBertSaeConfig] = field(
+        default_factory=lambda: ModernBertSaeConfig.C(features=32768, k=32),
         ignore_default=True,
     )
     """Sparse Autoencoder architecture configuration (number of latents, top-k, backend)."""
@@ -84,7 +87,7 @@ class SAERecipeConfig(Config):
     adam_epsilon: Param[float] = field(default=1e-8, ignore_default=True)
     """AdamW numerical stability epsilon."""
 
-    epochs: Param[int] = field(default=3, ignore_default=True)
+    epochs: Param[int] = field(default=20, ignore_default=True)
     """Number of training passes over the cached tokens."""
 
     warmup_ratio: Param[float] = field(default=0.05, ignore_default=True)
@@ -95,3 +98,118 @@ class SAERecipeConfig(Config):
 
     seed: Param[int] = field(default=42, ignore_default=True)
     """Random seed for weight initialization and document batch shuffling."""
+
+
+@configuration()
+class SAERecipeConfig:
+    """Configuration for token caching and SAE pretraining in experiment YAMLs.
+
+    Hyperparameters and pretraining recipe are credited to and adapted from LightOn's
+    SlideOn-SAE (https://github.com/lightonai/slideon-mslideon).
+    """
+
+    model_source: GridSearch[str] = "train_micev2_ettin150m_l12+4_v3"
+    model_loader: Optional[ModuleLoader] = None
+
+    dataset_source: GridSearch[str] = "cross_encoder.ettin_reranker_v1_data"
+    ettin_subsets: GridSearch[Optional[List[str]]] = None
+    max_cached_tokens: GridSearch[int] = 10_000_000
+    max_doc_length: GridSearch[int] = 512
+
+    # AuxK dead latent recovery (LightOn defaults)
+    aux_k: GridSearch[int] = 1024
+    aux_coef: GridSearch[float] = 0.0625
+    dead_steps: GridSearch[int] = 2500
+    balance_weight: GridSearch[float] = 0.0
+    balance_temperature: GridSearch[float] = 1.0
+
+    # Optimization
+    batch_size: GridSearch[int] = 4096
+    lr: GridSearch[float] = 3e-4
+    weight_decay: GridSearch[float] = 0.0
+    adam_beta1: GridSearch[float] = 0.9
+    adam_beta2: GridSearch[float] = 0.999
+    adam_epsilon: GridSearch[float] = 1e-8
+    epochs: GridSearch[int] = 20
+    warmup_ratio: GridSearch[float] = 0.05
+    schedule_token_fraction: GridSearch[float] = 0.995
+    seed: GridSearch[int] = 42
+
+    sae: Optional["SaeConfig"] = None
+    """Optional embedded SaeConfig (used when defined inside recipe in standalone SAE experiments)."""
+
+    def to_task_config(
+        self,
+        model_source: str,
+        model_loader: Optional[ModuleLoader] = None,
+        sae_config: Optional[ModernBertSaeConfig] = None,
+    ) -> SAERecipeTaskConfig:
+        """Convert to task-level SAERecipeTaskConfig for Experimaestro tasks."""
+        final_sae = sae_config
+        if final_sae is None and self.sae is not None:
+            final_sae = self.sae.build_sae_config()
+
+        return SAERecipeTaskConfig.C(
+            sae=final_sae or ModernBertSaeConfig.C(features=32768, k=32),
+            model_source=model_source,
+            model_loader=model_loader,
+            dataset_source=self.dataset_source,
+            ettin_subsets=self.ettin_subsets,
+            max_cached_tokens=self.max_cached_tokens,
+            max_doc_length=self.max_doc_length,
+            aux_k=self.aux_k,
+            aux_coef=self.aux_coef,
+            dead_steps=self.dead_steps,
+            balance_weight=self.balance_weight,
+            balance_temperature=self.balance_temperature,
+            batch_size=self.batch_size,
+            lr=self.lr,
+            weight_decay=self.weight_decay,
+            adam_beta1=self.adam_beta1,
+            adam_beta2=self.adam_beta2,
+            adam_epsilon=self.adam_epsilon,
+            epochs=self.epochs,
+            warmup_ratio=self.warmup_ratio,
+            schedule_token_fraction=self.schedule_token_fraction,
+            seed=self.seed,
+        )
+
+    @classmethod
+    def C(cls, **kwargs) -> SAERecipeTaskConfig:
+        """Convenience factory returning a task-level SAERecipeTaskConfig."""
+        return SAERecipeTaskConfig.C(**kwargs)
+
+
+@configuration()
+class SaeConfig:
+    """Unified configuration for document Sparse Autoencoder (SAE) bottleneck."""
+
+    features: GridSearch[int] = 32768
+    """Number of dictionary features (M)."""
+
+    k: GridSearch[int] = 32
+    """Top-k active features per document token."""
+
+    backend: GridSearch[str] = "native"
+    """Decoder backend: 'native' (EmbeddingBag) or 'sparsify' (Triton)."""
+
+    train: GridSearch[bool] = True
+    """Whether to train the SAE before fine-tuning or evaluation."""
+
+    recipe: SAERecipeConfig = attr.Factory(SAERecipeConfig)
+    """Hyperparameters for SAE pretraining (LightOn SlideOn defaults)."""
+
+    requirements: Optional[str] = None
+    """Optional launcher requirements for TrainSAE (defaults to learner requirements)."""
+
+    def build_sae_config(self) -> ModernBertSaeConfig:
+        """Build model-level SaeConfig for ModernBertMiceScorer."""
+        return ModernBertSaeConfig.C(
+            features=self.features,
+            k=self.k,
+            backend=self.backend,
+        )
+
+
+# Resolve forward references in SAERecipeConfig now that SaeConfig is fully defined
+attr.resolve_types(SAERecipeConfig, globalns=globals(), localns=locals())
