@@ -4,6 +4,7 @@ import logging
 import os
 import shutil
 import json
+import math
 from typing import Callable, Optional, Any, Dict, Tuple, List
 from pathlib import Path
 import numpy as np
@@ -13,6 +14,7 @@ from functools import lru_cache
 import torch
 from torch import Tensor
 from experimaestro import RunMode, Param, field
+from experimaestro.core.arguments import FieldSpec
 from experimaestro.experiments.mockmodule import FakeModule
 from experimaestro.launcherfinder import find_launcher
 from experimaestro.annotations import tags as get_tags
@@ -291,18 +293,28 @@ def build_trainer(cfg: CE_FineTuning) -> LossTrainer:
         )
     ## Not using this one
     elif loss_member is Losses.infoNCE:
+        passages_per_query = 2  # PairwiseItem has 1 positive + 1 hard negative
         batch_size = cfg.learner.optimization.batch_size
 
         if cfg.normalize_docs_per_batch:
-            batch_size = int(np.sqrt(batch_size))
-            passages_per_batch = batch_size * batch_size
-            logger.warning(
-                f"normalized batch size to {batch_size} to get {passages_per_batch} docs per batch"
+            # PairwiseInBatchNegativesSampler forms a (B, 2B) Cartesian product matrix:
+            # Total pairs = 2 * B^2. To normalize pairs to batch_size budget: B = isqrt(batch_size // 2)
+            queries_squared = max(1, batch_size // passages_per_query)
+            batch_size = max(1, math.isqrt(queries_squared))
+            docs_per_batch = batch_size * passages_per_query
+            pairs_per_batch = batch_size * docs_per_batch
+            logger.info(
+                f"[infoNCE] Normalized batch size to {batch_size} queries with in-batch negatives "
+                f"to get {pairs_per_batch} pairs scored per batch ({docs_per_batch} unique docs: "
+                f"{batch_size} positives + {batch_size} hard negatives, "
+                f"Cartesian matrix shape: ({batch_size}, {docs_per_batch}))"
             )
         else:
-            passages_per_batch = batch_size * batch_size
+            docs_per_batch = batch_size * passages_per_query
+            pairs_per_batch = batch_size * docs_per_batch
             logger.warning(
-                f"Not normalizing docs per batch for InfoNCE, {batch_size}**2 docs = {passages_per_batch} docs per batch"
+                f"[infoNCE] Not normalizing per batch: {batch_size} queries x {passages_per_query} docs = "
+                f"{docs_per_batch} docs per batch ({pairs_per_batch} pairs scored)"
             )
 
         return BatchwiseTrainer.C(
@@ -371,26 +383,81 @@ def build_trainer(cfg: CE_FineTuning) -> LossTrainer:
                 "All LightOn fine-tuning subsets are excluded. Nothing to train on!"
             )
 
-        if not (1 <= cfg.lateon_negatives_per_query <= 10):
+        if not (1 <= cfg.negatives_per_query <= 10):
             raise ValueError(
-                f"lateon_negatives_per_query must be between 1 and 10, got {cfg.lateon_negatives_per_query}"
+                f"negatives_per_query must be between 1 and 10 for ai.lighton.embeddings_fine_tuning "
+                f"(which has 10 mined negatives per query), got {cfg.negatives_per_query}"
             )
         if cfg.infonce_temperature <= 0:
             raise ValueError(
                 f"infonce_temperature must be > 0, got {cfg.infonce_temperature}"
             )
 
-        passages_per_query = 1 + cfg.lateon_negatives_per_query
+        if cfg.sampled_inbatch_negs is not None and cfg.sampled_inbatch_negs < 0:
+            raise ValueError(
+                f"sampled_inbatch_negs must be >= 0 or None, got {cfg.sampled_inbatch_negs}"
+            )
+
+        in_batch_negatives = cfg.in_batch_negatives
+        if cfg.sampled_inbatch_negs is not None and in_batch_negatives:
+            logger.warning(
+                f"[infoNCE_LateOn] in_batch_negatives is True but sampled_inbatch_negs is set to {cfg.sampled_inbatch_negs}. "
+                "Overriding in_batch_negatives to False (using listwise trainer instead of Cartesian product)."
+            )
+            in_batch_negatives = False
+            cfg.in_batch_negatives = False
+
+        effective_sampled_negs = (
+            cfg.sampled_inbatch_negs if cfg.sampled_inbatch_negs is not None else 0
+        )
+        passages_per_query = 1 + cfg.negatives_per_query + effective_sampled_negs
         batch_size = cfg.learner.optimization.batch_size
 
         if cfg.normalize_docs_per_batch:
-            batch_size = max(1, batch_size // passages_per_query)
-            logger.warning(
-                f"normalized batch size to {batch_size} to get {batch_size * passages_per_query} docs per batch"
-            )
+            if effective_sampled_negs > 0:
+                batch_size = max(1, batch_size // passages_per_query)
+                docs_per_batch = batch_size * passages_per_query
+                pairs_per_batch = docs_per_batch
+                logger.info(
+                    f"[infoNCE_LateOn] Normalized batch size to {batch_size} queries (listwise with {effective_sampled_negs} sampled in-batch negs) "
+                    f"to get {pairs_per_batch} pairs scored per batch ({passages_per_query} docs/query: "
+                    f"1 pos + {cfg.negatives_per_query} hard + {effective_sampled_negs} in-batch)"
+                )
+            elif in_batch_negatives:
+                # With in-batch negatives, each query is scored against all B * (1 + cfg.negatives_per_query) docs:
+                # Total pairs = B^2 * (1 + cfg.negatives_per_query).
+                # To normalize pairs to batch_size budget: B = isqrt(batch_size // (1 + cfg.negatives_per_query))
+                cartesian_passages = 1 + cfg.negatives_per_query
+                queries_squared = max(1, batch_size // cartesian_passages)
+                batch_size = max(1, math.isqrt(queries_squared))
+                docs_per_batch = batch_size * cartesian_passages
+                pairs_per_batch = batch_size * docs_per_batch
+                logger.info(
+                    f"[infoNCE_LateOn] Normalized batch size to {batch_size} queries with Cartesian in-batch negatives "
+                    f"to get {pairs_per_batch} pairs scored per batch ({docs_per_batch} unique docs: "
+                    f"{batch_size} positives + {batch_size * cfg.negatives_per_query} hard negatives, "
+                    f"Cartesian matrix shape: ({batch_size}, {docs_per_batch}))"
+                )
+            else:
+                batch_size = max(1, batch_size // passages_per_query)
+                docs_per_batch = batch_size * passages_per_query
+                pairs_per_batch = docs_per_batch
+                logger.info(
+                    f"[infoNCE_LateOn] Normalized batch size to {batch_size} queries (no in-batch negatives) "
+                    f"to get {pairs_per_batch} pairs/docs per batch"
+                )
         else:
+            cartesian_passages = 1 + cfg.negatives_per_query
+            docs_per_batch = (
+                batch_size * cartesian_passages
+                if in_batch_negatives
+                else batch_size * passages_per_query
+            )
+            pairs_per_batch = (
+                batch_size * docs_per_batch if in_batch_negatives else docs_per_batch
+            )
             logger.warning(
-                f"Not normalizing docs per batch, {passages_per_query} docs x {batch_size} = {batch_size * passages_per_query} docs per batch"
+                f"[infoNCE_LateOn] Not normalizing per batch: {batch_size} queries -> {pairs_per_batch} pairs scored"
             )
 
         shuffled_dataset_config = build_lateon_fine_tuning_data(
@@ -402,7 +469,7 @@ def build_trainer(cfg: CE_FineTuning) -> LossTrainer:
 
         sampler = LateOnFineTuningSampler.C(
             dataset=shuffled_dataset_config,
-            negatives_per_query=cfg.lateon_negatives_per_query,
+            negatives_per_query=cfg.negatives_per_query,
             seed=cfg.seed,
         )
 
@@ -410,20 +477,37 @@ def build_trainer(cfg: CE_FineTuning) -> LossTrainer:
         if isinstance(scorer_type, ScorerType):
             scorer_type = scorer_type.value
 
-        if cfg.lateon_in_batch_negatives:
+        if effective_sampled_negs > 0:
+            logger.info(
+                f"Using infoNCE_LateOn with listwise trainer + sampled in-batch negatives: "
+                f"batch_size={batch_size}, negatives_per_query={cfg.negatives_per_query}, "
+                f"sampled_inbatch_negs={effective_sampled_negs}, "
+                f"passages_per_query={passages_per_query}, "
+                f"temperature={cfg.infonce_temperature}"
+            )
+            return DistillationListwiseTrainer.C(
+                sampler=sampler,
+                lossfn=ListwiseSoftmaxCrossEntropy.C(
+                    temperature=cfg.infonce_temperature
+                ),
+                batch_size=batch_size,
+                sampled_inbatch_negs=effective_sampled_negs,
+                hooks=[],
+            )
+        elif in_batch_negatives:
             if scorer_type in (
                 ScorerType.stCrossEncoder.value,
                 ScorerType.hfCrossScorer.value,
             ):
                 logger.warning(
-                    f"[infoNCE_LateOn] scorer_type='{scorer_type}' with lateon_in_batch_negatives=True "
-                    f"will score a ({batch_size}, {batch_size * passages_per_query}) Cartesian product matrix "
-                    "of query-document pairs. Consider setting lateon_in_batch_negatives=False for Cross-Encoders."
+                    f"[infoNCE_LateOn] scorer_type='{scorer_type}' with in_batch_negatives=True (Cartesian) "
+                    f"will score a ({batch_size}, {batch_size * (1 + cfg.negatives_per_query)}) Cartesian product matrix "
+                    "of query-document pairs. Consider setting sampled_inbatch_negs > 0 or in_batch_negatives=False for Cross-Encoders."
                 )
             logger.info(
-                f"Using infoNCE_LateOn with in-batch + hard negatives: batch_size={batch_size}, "
-                f"negatives_per_query={cfg.lateon_negatives_per_query}, "
-                f"matrix_shape=({batch_size}, {batch_size * passages_per_query}), "
+                f"Using infoNCE_LateOn with Cartesian in-batch + hard negatives: batch_size={batch_size}, "
+                f"negatives_per_query={cfg.negatives_per_query}, "
+                f"matrix_shape=({batch_size}, {batch_size * (1 + cfg.negatives_per_query)}), "
                 f"temperature={cfg.infonce_temperature}"
             )
             return BatchwiseTrainer.C(
@@ -434,8 +518,8 @@ def build_trainer(cfg: CE_FineTuning) -> LossTrainer:
             )
         else:
             logger.info(
-                f"Using infoNCE_LateOn without in-batch negatives (listwise per-query): batch_size={batch_size}, "
-                f"negatives_per_query={cfg.lateon_negatives_per_query}, "
+                f"Using infoNCE_LateOn without in-batch negatives (pure listwise): batch_size={batch_size}, "
+                f"negatives_per_query={cfg.negatives_per_query}, "
                 f"passages_per_query={passages_per_query}, "
                 f"temperature={cfg.infonce_temperature}"
             )
@@ -1533,7 +1617,9 @@ def validate_and_align_config(
     src_base = getattr(xpm_model_config, "hf_id", None) or getattr(
         xpm_model_config, "base", None
     )
-    if src_base and not isinstance(src_base, field):
+    if isinstance(src_base, FieldSpec):
+        src_base = None
+    if src_base:
         cfg_base = getattr(xp_config, "base", None)
         default_base = getattr(default_cfg, "base", None)
         if not cfg_base or cfg_base == default_base or cfg_base == src_base:
@@ -1583,7 +1669,7 @@ def validate_and_align_config(
             continue
 
         src_val = getattr(xpm_model_config, attr, None)
-        if src_val is None or isinstance(src_val, field):
+        if src_val is None or isinstance(src_val, FieldSpec):
             continue
 
         cfg_val = getattr(xp_config, attr)
@@ -1642,10 +1728,10 @@ def validate_and_align_config(
         default_val = getattr(default_cfg, attr)
 
         src_val = getattr(xpm_model_config, attr, None)
-        if (src_val is None or isinstance(src_val, field)) and tok is not None:
+        if (src_val is None or isinstance(src_val, FieldSpec)) and tok is not None:
             src_val = getattr(tok, attr, None)
 
-        if src_val is None or isinstance(src_val, field):
+        if src_val is None or isinstance(src_val, FieldSpec):
             continue
 
         if cfg_val == default_val:

@@ -541,7 +541,7 @@ def test_validate_and_align_ignores_unpopulated_field_descriptors():
     from training_utils import validate_and_align_config
     from MICE.experiments.micev2_training import MiceV2_FineTuning
     from MICE.modeling.mice_v2.modernbert_xpm import mice_v2_scorer
-    from experimaestro.core.arguments import field
+    from experimaestro.core.arguments import FieldSpec, field
 
     cfg = MiceV2_FineTuning()
     scorer_cfg, _ = mice_v2_scorer()
@@ -551,14 +551,14 @@ def test_validate_and_align_ignores_unpopulated_field_descriptors():
 
     validate_and_align_config(cfg, old_model)
     assert cfg.doc_bottleneck_dim is None
-    assert not isinstance(cfg.doc_bottleneck_dim, field)
+    assert not isinstance(cfg.doc_bottleneck_dim, FieldSpec)
 
     # 2. Defensive guard check: even if an unpatched environment injects a raw field object, validate_and_align ignores it
     object.__setattr__(old_model, "doc_bottleneck_dim", field(default=None))
     cfg_legacy = MiceV2_FineTuning()
     validate_and_align_config(cfg_legacy, old_model)
     assert cfg_legacy.doc_bottleneck_dim is None
-    assert not isinstance(cfg_legacy.doc_bottleneck_dim, field)
+    assert not isinstance(cfg_legacy.doc_bottleneck_dim, FieldSpec)
 
 
 def test_init_micev2_from_checkpoint_with_freeze_top_layers():

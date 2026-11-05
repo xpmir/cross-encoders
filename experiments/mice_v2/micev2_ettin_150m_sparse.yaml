@@ -1,16 +1,16 @@
 id: train_micev2_ettin150m_l0
 title: "Mice-130m-sparse training"
 description:
-    Starts from a trained mice model, and learns to prune tokens
+    Pretrains a Mice model with L0 norm from start
 
 module: MICE.experiments.micev2_training
 parent: _common_mice_v3.yaml
-nb_repetitions: 1
+nb_repetitions: 2
 export_trained_models: true
 pre_experiment: ""
 
 # Start ftom
-from_experiment: train_micev2_ettin150m_l12+4_v3
+# from_experiment: train_micev2_ettin150m_l12+4_v3
 base: cross-encoder/ettin-reranker-150m-v1
 n_contextualization_layers: 12
 n_interaction_layers: 4
@@ -20,7 +20,7 @@ freeze_top_layers: false
 # This set of hyperparameters follows https://huggingface.co/blog/ettin-reranker
 learner:
     optimization:
-        max_epochs: 5000 # 3k x 256 x 100 = 77M < 143M in dataset
+        max_epochs: 6000 # 3k x 256 x 100 = 77M < 143M in dataset
         num_warmup_steps: 20000 # Follows the original setup
         # Values from Ettin Rerankers: https://huggingface.co/blog/ettin-reranker
         lr: 5e-5
@@ -41,7 +41,7 @@ temp_schedule: exp
 temp_start: 1.0
 temp_end: 0.1
 
-lambda_reg: 0.3
+lambda_reg: 0.2
 utility_bias: 0.0
 
 
