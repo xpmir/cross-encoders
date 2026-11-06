@@ -357,8 +357,14 @@ class BinaryTopKSAE(nn.Module):
             aux_g_soft = torch.sigmoid(aux_logits)
             aux_g = 1.0 - aux_g_soft.detach() + aux_g_soft
 
-            aux_atoms = self.W_dec[aux_indices]
-            aux_recon_raw = (aux_g.unsqueeze(-1) * aux_atoms).sum(dim=1)
+            # Chunking in blocks of 32 bounds memory without changing summation
+            aux_recon_raw = sum(
+                (
+                    aux_g[:, start : start + 32].unsqueeze(-1)
+                    * self.W_dec[aux_indices[:, start : start + 32]]
+                ).sum(dim=1)
+                for start in range(0, dead_count, 32)
+            )
             aux_recon = F.normalize(aux_recon_raw, p=2, dim=-1, eps=1e-8)
 
             aux_loss = (1.0 - (r_norm * aux_recon).sum(dim=-1)).mean()

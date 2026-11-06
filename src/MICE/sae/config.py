@@ -72,6 +72,9 @@ class SAERecipeTaskConfig(Config):
     batch_size: Param[int] = field(default=4096, ignore_default=True)
     """Global token batch size."""
 
+    buffer_tokens: Param[int] = field(default=1_000_000, ignore_default=True)
+    """Number of tokens held in RAM buffer for chunk shuffling."""
+
     lr: Param[float] = field(default=3e-4, ignore_default=True)
     """Peak learning rate for AdamW optimizer."""
 
@@ -156,6 +159,7 @@ class SAERecipeConfig:
 
     # Optimization
     batch_size: GridSearch[int] = 4096
+    buffer_tokens: GridSearch[int] = 1_000_000
     lr: GridSearch[float] = 3e-4
     weight_decay: GridSearch[float] = 0.0
     adam_beta1: GridSearch[float] = 0.9
@@ -208,6 +212,7 @@ class SAERecipeConfig:
             balance_weight=self.balance_weight,
             balance_temperature=self.balance_temperature,
             batch_size=self.batch_size,
+            buffer_tokens=self.buffer_tokens,
             lr=self.lr,
             weight_decay=self.weight_decay,
             adam_beta1=self.adam_beta1,

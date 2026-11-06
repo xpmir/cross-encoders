@@ -551,6 +551,7 @@ class TrainSAE(Task):
         batcher = TokenBatches(
             token_cache=cache,
             batch_size=recipe.batch_size,
+            buffer_tokens=recipe.buffer_tokens,
             device=device,
             seed=recipe.seed,
             max_tokens=train_tokens,

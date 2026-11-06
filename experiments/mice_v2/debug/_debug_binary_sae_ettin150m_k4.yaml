@@ -12,7 +12,7 @@ pre_experiment: pre_experiment
 encode_batch_size: 32
 requirements:
     preprocessing: duration=30m & cpu(cores=8, mem=16G) & cuda(mem=30G) * 1
-    learning: duration=30m & cpu(cores=8, mem=16G) & cuda(mem=30G) * 1
+    learning: duration=30m & cpu(cores=8, mem=24G) & cuda(mem=40G) * 1
     eval: duration=15m & cpu(cores=4, mem=16G) & cuda(mem=20G) * 1
 
 fabric:
@@ -20,11 +20,8 @@ fabric:
 
 recipe:
     dataset_source: cross_encoder.ettin_reranker_v1_data
-    ettin_subsets:
-        - agnews
-    max_cached_tokens: 100_000
-    max_doc_length: 512
-    batch_size: 512
+    max_cached_tokens: 10_000_000 # ~50k tokens per subset for limited sample regime (~3 GB tensors in FP16)
+    batch_size: 4096
     lr: 3.0e-4
     epochs: 5
     warmup_ratio: 0.05
@@ -34,7 +31,7 @@ recipe:
     tau_max: 20.0
     clamp_b_enc: 2.0
     sae:
-        features: 4096
+        features: 32768
         k: 4
         binary: true
         backend: native
