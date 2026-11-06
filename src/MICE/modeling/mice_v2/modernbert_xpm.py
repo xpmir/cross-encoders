@@ -1081,6 +1081,9 @@ class SaeConfig(Config):
     normalize_codebook: Param[bool] = field(default=True, ignore_default=True)
     """Whether to enforce unit L2 norm on SAE dictionary vectors."""
 
+    normalize_reconstruction: Param[bool] = field(default=False, ignore_default=True)
+    """Whether to L2-normalize document representations after SAE reconstruction."""
+
 
 class ModernBertMiceScorer(AbstractModuleScorer):
     """
@@ -1287,6 +1290,7 @@ class ModernBertMiceScorer(AbstractModuleScorer):
                 "backend",
                 "aux_loss_weight",
                 "normalize_codebook",
+                "normalize_reconstruction",
             ]:
                 hf_attr = f"doc_sae_{sae_attr}"
                 if hasattr(mice_config, hf_attr):
@@ -1377,6 +1381,9 @@ class ModernBertMiceScorer(AbstractModuleScorer):
                 doc_sae_normalize_codebook=self.sae_config.normalize_codebook
                 if self.sae_config
                 else True,
+                doc_sae_normalize_reconstruction=self.sae_config.normalize_reconstruction
+                if self.sae_config
+                else False,
                 doc_norm_mode=self.doc_norm_mode,
                 use_cross_attn=self.use_cross_attn,
                 head_type=self.head_type,

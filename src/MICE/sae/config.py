@@ -223,6 +223,9 @@ class SaeConfig:
     train: GridSearch[bool] = True
     """Whether to train the SAE before fine-tuning or evaluation."""
 
+    normalize_reconstruction: GridSearch[bool] = False
+    """Whether to L2-normalize document representations after SAE reconstruction."""
+
     recipe: SAERecipeConfig = attr.Factory(SAERecipeConfig)
     """Hyperparameters for SAE pretraining (LightOn SlideOn defaults)."""
 
@@ -235,6 +238,7 @@ class SaeConfig:
             features=self.features,
             k=self.k,
             backend=self.backend,
+            normalize_reconstruction=self.normalize_reconstruction,
         )
 
 

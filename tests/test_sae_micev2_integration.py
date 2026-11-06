@@ -22,13 +22,19 @@ from MICE.sae.tasks import SAETokenCache, TrainSAE
 
 def test_sae_config_build_sae_config():
     """Verify that unified SaeConfig produces a valid ModernBertSaeConfig."""
-    cfg = SaeConfig(features=16384, k=16, backend="native")
+    cfg = SaeConfig(features=16384, k=16, backend="native", normalize_reconstruction=True)
     model_sae = cfg.build_sae_config()
 
     assert isinstance(model_sae, ModernBertSaeConfig)
     assert model_sae.features == 16384
     assert model_sae.k == 16
     assert model_sae.backend == "native"
+    assert model_sae.normalize_reconstruction is True
+
+    # Default should be False
+    cfg_default = SaeConfig()
+    model_sae_default = cfg_default.build_sae_config()
+    assert model_sae_default.normalize_reconstruction is False
 
 
 def test_sae_recipe_config_to_task_config():

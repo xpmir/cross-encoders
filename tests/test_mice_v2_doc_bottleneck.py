@@ -382,6 +382,80 @@ def test_bottleneck_common_interface():
     decoded_from_unpacked = sae_bot.decode(sae_bot.unpack(packed_sae))
     assert torch.allclose(decoded_sae, decoded_from_unpacked, atol=1e-6)
 
+    # Test normalize_reconstruction flag in SparseTopKSAEDocumentBottleneck
+    sae_bot_norm = SparseTopKSAEDocumentBottleneck(
+        in_features=D,
+        num_features=64,
+        k=8,
+        out_features=D,
+        normalize_reconstruction=True,
+    )
+    decoded_norm = sae_bot_norm.decode((topk_indices, topk_acts))
+    norms = decoded_norm.norm(dim=-1)
+    assert torch.allclose(norms, torch.ones_like(norms), atol=1e-5)
+
+
+def test_sparse_sae_bottleneck_l2_normalization_and_end_to_end(tmp_path):
+    """Verify that normalize_reconstruction projects outputs onto unit sphere, gradients propagate, and HF serialization works."""
+    from MICE.modeling.mice_v2.modernbert_hf import (
+        ModernBertMiceConfig,
+        ModernBertMiceForSequenceClassification,
+        SparseTopKSAEDocumentBottleneck,
+    )
+
+    B, L, D, M, K = 2, 8, 32, 64, 4
+    x = torch.randn(B, L, D)
+
+    # 1. Bottleneck decode normalization & gradient flow
+    bot = SparseTopKSAEDocumentBottleneck(
+        in_features=D,
+        num_features=M,
+        k=K,
+        out_features=D,
+        normalize_reconstruction=True,
+    )
+    idx, acts = bot.encode(x)
+    acts.retain_grad()
+    decoded = bot.decode((idx, acts))
+    assert decoded.shape == (B, L, D)
+
+    norms = decoded.norm(dim=-1)
+    assert torch.allclose(norms, torch.ones_like(norms), atol=1e-5)
+
+    loss = decoded.sum()
+    loss.backward()
+    assert acts.grad is not None
+    assert torch.isfinite(acts.grad).all()
+
+    # 2. ModernBertMiceConfig & end-to-end forward
+    cfg = ModernBertMiceConfig(
+        hidden_size=D,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        intermediate_size=64,
+        n_contextualization_layers=1,
+        doc_sae_features=M,
+        doc_sae_k=K,
+        doc_sae_normalize_reconstruction=True,
+    )
+    assert cfg.doc_sae_normalize_reconstruction is True
+
+    model = ModernBertMiceForSequenceClassification(cfg)
+    assert model.bottleneck.normalize_reconstruction is True
+
+    doc_ids = torch.randint(0, 100, (B, L))
+    query_ids = torch.randint(0, 100, (B, 4))
+    out = model(query_ids=query_ids, doc_ids=doc_ids)
+    assert out.logits.shape == (B, 1)
+
+    # 3. Checkpoint save & reload serialization
+    model_dir = tmp_path / "mice_sae_norm_model"
+    model.save_pretrained(model_dir)
+
+    reloaded = ModernBertMiceForSequenceClassification.from_pretrained(model_dir)
+    assert reloaded.config.doc_sae_normalize_reconstruction is True
+    assert reloaded.bottleneck.normalize_reconstruction is True
+
 
 def test_doc_bottleneck_slideon_detection():
     """Verify is_slideon_checkpoint detects HF repo ID and local safetensors with SAE keys."""

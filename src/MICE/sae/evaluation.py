@@ -343,6 +343,7 @@ def load_mice_model_with_sae(
         logger.info(
             f"Attaching SparseTopKSAEDocumentBottleneck (features={features}, d_model={d_model}, k={default_k})..."
         )
+        norm_recon = getattr(model.config, "doc_sae_normalize_reconstruction", False)
         model.bottleneck = SparseTopKSAEDocumentBottleneck(
             in_features=d_model,
             num_features=features,
@@ -350,9 +351,11 @@ def load_mice_model_with_sae(
             out_features=d_model,
             use_pre_bias=True,
             backend="native",
+            normalize_reconstruction=norm_recon,
         )
         model.config.doc_sae_features = features
         model.config.doc_sae_k = default_k
+        model.config.doc_sae_normalize_reconstruction = norm_recon
         model.config.bottleneck_type = "sae"
 
     # Graft trained SAE weights

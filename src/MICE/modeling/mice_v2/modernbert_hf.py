@@ -966,10 +966,12 @@ class SparseTopKSAEDocumentBottleneck(BaseDocumentBottleneck):
         use_pre_bias: bool = True,
         backend: str = "native",
         dtype: torch.dtype = torch.float32,
+        normalize_reconstruction: bool = False,
     ):
         super().__init__()
         self.num_features = num_features
         self.k = k
+        self.normalize_reconstruction = normalize_reconstruction
         self.compress = TopKSAEEncoder(
             d_in=in_features,
             num_features=num_features,
@@ -1013,7 +1015,10 @@ class SparseTopKSAEDocumentBottleneck(BaseDocumentBottleneck):
             top_indices, top_mags = compressed
         else:
             top_indices, top_mags = self.unpack(compressed)
-        return self.decompress(top_indices, top_mags)
+        h = self.decompress(top_indices, top_mags)
+        if self.normalize_reconstruction:
+            h = torch.nn.functional.normalize(h, p=2, dim=-1, eps=1e-12)
+        return h
 
     def pack(
         self, compressed: Union[Tuple[torch.Tensor, torch.Tensor], torch.Tensor]
@@ -1064,6 +1069,7 @@ class ModernBertMiceConfig(ModernBertConfig):
         doc_sae_backend: str = "native",
         doc_sae_aux_loss_weight: float = 0.0,
         doc_sae_normalize_codebook: bool = True,
+        doc_sae_normalize_reconstruction: bool = False,
         doc_norm_mode: str = "mean_l2",
         use_cross_attn: bool = True,
         head_type: str = "linear",
@@ -1124,6 +1130,7 @@ class ModernBertMiceConfig(ModernBertConfig):
             self.doc_bottleneck_dim = doc_bottleneck_dim
             self.doc_sae_features = None
             self.doc_sae_k = None
+            self.doc_sae_normalize_reconstruction = False
             self._bottleneck_type = "dense"
         elif doc_sae_features is not None:
             assert doc_sae_features > 0, (
@@ -1142,11 +1149,13 @@ class ModernBertMiceConfig(ModernBertConfig):
             self.doc_sae_backend = doc_sae_backend
             self.doc_sae_aux_loss_weight = doc_sae_aux_loss_weight
             self.doc_sae_normalize_codebook = doc_sae_normalize_codebook
+            self.doc_sae_normalize_reconstruction = doc_sae_normalize_reconstruction
             self._bottleneck_type = "sae"
         else:
             self.doc_bottleneck_dim = None
             self.doc_sae_features = None
             self.doc_sae_k = None
+            self.doc_sae_normalize_reconstruction = False
             self._bottleneck_type = None
 
         assert doc_norm_mode in ("mean_l2", "l2"), (
@@ -1800,6 +1809,9 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
                 out_features=top_config.hidden_size,
                 use_pre_bias=getattr(self.config, "doc_sae_use_pre_bias", True),
                 backend=getattr(self.config, "doc_sae_backend", "native"),
+                normalize_reconstruction=getattr(
+                    self.config, "doc_sae_normalize_reconstruction", False
+                ),
             )
         else:
             self.bottleneck = None
