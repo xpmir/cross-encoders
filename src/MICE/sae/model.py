@@ -14,16 +14,6 @@ import torch.nn.functional as F
 logger = logging.getLogger("mice.sae.model")
 
 
-def default_hierarchical_cutoffs(k: int, binary: bool = False) -> List[int]:
-    """Return default power-of-two cutoffs.
-
-    For binary SAEs (which operate at smaller k e.g. 1..16), powers of 2 start at 1.
-    For standard SAEs, powers of 2 start at 4 up to k.
-    """
-    candidates = [1, 2, 4, 8, 16, 32, 64, 128] if binary else [4, 8, 16, 32, 64, 128]
-    return sorted(set([c for c in candidates if c <= k] + [k]))
-
-
 class TopKSAE(nn.Module):
     """Top-k Sparse Autoencoder with unit-sphere manifold projection and AuxK loss.
 
@@ -422,6 +412,8 @@ class BinaryTopKSAE(nn.Module):
             aux_logits, aux_indices = dead_logits.topk(dead_count, dim=-1)
 
             aux_g_soft = torch.sigmoid(aux_logits)
+
+            # STE Trick: backprop sigmoid gradients even if output exact ones.
             aux_g = 1.0 - aux_g_soft.detach() + aux_g_soft
 
             # Chunking in blocks of 32 bounds memory without changing summation

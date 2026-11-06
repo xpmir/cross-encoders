@@ -12,10 +12,10 @@ from MICE.modeling.mice_v2.modernbert_xpm import SaeConfig as ModernBertSaeConfi
 def default_hierarchical_cutoffs(k: int, binary: bool = False) -> List[int]:
     """Return default power-of-two cutoffs.
 
-    For binary SAEs (which operate at smaller k e.g. 1..16), powers of 2 start at 1.
+    For binary SAEs (which operate at smaller k e.g. 2..16), powers of 2 start at 2.
     For standard SAEs, powers of 2 start at 4 up to k.
     """
-    candidates = [1, 2, 4, 8, 16, 32, 64, 128] if binary else [4, 8, 16, 32, 64, 128]
+    candidates = [2, 4, 8, 16, 32, 64, 128] if binary else [4, 8, 16, 32, 64, 128]
     return sorted(set([c for c in candidates if c <= k] + [k]))
 
 

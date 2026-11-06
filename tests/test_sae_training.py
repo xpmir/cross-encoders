@@ -1409,7 +1409,7 @@ def test_binary_topk_sae_hierarchical_forward_and_gradients():
         d_model=D,
         features=M,
         k=K,
-        hierarchical_cutoffs=[1, 2, 4, 8],
+        hierarchical_cutoffs=[2, 4, 8],
         hierarchical_mode="mean",
         seed=42,
     )
@@ -1485,7 +1485,7 @@ def test_train_sae_binary_hierarchical_execution(tmp_path):
         val_batch_size=50,
         val_strategy="tail",
         hierarchical=True,
-        hierarchical_cutoffs=[1, 2, 4],
+        hierarchical_cutoffs=[2, 4],
         hierarchical_mode="mean",
     )
 

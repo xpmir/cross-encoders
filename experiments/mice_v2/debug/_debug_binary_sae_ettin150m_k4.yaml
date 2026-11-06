@@ -43,13 +43,13 @@ evaluation:
 
 grid_search:
     config_dicts:
-     # 1. Matryoshka hierarchical loss (mean aggregation, cutoffs [1, 2, 4])
-     - {recipe.epochs: 25, recipe.hierarchical: true , recipe.hierarchical_cutoffs: [1, 2, 4], recipe.hierarchical_mode: "mean", recipe.tau_init: 3.0, recipe.tau_max: 5.0, recipe.k_schedule: "0.0:16, 0.20:8, 0.50:4", recipe.sae.k: 4}
+     # 1. Matryoshka hierarchical loss (mean aggregation, cutoffs [2, 4])
+     - {recipe.epochs: 25, recipe.hierarchical: true , recipe.hierarchical_cutoffs: [2, 4], recipe.hierarchical_mode: "mean", recipe.tau_init: 3.0, recipe.tau_max: 5.0, recipe.k_schedule: "0.0:16, 0.20:8, 0.50:4", recipe.sae.k: 4}
      # 2. Matryoshka hierarchical loss (sum aggregation, more weight on coarse prefixes)
-     - {recipe.epochs: 25, recipe.hierarchical: true , recipe.hierarchical_cutoffs: [1, 2, 4], recipe.hierarchical_mode: "sum" , recipe.tau_init: 3.0, recipe.tau_max: 5.0, recipe.k_schedule: "0.0:16, 0.20:8, 0.50:4", recipe.sae.k: 4}
+     - {recipe.epochs: 25, recipe.hierarchical: true , recipe.hierarchical_cutoffs: [2, 4], recipe.hierarchical_mode: "sum" , recipe.tau_init: 3.0, recipe.tau_max: 5.0, recipe.k_schedule: "0.0:16, 0.20:8, 0.50:4", recipe.sae.k: 4}
      # 3. Standard baseline (hierarchical disabled) with extended 25 epochs
      - {recipe.epochs: 25, recipe.hierarchical: false, recipe.hierarchical_cutoffs: null     , recipe.hierarchical_mode: "mean", recipe.tau_init: 3.0, recipe.tau_max: 5.0, recipe.k_schedule: "0.0:16, 0.20:8, 0.50:4", recipe.sae.k: 4}
      # 4. Matryoshka with lower tau (1.5..3.0) for linear STE gradients
-     - {recipe.epochs: 25, recipe.hierarchical: true , recipe.hierarchical_cutoffs: [1, 2, 4], recipe.hierarchical_mode: "mean", recipe.tau_init: 1.5, recipe.tau_max: 3.0, recipe.k_schedule: "0.0:16, 0.20:8, 0.50:4", recipe.sae.k: 4}
-     # 5. Matryoshka with cutoffs [1, 2, 4, 8] and sae.k=8 (no aggressive truncation)
-     - {recipe.epochs: 25, recipe.hierarchical: true , recipe.hierarchical_cutoffs: [1, 2, 4, 8], recipe.hierarchical_mode: "mean", recipe.tau_init: 3.0, recipe.tau_max: 5.0, recipe.k_schedule: "0.0:16, 0.30:8", recipe.sae.k: 8}
+     - {recipe.epochs: 25, recipe.hierarchical: true , recipe.hierarchical_cutoffs: [2, 4], recipe.hierarchical_mode: "mean", recipe.tau_init: 1.5, recipe.tau_max: 3.0, recipe.k_schedule: "0.0:16, 0.20:8, 0.50:4", recipe.sae.k: 4}
+     # 5. Matryoshka with cutoffs [2, 4, 8] and sae.k=8 (no aggressive truncation)
+     - {recipe.epochs: 25, recipe.hierarchical: true , recipe.hierarchical_cutoffs: [2, 4, 8], recipe.hierarchical_mode: "mean", recipe.tau_init: 3.0, recipe.tau_max: 5.0, recipe.k_schedule: "0.0:16, 0.30:8", recipe.sae.k: 8}
