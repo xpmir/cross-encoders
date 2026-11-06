@@ -43,13 +43,13 @@ evaluation:
 
 grid_search:
     config_dicts:
-     # 1. Matryoshka hierarchical loss (mean aggregation, cutoffs [2, 4])
-     - {recipe.epochs: 25, recipe.hierarchical: true , recipe.hierarchical_cutoffs: [2, 4], recipe.hierarchical_mode: "mean", recipe.tau_init: 3.0, recipe.tau_max: 5.0, recipe.k_schedule: "0.0:16, 0.20:8, 0.50:4", recipe.sae.k: 4}
-     # 2. Matryoshka hierarchical loss (sum aggregation, more weight on coarse prefixes)
-     - {recipe.epochs: 25, recipe.hierarchical: true , recipe.hierarchical_cutoffs: [2, 4], recipe.hierarchical_mode: "sum" , recipe.tau_init: 3.0, recipe.tau_max: 5.0, recipe.k_schedule: "0.0:16, 0.20:8, 0.50:4", recipe.sae.k: 4}
-     # 3. Standard baseline (hierarchical disabled) with extended 25 epochs
-     - {recipe.epochs: 25, recipe.hierarchical: false, recipe.hierarchical_cutoffs: null     , recipe.hierarchical_mode: "mean", recipe.tau_init: 3.0, recipe.tau_max: 5.0, recipe.k_schedule: "0.0:16, 0.20:8, 0.50:4", recipe.sae.k: 4}
-     # 4. Matryoshka with lower tau (1.5..3.0) for linear STE gradients
-     - {recipe.epochs: 25, recipe.hierarchical: true , recipe.hierarchical_cutoffs: [2, 4], recipe.hierarchical_mode: "mean", recipe.tau_init: 1.5, recipe.tau_max: 3.0, recipe.k_schedule: "0.0:16, 0.20:8, 0.50:4", recipe.sae.k: 4}
-     # 5. Matryoshka with cutoffs [2, 4, 8] and sae.k=8 (no aggressive truncation)
-     - {recipe.epochs: 25, recipe.hierarchical: true , recipe.hierarchical_cutoffs: [2, 4, 8], recipe.hierarchical_mode: "mean", recipe.tau_init: 3.0, recipe.tau_max: 5.0, recipe.k_schedule: "0.0:16, 0.30:8", recipe.sae.k: 8}
+     # 1. Best baseline (R3-3, 0.915 CosSim): focus 100% loss at k=4, spend 60% of steps at k=4
+     - {recipe.lr: 9.0e-4, recipe.epochs: 30, recipe.hierarchical: false, recipe.tau_init: 3.0, recipe.tau_max: 5.0, recipe.k_schedule: "0.0:16, 0.15:8, 0.40:4", recipe.aux_coef: 0.1, recipe.scale_coef: 0.001}
+     # 2. Faster schedule to k=4: start at k=8 to give maximum epochs (75%) settling at k=4
+     - {recipe.lr: 9.0e-4, recipe.epochs: 30, recipe.hierarchical: false, recipe.tau_init: 3.0, recipe.tau_max: 5.0, recipe.k_schedule: "0.0:8, 0.25:4",          recipe.aux_coef: 0.1, recipe.scale_coef: 0.001}
+     # 3. Higher learning rate (1.2e-3) with cosine decay to accelerate unconstrained W_dec norm growth
+     - {recipe.lr: 1.2e-3, recipe.epochs: 30, recipe.hierarchical: false, recipe.tau_init: 3.0, recipe.tau_max: 5.0, recipe.k_schedule: "0.0:16, 0.15:8, 0.40:4", recipe.aux_coef: 0.1, recipe.scale_coef: 0.001}
+     # 4. Weaker mean-norm regularization (scale_coef=1e-4) to allow sharper anchor vs modifier norm divergence
+     - {recipe.lr: 9.0e-4, recipe.epochs: 30, recipe.hierarchical: false, recipe.tau_init: 3.0, recipe.tau_max: 5.0, recipe.k_schedule: "0.0:16, 0.15:8, 0.40:4", recipe.aux_coef: 0.1, recipe.scale_coef: 0.0001}
+     # 5. Mild aux_coef (0.05) to minimize interference with k=4 reconstruction
+     - {recipe.lr: 9.0e-4, recipe.epochs: 30, recipe.hierarchical: false, recipe.tau_init: 3.0, recipe.tau_max: 5.0, recipe.k_schedule: "0.0:16, 0.15:8, 0.40:4", recipe.aux_coef: 0.05, recipe.scale_coef: 0.001}
