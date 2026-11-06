@@ -13,8 +13,22 @@ from typing import Dict, List, Optional, Tuple, Union
 import torch
 import torch.nn as nn
 from datamaestro_ir.data.base import IDTextRecord
-from experimaestro import Config, Constant, LightweightTask, Param, deprecate, field
+from experimaestro import (
+    Config,
+    Constant,
+    LightweightTask,
+    Meta,
+    Param,
+    deprecate,
+    field,
+)
 from transformers import AutoConfig, AutoModelForSequenceClassification
+from xpm_torch.learner import (
+    Learner,
+    LearnerListener,
+    LearnerListenerStatus,
+    TrainState,
+)
 from xpm_torch.module import ModuleLoader, ReadmeSection, SimpleModuleLoader
 from xpm_torch.trainers import TrainerContext
 from xpm_torch.utils import to_device
@@ -92,6 +106,7 @@ __all__ = [
     "InitMiceWithSAE",
     "EvalSparsityAccumulator",
     "InitEvalSparsityHook",
+    "ValidationSparsityListener",
     "ModernBertMiceScorer",
     "MiceV2DocumentEncoder",
     "MiceV2QueryEncoder",
@@ -335,6 +350,7 @@ class InitMiceFromSlideOn(LightweightTask):
     freeze_bottom_layers: Param[bool] = field(default=False, ignore_default=True)
     freeze_top_layers: Param[bool] = field(default=False, ignore_default=True)
     freeze_sae: Param[bool] = field(default=False, ignore_default=True)
+    freeze_utility: Param[bool] = field(default=False, ignore_default=True)
 
     def execute(self):
         from huggingface_hub import hf_hub_download
@@ -500,6 +516,8 @@ class InitMiceFromSlideOn(LightweightTask):
             scorer.freeze_bottom_layers()
         if self.freeze_top_layers:
             scorer.freeze_top_layers()
+        if self.freeze_utility:
+            scorer.freeze_utility()
         if self.freeze_sae and model.bottleneck is not None:
             for p in model.bottleneck.parameters():
                 p.requires_grad = False
@@ -516,6 +534,7 @@ class InitMiceWithSAE(LightweightTask):
     freeze_bottom_layers: Param[bool] = field(default=True, ignore_default=True)
     freeze_sae: Param[bool] = field(default=True, ignore_default=True)
     freeze_top_layers: Param[bool] = field(default=False, ignore_default=True)
+    freeze_utility: Param[bool] = field(default=False, ignore_default=True)
 
     def execute(self) -> None:
         import safetensors.torch
@@ -619,13 +638,16 @@ class InitMiceWithSAE(LightweightTask):
             scorer.freeze_bottom_layers()
         if self.freeze_top_layers:
             scorer.freeze_top_layers()
+        if self.freeze_utility:
+            scorer.freeze_utility()
         if self.freeze_sae and model.bottleneck is not None:
             for p in model.bottleneck.parameters():
                 p.requires_grad = False
 
         logger.info(
             f"[InitMiceWithSAE] Completed initialization: freeze_bottom={self.freeze_bottom_layers}, "
-            f"freeze_sae={self.freeze_sae}, freeze_top={self.freeze_top_layers}"
+            f"freeze_sae={self.freeze_sae}, freeze_top={self.freeze_top_layers}, "
+            f"freeze_utility={self.freeze_utility}"
         )
 
 
@@ -863,7 +885,7 @@ class EvalSparsityAccumulator:
             return
 
         n_tokens = valid_u.numel()
-        n_pruned = int((valid_u < self.threshold).sum().item())
+        n_pruned = int((valid_u <= self.threshold).sum().item())
         sum_u = float(valid_u.sum().item())
 
         self.total_tokens += n_tokens
@@ -1058,6 +1080,71 @@ class InitEvalSparsityHook(LightweightTask):
         logger.info(
             "[InitEvalSparsityHook] Lifecycle Step: Registered _atexit_flush handler"
         )
+
+
+class ValidationSparsityListener(LearnerListener):
+    """Monitors token sparsity and mean utility across all validations during training,
+    using EvalSparsityAccumulator on ModernBertMiceScorer.
+    """
+
+    id: Meta[str] = field(default="validation_sparsity", overrides=True)
+    threshold: Param[Optional[float]] = field(default=None, ignore_default=True)
+    validation_interval: Param[int] = field(default=1, ignore_default=True)
+
+    def initialize(self, learner: "Learner", context: TrainerContext):
+        super().initialize(learner, context)
+        model = getattr(learner, "model", None)
+        scorer = getattr(model, "module", model) if model is not None else None
+        if scorer is not None:
+            effective_threshold = self.threshold
+            if effective_threshold is None:
+                effective_threshold = getattr(scorer, "hard_prune_threshold", 0.5)
+                if hasattr(scorer, "hf_model") and hasattr(scorer.hf_model, "config"):
+                    effective_threshold = getattr(
+                        scorer.hf_model.config,
+                        "hard_prune_threshold",
+                        effective_threshold,
+                    )
+            scorer.eval_sparsity_tracker = EvalSparsityAccumulator(
+                threshold=effective_threshold
+            )
+            scorer.eval_sparsity_tracker.reset()
+
+    def __call__(self, state: TrainState) -> LearnerListenerStatus:
+        if state.epoch % self.validation_interval != 0:
+            return LearnerListenerStatus.NO_DECISION
+
+        model = getattr(self.learner, "model", None)
+        scorer = getattr(model, "module", model) if model is not None else None
+        tracker = getattr(scorer, "eval_sparsity_tracker", None)
+        if tracker is None or tracker.total_tokens == 0:
+            return LearnerListenerStatus.NO_DECISION
+
+        fabric = getattr(self.context, "fabric", None)
+        stats, _ = tracker.compute(fabric=fabric)
+
+        if self.context.is_global_zero():
+            metrics_logger = getattr(self.context, "metrics_logger", None)
+            step = getattr(state, "step", None)
+            if step is None or callable(step):
+                step = getattr(getattr(self.context, "state", None), "step", 0)
+            if metrics_logger is not None:
+                metrics_logger.log_scalar(
+                    "validation/sparsity", stats["sparsity"], step
+                )
+                metrics_logger.log_scalar(
+                    "validation/mean_utility", stats["mean_utility"], step
+                )
+                metrics_logger.flush()
+
+            logger.info(
+                f"[Validation Sparsity] Epoch {state.epoch} (step {step}): "
+                f"sparsity={stats['sparsity']:.2%}, mean_utility={stats['mean_utility']:.4f} "
+                f"({stats['pruned_tokens']:,}/{stats['total_tokens']:,} tokens pruned at threshold {tracker.threshold})"
+            )
+
+        tracker.reset()
+        return LearnerListenerStatus.NO_DECISION
 
 
 class SaeConfig(Config):
