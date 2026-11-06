@@ -14,7 +14,7 @@ from experimaestro import Config, Meta, Param, PathGenerator, Task, field, tqdm
 from xpm_torch import ModuleLoader
 from xpm_torch.configuration import FabricConfiguration
 
-from MICE.sae.config import SAERecipeTaskConfig
+from MICE.sae.config import SAERecipeTaskConfig, default_hierarchical_cutoffs
 from MICE.sae.data import (
     MICEPretrainedTokenExtractor,
     TokenBatches,
@@ -511,6 +511,15 @@ class TrainSAE(Task):
         k = recipe.sae.k if recipe.sae.k is not None else 32
         is_binary = recipe.sae.binary
 
+        hierarchical_cutoffs = None
+        if recipe.hierarchical:
+            hierarchical_cutoffs = (
+                recipe.hierarchical_cutoffs or default_hierarchical_cutoffs(k)
+            )
+            logger.info(
+                f"[TrainSAE] Hierarchical reconstruction loss enabled with cutoffs={hierarchical_cutoffs} (mode={recipe.hierarchical_mode})"
+            )
+
         if is_binary:
             model = BinaryTopKSAE(
                 d_model=cache.d_model,
@@ -536,6 +545,11 @@ class TrainSAE(Task):
                 balance_weight=recipe.balance_weight,
                 balance_temperature=recipe.balance_temperature,
                 seed=recipe.seed,
+                normalize_reconstruction=recipe.sae.normalize_reconstruction
+                if recipe.sae is not None
+                else False,
+                hierarchical_cutoffs=hierarchical_cutoffs,
+                hierarchical_mode=recipe.hierarchical_mode,
             ).to(device)
 
         # 1. Initialize dictionary atoms from sampled training tokens
@@ -718,6 +732,8 @@ class TrainSAE(Task):
                         cum_recon = terms.cumsum(dim=1) + b_dec_term
                         if is_binary:
                             cum_recon = F.normalize(cum_recon, p=2, dim=-1, eps=1e-8)
+                        elif getattr(model, "normalize_reconstruction", False):
+                            cum_recon = F.normalize(cum_recon, dim=-1, eps=1e-12)
 
                         var_denom = variance.clamp_min(1e-12)
                         cutoffs = sorted(
@@ -727,10 +743,17 @@ class TrainSAE(Task):
                             )
                         )
                         truncated_fvu = {}
+                        truncated_mse = {}
                         for c in cutoffs:
                             recon_c = cum_recon[:, c - 1]
-                            res_sq = (recon_c.float() - x.float()).square().sum()
+                            diff_sq = (recon_c.float() - x.float()).square()
+                            res_sq = diff_sq.sum()
                             truncated_fvu[f"fvu_k{c}"] = float(res_sq / var_denom)
+                            hier_cutoffs = getattr(model, "hierarchical_cutoffs", None)
+                            if hier_cutoffs and c in hier_cutoffs:
+                                truncated_mse[f"mse_k{c}"] = float(
+                                    diff_sq.mean().item()
+                                )
 
                         metrics = {
                             "step": step + 1,
@@ -746,6 +769,7 @@ class TrainSAE(Task):
                             "k95": k95,
                             "effective_dims": effective_dims,
                             **truncated_fvu,
+                            **truncated_mse,
                             "lr": current_lr,
                         }
 
@@ -826,6 +850,8 @@ class TrainSAE(Task):
                             writer.add_scalar(
                                 "loss/balance", metrics["balance"], step + 1
                             )
+                            for c_key, mse_c in truncated_mse.items():
+                                writer.add_scalar(f"loss/{c_key}", mse_c, step + 1)
                         writer.add_scalar("sae/fvu", metrics["fvu"], step + 1)
                         writer.add_scalar(
                             "sae/dead_latents_pct",

@@ -11,7 +11,7 @@ load_from_experiment:
     id: train_micev2_ettin150m_l0
 pre_experiment: pre_experiment
 
-encode_batch_size: 32
+encode_batch_size: 128
 requirements:
     preprocessing: duration=2h & cpu(cores=8, mem=24G) & cuda(mem=40G) * 1
     learning: duration=2h & cpu(cores=8, mem=20G) & cuda(mem=40G) * 1
@@ -45,7 +45,17 @@ evaluation:
 
 grid_search:
     config_dicts:
-    - {recipe.sae.k: 32}
-    - {recipe.sae.k: 16}
-    - {recipe.sae.k: 8}
-    - {recipe.sae.k: 4}
+    - {recipe.sae.k: 32 , recipe.lr: 3.0e-4, recipe.sae.normalize_reconstruction: false, recipe.hierarchical: false}
+    - {recipe.sae.k: 16 , recipe.lr: 3.0e-4, recipe.sae.normalize_reconstruction: false, recipe.hierarchical: false}
+    - {recipe.sae.k: 8  , recipe.lr: 3.0e-4, recipe.sae.normalize_reconstruction: false, recipe.hierarchical: false}
+    - {recipe.sae.k: 4  , recipe.lr: 3.0e-4, recipe.sae.normalize_reconstruction: false, recipe.hierarchical: false}
+
+    - {recipe.sae.k: 16 , recipe.lr: 6.0e-4, recipe.sae.normalize_reconstruction: false, recipe.hierarchical: false}
+    - {recipe.sae.k: 8  , recipe.lr: 6.0e-4, recipe.sae.normalize_reconstruction: false, recipe.hierarchical: false}
+
+    - {recipe.sae.k: 16 , recipe.lr: 9.0e-4, recipe.sae.normalize_reconstruction: false, recipe.hierarchical: false}
+    - {recipe.sae.k: 16 , recipe.lr: 9.0e-4, recipe.sae.normalize_reconstruction: true,  recipe.hierarchical: false}
+    - {recipe.sae.k: 8  , recipe.lr: 9.0e-4, recipe.sae.normalize_reconstruction: true,  recipe.hierarchical: false}
+
+    - {recipe.sae.k: 16 , recipe.lr: 9.0e-4, recipe.sae.normalize_reconstruction: false, recipe.hierarchical: true}
+    - {recipe.sae.k: 16 , recipe.lr: 9.0e-4, recipe.sae.normalize_reconstruction: true,  recipe.hierarchical: true}

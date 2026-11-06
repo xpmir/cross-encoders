@@ -54,6 +54,7 @@ from MICE.modeling.mice_v2.modernbert_xpm import (
     InitEvalSparsityHook,
     InitMiceFromSlideOn,
     InitMiceWithSAE,
+    ValidationSparsityListener,
     is_slideon_checkpoint,
 )
 from MICE.sae.config import SaeConfig
@@ -133,6 +134,9 @@ class MiceV2_FineTuning(CE_FineTuning):
 
     freeze_top_layers: GridSearch[bool] = False
     """Whether to freeze top interaction layers, adapter, rotary embeddings, and classification head (leaving bottleneck parameters trainable)"""
+
+    freeze_utility: GridSearch[bool] = False
+    """Whether to freeze utility predictor parameters during training (useful when fine-tuning bottlenecks or interaction layers from a pretrained sparse checkpoint). In Phase 2 training, the utility predictor is always frozen."""
 
     eval_phase_1: GridSearch[bool] = False
     """Whether to also evaluate the Phase 1 model (soft gating without hard pruning) when phase2_training is enabled."""
@@ -321,6 +325,8 @@ def build_mice_v2(
 
     scorer, init_tasks = mice_v2_scorer(**kwargs)
 
+    freeze_utility = phase_2 or getattr(cfg, "freeze_utility", False)
+
     effective_sae_source = sae_source if sae_source is not None else cfg.sae_source
     if is_slideon_source is not None:
         init_tasks = [
@@ -330,6 +336,7 @@ def build_mice_v2(
                 freeze_bottom_layers=freeze_bottom,
                 freeze_top_layers=cfg.freeze_top_layers,
                 freeze_sae=cfg.freeze_sae,
+                freeze_utility=freeze_utility,
             )
         ]
     elif effective_sae_source is not None:
@@ -346,15 +353,26 @@ def build_mice_v2(
                 freeze_bottom_layers=freeze_bottom,
                 freeze_sae=cfg.freeze_sae,
                 freeze_top_layers=cfg.freeze_top_layers,
+                freeze_utility=freeze_utility,
             )
         ]
     elif checkpoint_loader is not None:
+        if (
+            not freeze_utility
+            and getattr(cfg, "lambda_reg", 0.0) == 0.0
+            and getattr(cfg, "utility_pred", False)
+        ):
+            logging.warning(
+                "[MICE Checkpoint] Loading pretrained model with utility_pred=True, but freeze_utility=False "
+                "and lambda_reg=0.0. The utility predictor will be fine-tuned without sparsity regularization, "
+                "which may cause the model to unlearn token pruning (sparsity -> 0)."
+            )
         init_tasks = [
             InitMICEV2FromCheckpoint.C(
                 scorer=scorer,
                 checkpoint_loader=stop_tags(checkpoint_loader),
                 freeze_bottom_layers=freeze_bottom,
-                freeze_utility=phase_2,
+                freeze_utility=freeze_utility,
                 freeze_top_layers=cfg.freeze_top_layers,
             )
         ]
@@ -410,6 +428,12 @@ def get_name_from_tags(model_tags: dict, cfg: MiceV2_FineTuning) -> str:
     )
     freeze_top_suffix = "-freezetop" if freeze_top else ""
 
+    freeze_utility = model_tags.get(
+        "freeze_utility",
+        getattr(cfg, "freeze_utility", False),
+    )
+    freeze_utility_suffix = "-freezeutility" if freeze_utility else ""
+
     compress_dim = model_tags.get("compress_dim", getattr(cfg, "compress_dim", 1.0))
     compress_suffix = (
         f"-cdim{round(float(compress_dim), 2)}" if float(compress_dim) > 1.0 else ""
@@ -437,7 +461,7 @@ def get_name_from_tags(model_tags: dict, cfg: MiceV2_FineTuning) -> str:
     if len(loss):
         loss = f"-{loss}"
 
-    return f"MiceV2-l{n_ctx_layers}{doc_suffix}{rope_suffix}{doc_ln_suffix}{nobottomln_suffix}{topln_suffix}{hc_suffix}{prune_suffix}{freeze_bottom_suffix}{freeze_top_suffix}{compress_suffix}{dbot_suffix}{sae_suffix}{head_suffix}{ubias_suffix}{attn_suffix}-{base}{loss}"
+    return f"MiceV2-l{n_ctx_layers}{doc_suffix}{rope_suffix}{doc_ln_suffix}{nobottomln_suffix}{topln_suffix}{hc_suffix}{prune_suffix}{freeze_bottom_suffix}{freeze_top_suffix}{freeze_utility_suffix}{compress_suffix}{dbot_suffix}{sae_suffix}{head_suffix}{ubias_suffix}{attn_suffix}-{base}{loss}"
 
 
 def TrainEvaluateMiceV2(
@@ -639,9 +663,13 @@ def TrainEvaluateMiceV2(
             freeze_sae_hook = FreezeParameterHook.C(pattern=r"bottleneck")
             learner_hooks.append(freeze_sae_hook)
 
+        if getattr(cfg, "freeze_utility", False):
+            freeze_utility_hook = FreezeParameterHook.C(pattern=r"utility_predictor")
+            learner_hooks.append(freeze_utility_hook)
+
         # Phase 1 hooks: base hooks + UtilityRegularizer (if soft gating utility prediction is active)
 
-        if cfg.utility_pred and cfg.lambda_reg > 0.0:
+        if cfg.utility_pred:
             histogram_interval = (
                 cfg.learner.validation_interval
                 * cfg.learner.optimization.steps_per_epoch
@@ -752,6 +780,15 @@ def TrainEvaluateMiceV2(
                 learner_total_epochs = cfg.learner.optimization.max_epochs
                 optimizers = cfg.learner.optimization.optimizer
 
+            learner_listeners = list(validations)
+            if cfg.eval_sparsity or cfg.utility_pred:
+                learner_listeners.append(
+                    ValidationSparsityListener.C(
+                        threshold=cfg.hard_prune_threshold,
+                        validation_interval=cfg.learner.validation_interval,
+                    )
+                )
+
             # The learner trains the model
             learner = Learner.C(
                 # Misc settings
@@ -764,7 +801,9 @@ def TrainEvaluateMiceV2(
                 max_epochs=learner_total_epochs,
                 checkpoint_interval=cfg.learner.checkpoint_interval,
                 # The listeners (here, for validation)
-                listeners=stop_tags(validations),  # don't grab tags for validation
+                listeners=stop_tags(
+                    learner_listeners
+                ),  # don't grab tags for validation
                 # The hook used for evaluation
                 hooks=learner_hooks,
                 # fabric settings
@@ -802,6 +841,25 @@ def TrainEvaluateMiceV2(
                     retriever_tag,
                 )
 
+                learner_p2_hooks = list(learner_hooks)
+                if not any(
+                    isinstance(h, FreezeParameterHook)
+                    and getattr(h, "pattern", "") == r"utility_predictor"
+                    for h in learner_p2_hooks
+                ):
+                    learner_p2_hooks.append(
+                        FreezeParameterHook.C(pattern=r"utility_predictor")
+                    )
+
+                learner_p2_listeners = list(validations_p2)
+                if cfg.eval_sparsity or cfg.utility_pred:
+                    learner_p2_listeners.append(
+                        ValidationSparsityListener.C(
+                            threshold=cfg.hard_prune_threshold,
+                            validation_interval=cfg.learner.validation_interval,
+                        )
+                    )
+
                 learner_p2 = Learner.C(
                     random=random,
                     # Build a new trainer for phase 2, as it may have different hooks (e.g., no utility regularizer)
@@ -811,8 +869,8 @@ def TrainEvaluateMiceV2(
                     optimizers=optimizers,
                     max_epochs=cfg.phase2_max_epochs,
                     checkpoint_interval=cfg.learner.checkpoint_interval,
-                    listeners=stop_tags(validations_p2),
-                    hooks=learner_hooks,
+                    listeners=stop_tags(learner_p2_listeners),
+                    hooks=learner_p2_hooks,
                     fabric_config=cfg.learner.fabric.get_config(),
                 ).tag("phase", 2)
 
@@ -824,6 +882,7 @@ def TrainEvaluateMiceV2(
                         outputs.learned_model
                     ),  # use outputs from phase 1 as init for phase 2
                     freeze_bottom_layers=cfg.freeze_bottom_layers_phase2,
+                    freeze_utility=True,
                     freeze_top_layers=cfg.freeze_top_layers,
                 )
 

@@ -38,6 +38,199 @@ def test_topk_sae_forward_and_shapes():
     assert loss >= mse, "Total loss must be at least MSE loss"
 
 
+def test_topk_sae_normalize_reconstruction_and_gradients():
+    """Verify that normalize_reconstruction=True projects recon onto unit sphere and gradients flow."""
+    B, D, M, K = 8, 32, 64, 8
+    model = TopKSAE(
+        d_model=D,
+        features=M,
+        k=K,
+        seed=42,
+        normalize_reconstruction=True,
+    )
+
+    x = F.normalize(torch.randn(B, D), dim=-1)
+    loss, recon, values, indices, mse, aux, balance = model(x)
+
+    # 1. Output vectors must have unit norm
+    norms = recon.norm(dim=-1)
+    assert torch.allclose(norms, torch.ones_like(norms), atol=1e-5)
+
+    # 2. Backward gradients flow to all trainable parameters
+    loss.backward()
+    for name, p in [
+        ("W_enc", model.W_enc),
+        ("W_dec", model.W_dec),
+        ("b_enc", model.b_enc),
+        ("b_dec", model.b_dec),
+    ]:
+        assert p.grad is not None, f"Gradient for {name} must not be None"
+        assert torch.isfinite(p.grad).all(), f"Gradient for {name} must be finite"
+
+    # 3. Step and after_step
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
+    model.project_decoder_gradient()
+    optimizer.step()
+    model.after_step(values, indices)
+
+    dec_norms = model.W_dec.norm(dim=-1)
+    assert torch.allclose(dec_norms, torch.ones_like(dec_norms), atol=1e-5)
+
+
+def test_topk_sae_hierarchical_forward_and_gradients():
+    """Verify hierarchical reconstruction loss forward pass and parameter gradients."""
+    B, D, M, K = 8, 32, 64, 16
+    model = TopKSAE(
+        d_model=D,
+        features=M,
+        k=K,
+        seed=42,
+        hierarchical_cutoffs=[4, 8, 16],
+        hierarchical_mode="mean",
+    )
+    assert model.hierarchical_cutoffs == [4, 8, 16]
+
+    x = torch.randn(B, D)
+    loss, recon, values, indices, mse, aux, balance = model(x)
+
+    assert recon.shape == (B, D)
+    assert values.shape == (B, K)
+    assert indices.shape == (B, K)
+    assert torch.isfinite(loss)
+    assert mse > 0
+
+    loss.backward()
+    for name, p in [
+        ("W_enc", model.W_enc),
+        ("W_dec", model.W_dec),
+        ("b_enc", model.b_enc),
+        ("b_dec", model.b_dec),
+    ]:
+        assert p.grad is not None, f"Gradient for {name} must not be None"
+        assert torch.isfinite(p.grad).all(), f"Gradient for {name} must be finite"
+
+
+def test_topk_sae_hierarchical_loss_parity_with_single_cutoff():
+    """Verify that hierarchical_cutoffs=[K] produces the exact same MSE as standard TopKSAE."""
+    B, D, M, K = 8, 32, 64, 8
+    torch.manual_seed(123)
+    model_std = TopKSAE(d_model=D, features=M, k=K, seed=42)
+
+    torch.manual_seed(123)
+    model_hier = TopKSAE(
+        d_model=D,
+        features=M,
+        k=K,
+        seed=42,
+        hierarchical_cutoffs=[K],
+        hierarchical_mode="mean",
+    )
+
+    x = torch.randn(B, D)
+    loss_std, recon_std, _, _, mse_std, _, _ = model_std(x)
+    loss_hier, recon_hier, _, _, mse_hier, _, _ = model_hier(x)
+
+    assert torch.allclose(recon_std, recon_hier, atol=1e-6)
+    assert torch.allclose(mse_std, mse_hier, atol=1e-6)
+    assert torch.allclose(loss_std, loss_hier, atol=1e-6)
+
+
+def test_topk_sae_hierarchical_rate_distortion_gradient():
+    """Verify that earlier latents participate in more prefix MSE terms than later latents."""
+    B, D, M, K = 4, 16, 32, 8
+    model = TopKSAE(
+        d_model=D,
+        features=M,
+        k=K,
+        seed=42,
+        hierarchical_cutoffs=[2, 4, 8],
+        hierarchical_mode="sum",
+    )
+    x = torch.randn(B, D)
+    centered = x - model.b_dec
+    pre = centered @ model.W_enc + model.b_enc
+    values, indices = pre.topk(model.k, dim=-1)
+    values = values.relu()
+    values.retain_grad()
+
+    terms = values.unsqueeze(-1) * model.W_dec[indices]
+    cum_recon = terms.cumsum(dim=1) + model.b_dec
+    mse_list = [
+        (cum_recon[:, c - 1].float() - x.float()).square().mean()
+        for c in model.hierarchical_cutoffs
+    ]
+    loss = sum(mse_list)
+    loss.backward()
+
+    assert values.grad is not None
+    assert torch.isfinite(values.grad).all()
+    # Compare against only the final cutoff (c=8)
+    values_single = values.detach().clone().requires_grad_(True)
+    terms_single = values_single.unsqueeze(-1) * model.W_dec[indices].detach()
+    recon_single = terms_single.sum(dim=1) + model.b_dec.detach()
+    loss_single = (recon_single.float() - x.float()).square().mean()
+    loss_single.backward()
+
+    # For the last latent (index K-1 = 7), its gradient only comes from c=8, so it equals loss_single's gradient!
+    assert torch.allclose(values.grad[:, -1], values_single.grad[:, -1], atol=1e-6)
+    # For the first latent (index 0), its gradient sums contributions from c=2, c=4, and c=8, so it differs from c=8 alone
+    assert not torch.allclose(values.grad[:, 0], values_single.grad[:, 0], atol=1e-5)
+
+
+def test_sae_recipe_hierarchical_config_derivation():
+    """Verify default power-of-two cutoffs (starting at 4) and grid search expansion for recipe.hierarchical."""
+    import yaml
+    from experimaestro.experiments.grid import generate_grid
+    from experimaestro.utils.config import validate_attrs
+    from MICE.experiments.sae_training import SAETrainingConfig
+    from MICE.sae.config import SAERecipeConfig, SaeConfig
+
+    # 1. Default cutoffs for k=32 -> [4, 8, 16, 32]
+    recipe_32 = SAERecipeConfig(
+        hierarchical=True, sae=SaeConfig(features=1024, k=32)
+    )
+    task_cfg_32 = recipe_32.to_task_config(load_from_experiment="dummy_exp")
+    assert task_cfg_32.hierarchical is True
+    assert list(task_cfg_32.hierarchical_cutoffs) == [4, 8, 16, 32]
+
+    # 2. Default cutoffs for k=16 -> [4, 8, 16]
+    recipe_16 = SAERecipeConfig(
+        hierarchical=True, sae=SaeConfig(features=1024, k=16)
+    )
+    task_cfg_16 = recipe_16.to_task_config(load_from_experiment="dummy_exp")
+    assert list(task_cfg_16.hierarchical_cutoffs) == [4, 8, 16]
+
+    # 3. Default hierarchical=False leaves cutoffs None
+    recipe_std = SAERecipeConfig(
+        hierarchical=False, sae=SaeConfig(features=1024, k=32)
+    )
+    task_cfg_std = recipe_std.to_task_config(load_from_experiment="dummy_exp")
+    assert task_cfg_std.hierarchical is False
+    assert task_cfg_std.hierarchical_cutoffs is None
+
+    # 4. Grid search expansion
+    yaml_data = """
+    id: test_sae_hier_grid
+    load_from_experiment:
+        id: test_model
+    grid_search:
+        config_dicts:
+        - {recipe.sae.k: 32, recipe.hierarchical: false}
+        - {recipe.sae.k: 32, recipe.hierarchical: true}
+    recipe:
+        sae:
+            features: 2048
+            k: 32
+    """
+    raw_dict = yaml.safe_load(yaml_data)
+    cfg = validate_attrs(SAETrainingConfig, raw_dict)
+    all_configs, all_tags = generate_grid(cfg)
+    assert len(all_configs) == 2
+    assert all_configs[0].recipe.hierarchical is False
+    assert all_configs[1].recipe.hierarchical is True
+
+
+
 def test_topk_sae_aux_loss_on_dead_latents():
     """Verify that AuxK loss activates when latents exceed dead_steps threshold."""
     B, D, M, K = 4, 16, 32, 4

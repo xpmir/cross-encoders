@@ -132,7 +132,7 @@ class UtilityRegularizer(TrainingHook):
         doc_hidden: Optional[torch.Tensor] = None,
         hf_model: Optional[nn.Module] = None,
     ):
-        if self.lambda_reg <= 0.0 or utilities is None:
+        if utilities is None:
             return
 
         if (
@@ -192,7 +192,8 @@ class UtilityRegularizer(TrainingHook):
 
             reg_loss = diff**2 if self.l2_reg else diff
 
-        info.add_loss(Loss("utility_reg", reg_loss, self.lambda_reg))
+        if self.lambda_reg > 0.0:
+            info.add_loss(Loss("utility_reg", reg_loss, self.lambda_reg))
 
         nrecords = doc_mask.shape[0] if doc_mask is not None else 1
 
@@ -207,13 +208,14 @@ class UtilityRegularizer(TrainingHook):
         )
 
         if getattr(info, "metrics", None) is not None:
-            info.metrics.add(
-                ScalarMetric(
-                    "utility_reg",
-                    float((self.lambda_reg * reg_loss).item()),
-                    nrecords,
+            if self.lambda_reg > 0.0:
+                info.metrics.add(
+                    ScalarMetric(
+                        "utility_reg",
+                        float((self.lambda_reg * reg_loss).item()),
+                        nrecords,
+                    )
                 )
-            )
             info.metrics.add(
                 ScalarMetric("utility/mean", float(mean_utility.item()), nrecords)
             )
@@ -344,7 +346,7 @@ class GatedValueRegularizer(TrainingHook):
         doc_hidden: torch.Tensor,
         doc_mask: Optional[torch.Tensor] = None,
     ):
-        if self.lambda_reg <= 0.0 or utilities is None or doc_hidden is None:
+        if utilities is None or doc_hidden is None:
             return
 
         target_model = model
@@ -423,7 +425,8 @@ class GatedValueRegularizer(TrainingHook):
 
         reg_loss = diff**2 if self.l2_reg else diff
 
-        info.add_loss(Loss("gated_value_reg", reg_loss, self.lambda_reg))
+        if self.lambda_reg > 0.0:
+            info.add_loss(Loss("gated_value_reg", reg_loss, self.lambda_reg))
 
         nrecords = doc_mask.shape[0] if doc_mask is not None else 1
         update_utility_temperature(
@@ -437,13 +440,14 @@ class GatedValueRegularizer(TrainingHook):
         )
 
         if getattr(info, "metrics", None) is not None:
-            info.metrics.add(
-                ScalarMetric(
-                    "gated_value_reg",
-                    float((self.lambda_reg * reg_loss).item()),
-                    nrecords,
+            if self.lambda_reg > 0.0:
+                info.metrics.add(
+                    ScalarMetric(
+                        "gated_value_reg",
+                        float((self.lambda_reg * reg_loss).item()),
+                        nrecords,
+                    )
                 )
-            )
             info.metrics.add(
                 ScalarMetric("value_norm/mean", float(mean_v_norm.item()), nrecords)
             )

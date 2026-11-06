@@ -106,6 +106,12 @@ def test_eval_mice_sae_pipeline(dummy_sae_checkpoint: Path, dummy_corpus_file: P
         assert "k90" in res
         assert "k95" in res
         assert "active_features" in res
+        assert "activation_distribution" in res
+        dist = res["activation_distribution"]
+        assert "max_magnitude" in dist and dist["max_magnitude"] >= 0.0
+        assert "gini_coefficient" in dist and 0.0 <= dist["gini_coefficient"] <= 1.0
+        assert "rank_decay" in dist and len(dist["rank_decay"]) == k
+        assert "sorted_curve_sampled" in dist and len(dist["sorted_curve_sampled"]) > 0
         assert res["mse"] >= 0.0
         assert res["total_tokens"] > 0
 
@@ -181,6 +187,7 @@ def test_evaluate_sae_reconstruction_task_execution(
     assert (out_dir / "reconstruction_mse_vs_k.png").is_file()
     assert (out_dir / "cosine_similarity_vs_k.png").is_file()
     assert (out_dir / "combined_reconstruction_comparison.png").is_file()
+    assert (out_dir / "activation_magnitude_distribution.png").is_file()
 
     # 2. Results were copied to results_dir (xp.resultspath)
     assert (results_dir / "results.json").is_file()
@@ -188,6 +195,11 @@ def test_evaluate_sae_reconstruction_task_execution(
     assert (results_dir / "reconstruction_mse_vs_k.png").is_file()
     assert (results_dir / "cosine_similarity_vs_k.png").is_file()
     assert (results_dir / "combined_reconstruction_comparison.png").is_file()
+    assert (results_dir / "activation_magnitude_distribution.png").is_file()
+
+    # 3. Verify markdown content
+    md_content = (out_dir / "results.md").read_text()
+    assert "Feature Activation Magnitude Distribution" in md_content
 
     # 3. TensorBoard event files exist
     assert any(logpath.glob("events.out.tfevents.*"))
@@ -203,6 +215,23 @@ def test_aggregate_grid_evaluation_results(tmp_path: Path):
     # Create two mock completed EvaluateSAEReconstruction tasks with results.json
     task1_dir = tmp_path / "task1"
     task1_dir.mkdir()
+    mock_dist = {
+        "max_magnitude": 1.25,
+        "median_active_magnitude": 0.45,
+        "gini_coefficient": 0.82,
+        "top_1pct_mass": 0.25,
+        "top_5pct_mass": 0.55,
+        "top_10pct_mass": 0.72,
+        "active_features_count": 350,
+        "dead_features_count": 162,
+        "total_features": 512,
+        "rank_decay": [1.2, 0.9, 0.7, 0.5, 0.4, 0.3, 0.2, 0.1],
+        "sorted_curve_sampled": [
+            {"rank": 1, "magnitude": 1.25},
+            {"rank": 10, "magnitude": 0.5},
+            {"rank": 100, "magnitude": 0.1},
+        ],
+    }
     res1 = [
         {
             "k": 8,
@@ -211,6 +240,7 @@ def test_aggregate_grid_evaluation_results(tmp_path: Path):
             "fvu": 0.05,
             "slideon_mse": 0.06,
             "slideon_cos_sim": 0.94,
+            "activation_distribution": mock_dist,
         },
         {
             "k": 16,
@@ -219,6 +249,7 @@ def test_aggregate_grid_evaluation_results(tmp_path: Path):
             "fvu": 0.03,
             "slideon_mse": 0.04,
             "slideon_cos_sim": 0.96,
+            "activation_distribution": mock_dist,
         },
     ]
     with open(task1_dir / "results.json", "w") as f:
@@ -234,6 +265,7 @@ def test_aggregate_grid_evaluation_results(tmp_path: Path):
             "fvu": 0.04,
             "slideon_mse": 0.06,
             "slideon_cos_sim": 0.94,
+            "activation_distribution": mock_dist,
         },
         {
             "k": 16,
@@ -242,6 +274,7 @@ def test_aggregate_grid_evaluation_results(tmp_path: Path):
             "fvu": 0.02,
             "slideon_mse": 0.04,
             "slideon_cos_sim": 0.96,
+            "activation_distribution": mock_dist,
         },
     ]
     with open(task2_dir / "results.json", "w") as f:
@@ -275,6 +308,7 @@ def test_aggregate_grid_evaluation_results(tmp_path: Path):
     # Check files in results_dir
     assert (results_dir / "grid_reconstruction_mse_vs_k.png").is_file()
     assert (results_dir / "grid_cosine_similarity_vs_k.png").is_file()
+    assert (results_dir / "grid_activation_magnitude_distribution.png").is_file()
     assert (results_dir / "grid_results.md").is_file()
     assert (results_dir / "grid_results.json").is_file()
     assert (results_dir / "grid_results.csv").is_file()
@@ -285,3 +319,4 @@ def test_aggregate_grid_evaluation_results(tmp_path: Path):
         or "| model | k | features |" in md_content
     )
     assert "SlideOn (22L)" in md_content
+    assert "Feature Activation Concentration & Utilization" in md_content

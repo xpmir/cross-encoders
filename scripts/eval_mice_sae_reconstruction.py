@@ -50,6 +50,7 @@ from MICE.sae.evaluation import (
     load_documents_from_parquet,
     load_evaluation_documents as load_documents,
     load_mice_model_with_sae,
+    plot_activation_distribution,
     plot_reconstruction_results as plot_results,
     resolve_sae_weights_file,
 )
@@ -276,6 +277,13 @@ def main():
 
     print_and_save_summary_table(k_values, mice_results, slideon_results, out_dir)
     plot_results(
+        k_values,
+        mice_results,
+        slideon_results,
+        out_dir,
+        artifact_dir=artifact_dir,
+    )
+    plot_activation_distribution(
         k_values,
         mice_results,
         slideon_results,
