@@ -7,7 +7,11 @@ from pathlib import Path
 import shutil
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+import matplotlib
+
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import safetensors.torch
 import torch
@@ -42,6 +46,117 @@ def clear_memory(device: torch.device):
         torch.mps.empty_cache()
     elif device.type == "cuda" and torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+def clean_results_for_json(obj: Any) -> Any:
+    """Recursively removes private fields (starting with '_') and converts numpy types for JSON serialization."""
+    if isinstance(obj, dict):
+        return {
+            k: clean_results_for_json(v)
+            for k, v in obj.items()
+            if not k.startswith("_")
+        }
+    elif isinstance(obj, (list, tuple)):
+        return [clean_results_for_json(v) for v in obj]
+    elif isinstance(obj, np.ndarray):
+        return obj.tolist()
+    elif isinstance(obj, (np.floating, float)):
+        return float(obj)
+    elif isinstance(obj, (np.integer, int)):
+        return int(obj)
+    return obj
+
+
+def compute_activation_distribution_stats(
+    feature_act_sum: torch.Tensor,
+    feature_act_count: torch.Tensor,
+    rank_mags_sum: torch.Tensor,
+    n_tokens: int,
+    total_features: int,
+) -> Dict[str, Any]:
+    """Computes distribution statistics for feature activations sorted by magnitude."""
+    n = max(n_tokens, 1)
+    mean_mag_per_feature = (feature_act_sum / n).cpu()
+    sorted_mags, sorted_indices = torch.sort(mean_mag_per_feature, descending=True)
+
+    active_mask = sorted_mags > 0
+    num_active = int(active_mask.sum().item())
+    active_mags = sorted_mags[active_mask]
+
+    total_mass = float(sorted_mags.sum().item())
+    if total_mass > 0:
+        cum_mass = torch.cumsum(sorted_mags, dim=0) / total_mass
+        top1_idx = max(int(total_features * 0.01), 1) - 1
+        top5_idx = max(int(total_features * 0.05), 1) - 1
+        top10_idx = max(int(total_features * 0.10), 1) - 1
+        top1_mass = float(cum_mass[top1_idx].item()) * 100.0
+        top5_mass = float(cum_mass[top5_idx].item()) * 100.0
+        top10_mass = float(cum_mass[top10_idx].item()) * 100.0
+
+        sorted_asc = torch.sort(mean_mag_per_feature)[0]
+        n_feat = total_features
+        idx_weights = torch.arange(1, n_feat + 1, dtype=torch.float64)
+        gini = float(
+            (
+                (2.0 * torch.sum(idx_weights * sorted_asc))
+                / (n_feat * torch.sum(sorted_asc))
+            )
+            - ((n_feat + 1.0) / n_feat)
+        )
+    else:
+        top1_mass = top5_mass = top10_mass = 0.0
+        gini = 0.0
+
+    rank_decay = (rank_mags_sum / n).cpu().tolist()
+
+    if len(active_mags) > 0:
+        max_mag = float(active_mags[0].item())
+        p50 = float(torch.quantile(active_mags, 0.50).item())
+        p90 = float(torch.quantile(active_mags, 0.90).item())
+        p99 = float(torch.quantile(active_mags, 0.99).item())
+        mean_active = float(active_mags.mean().item())
+    else:
+        max_mag = p50 = p90 = p99 = mean_active = 0.0
+
+    top_10 = []
+    for i in range(min(10, num_active)):
+        feat_id = int(sorted_indices[i].item())
+        mag = float(sorted_mags[i].item())
+        cnt = int(feature_act_count[feat_id].item())
+        top_10.append(
+            {
+                "feature_id": feat_id,
+                "mean_magnitude": mag,
+                "firing_rate": cnt / n,
+            }
+        )
+
+    n_sample_points = min(200, total_features)
+    sample_indices = np.unique(
+        np.round(np.geomspace(1, total_features, n_sample_points)).astype(int) - 1
+    )
+    sampled_curve = [
+        {"rank": int(idx + 1), "magnitude": float(sorted_mags[idx].item())}
+        for idx in sample_indices
+    ]
+
+    return {
+        "max_magnitude": max_mag,
+        "mean_active_magnitude": mean_active,
+        "median_active_magnitude": p50,
+        "p90_magnitude": p90,
+        "p99_magnitude": p99,
+        "top1_pct_mass": top1_mass,
+        "top5_pct_mass": top5_mass,
+        "top10_pct_mass": top10_mass,
+        "gini_coefficient": gini,
+        "active_features_count": num_active,
+        "dead_features_count": total_features - num_active,
+        "rank_decay": rank_decay,
+        "top_10_features": top_10,
+        "sorted_curve_sampled": sampled_curve,
+        "_sorted_mags": sorted_mags.cpu().numpy(),
+    }
 
 
 def load_documents_from_parquet(parquet_file: Path, n_samples: int) -> List[str]:
@@ -458,12 +573,20 @@ def evaluate_reconstruction_slideon(
         if w_dec is None:
             w_dec = w_enc.t().contiguous()
 
+    total_features = b_enc.size(0)
     k_stats = {
         k: {
             "sum_sq_err": 0.0,
             "sum_cos_sim": 0.0,
             "sum_var_target": 0.0,
             "n_tokens": 0,
+            "feature_act_sum": torch.zeros(
+                total_features, dtype=torch.float64, device=device
+            ),
+            "feature_act_count": torch.zeros(
+                total_features, dtype=torch.int64, device=device
+            ),
+            "rank_mags_sum": torch.zeros(k, dtype=torch.float64, device=device),
         }
         for k in k_values
     }
@@ -489,7 +612,7 @@ def evaluate_reconstruction_slideon(
             chunk_var = ((chunk - mean_chunk) ** 2).sum().item()
 
             for k in k_values:
-                top_vals, top_idx = torch.topk(pre_acts, k=k, dim=-1, sorted=False)
+                top_vals, top_idx = torch.topk(pre_acts, k=k, dim=-1, sorted=True)
                 recon = (
                     F.embedding_bag(
                         input=top_idx,
@@ -502,6 +625,20 @@ def evaluate_reconstruction_slideon(
 
                 sq_err = ((chunk - recon) ** 2).sum().item()
                 cos_sim = F.cosine_similarity(chunk, recon, dim=-1).sum().item()
+
+                active_mask = top_vals > 0
+                if active_mask.any():
+                    k_stats[k]["feature_act_sum"].scatter_add_(
+                        0,
+                        top_idx[active_mask],
+                        top_vals[active_mask].to(torch.float64),
+                    )
+                    k_stats[k]["feature_act_count"].scatter_add_(
+                        0,
+                        top_idx[active_mask],
+                        torch.ones_like(top_idx[active_mask], dtype=torch.int64),
+                    )
+                k_stats[k]["rank_mags_sum"] += top_vals.sum(dim=0).to(torch.float64)
 
                 k_stats[k]["sum_sq_err"] += sq_err
                 k_stats[k]["sum_cos_sim"] += cos_sim
@@ -518,12 +655,20 @@ def evaluate_reconstruction_slideon(
         var_tot = max(k_stats[k]["sum_var_target"], 1e-8)
         fvu = k_stats[k]["sum_sq_err"] / var_tot
         r2 = 1.0 - fvu
+        act_dist = compute_activation_distribution_stats(
+            feature_act_sum=k_stats[k]["feature_act_sum"],
+            feature_act_count=k_stats[k]["feature_act_count"],
+            rank_mags_sum=k_stats[k]["rank_mags_sum"],
+            n_tokens=n,
+            total_features=total_features,
+        )
         results[k] = {
             "mse": float(mse),
             "cos_sim": float(cos_mean),
             "fvu": float(fvu),
             "r2": float(r2),
             "total_tokens": int(n),
+            "activation_distribution": act_dist,
         }
 
     return results
@@ -554,6 +699,13 @@ def evaluate_reconstruction_mice_sae(
             "sum_k95": 0.0,
             "active_features": set(),
             "n_tokens": 0,
+            "feature_act_sum": torch.zeros(
+                total_features, dtype=torch.float64, device=device
+            ),
+            "feature_act_count": torch.zeros(
+                total_features, dtype=torch.int64, device=device
+            ),
+            "rank_mags_sum": torch.zeros(k, dtype=torch.float64, device=device),
         }
         for k in k_values
     }
@@ -611,6 +763,20 @@ def evaluate_reconstruction_mice_sae(
                 active_idx = top_indices[top_mags > 0].detach().cpu().tolist()
                 k_stats[k]["active_features"].update(active_idx)
 
+                active_mask = top_mags > 0
+                if active_mask.any():
+                    k_stats[k]["feature_act_sum"].scatter_add_(
+                        0,
+                        top_indices[active_mask],
+                        top_mags[active_mask].to(torch.float64),
+                    )
+                    k_stats[k]["feature_act_count"].scatter_add_(
+                        0,
+                        top_indices[active_mask],
+                        torch.ones_like(top_indices[active_mask], dtype=torch.int64),
+                    )
+                k_stats[k]["rank_mags_sum"] += sorted_mags.sum(dim=0).to(torch.float64)
+
                 k_stats[k]["sum_sq_err"] += sq_err
                 k_stats[k]["sum_cos_sim"] += cos_sim
                 k_stats[k]["sum_var_target"] += chunk_var
@@ -635,6 +801,14 @@ def evaluate_reconstruction_mice_sae(
         n_active = len(k_stats[k]["active_features"])
         pct_active = (n_active / total_features) * 100.0
 
+        act_dist = compute_activation_distribution_stats(
+            feature_act_sum=k_stats[k]["feature_act_sum"],
+            feature_act_count=k_stats[k]["feature_act_count"],
+            rank_mags_sum=k_stats[k]["rank_mags_sum"],
+            n_tokens=n,
+            total_features=total_features,
+        )
+
         results[k] = {
             "mse": float(mse),
             "cos_sim": float(cos_mean),
@@ -646,6 +820,7 @@ def evaluate_reconstruction_mice_sae(
             "active_features": int(n_active),
             "active_feature_pct": float(pct_active),
             "total_tokens": int(n),
+            "activation_distribution": act_dist,
         }
 
     return results
@@ -915,10 +1090,211 @@ def plot_reconstruction_results(
     logger.info("Plots successfully generated and saved.")
 
 
+def plot_activation_distribution(
+    k_values: List[int],
+    mice_res: Dict[int, Dict[str, Any]],
+    slideon_res: Optional[Dict[int, Dict[str, Any]]],
+    output_dir: Path,
+    artifact_dir: Optional[Path] = None,
+):
+    """Generates distribution plots of activations sorted by feature magnitude and intra-token rank."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    logger.info(f"Generating activation distribution plots in {output_dir}...")
+
+    plt.style.use(
+        "seaborn-v0_8-whitegrid"
+        if "seaborn-v0_8-whitegrid" in plt.style.available
+        else "default"
+    )
+
+    colors = {
+        "mice": "#ff7f0e",
+        "slideon": "#1f77b4",
+    }
+
+    ref_k = 32 if 32 in mice_res else max(k_values)
+    m_dist = mice_res.get(ref_k, {}).get("activation_distribution", {})
+    s_dist = (
+        slideon_res.get(ref_k, {}).get("activation_distribution", {})
+        if slideon_res
+        else {}
+    )
+
+    fig, axes = plt.subplots(2, 2, figsize=(15, 11), dpi=150)
+
+    # (a) Feature Magnitude vs Feature Rank (Log-Log)
+    ax_rank = axes[0, 0]
+    if "_sorted_mags" in m_dist:
+        m_mags = m_dist["_sorted_mags"]
+        ranks = np.arange(1, len(m_mags) + 1)
+        pos_mask = m_mags > 0
+        if pos_mask.any():
+            ax_rank.plot(
+                ranks[pos_mask],
+                m_mags[pos_mask],
+                color=colors["mice"],
+                linewidth=2.2,
+                label=f"MICE-SAE (k={ref_k})",
+            )
+    if s_dist and "_sorted_mags" in s_dist:
+        s_mags = s_dist["_sorted_mags"]
+        ranks_s = np.arange(1, len(s_mags) + 1)
+        pos_mask_s = s_mags > 0
+        if pos_mask_s.any():
+            ax_rank.plot(
+                ranks_s[pos_mask_s],
+                s_mags[pos_mask_s],
+                color=colors["slideon"],
+                linewidth=2.0,
+                linestyle="--",
+                label=f"SlideOn (k={ref_k})",
+            )
+    ax_rank.set_xscale("log")
+    ax_rank.set_yscale("log")
+    ax_rank.set_xlabel(
+        "Feature Rank (Sorted by Magnitude)", fontsize=11, fontweight="bold"
+    )
+    ax_rank.set_ylabel("Mean Activation Magnitude", fontsize=11, fontweight="bold")
+    ax_rank.set_title(
+        "(a) Feature Activation Magnitude by Rank (Log-Log)",
+        fontsize=12,
+        fontweight="bold",
+    )
+    ax_rank.legend(frameon=True, fontsize=10)
+
+    # (b) Cumulative Activation Mass (Lorenz Curve)
+    ax_lorenz = axes[0, 1]
+    if "_sorted_mags" in m_dist:
+        m_mags = m_dist["_sorted_mags"]
+        total_m = m_mags.sum()
+        if total_m > 0:
+            cum_m = np.cumsum(m_mags) / total_m * 100.0
+            pct_feat = (np.arange(1, len(m_mags) + 1) / len(m_mags)) * 100.0
+            ax_lorenz.plot(
+                pct_feat,
+                cum_m,
+                color=colors["mice"],
+                linewidth=2.2,
+                label=f"MICE-SAE (Gini={m_dist.get('gini_coefficient', 0.0):.2f})",
+            )
+    if s_dist and "_sorted_mags" in s_dist:
+        s_mags = s_dist["_sorted_mags"]
+        total_s = s_mags.sum()
+        if total_s > 0:
+            cum_s = np.cumsum(s_mags) / total_s * 100.0
+            pct_feat_s = (np.arange(1, len(s_mags) + 1) / len(s_mags)) * 100.0
+            ax_lorenz.plot(
+                pct_feat_s,
+                cum_s,
+                color=colors["slideon"],
+                linewidth=2.0,
+                linestyle="--",
+                label=f"SlideOn (Gini={s_dist.get('gini_coefficient', 0.0):.2f})",
+            )
+    ax_lorenz.plot(
+        [0, 100],
+        [0, 100],
+        color="gray",
+        linestyle=":",
+        alpha=0.7,
+        label="Equal Distribution",
+    )
+    ax_lorenz.set_xlim(0, 100)
+    ax_lorenz.set_ylim(0, 100)
+    ax_lorenz.set_xlabel("% of Dictionary Features", fontsize=11, fontweight="bold")
+    ax_lorenz.set_ylabel(
+        "Cumulative Activation Mass (%)", fontsize=11, fontweight="bold"
+    )
+    ax_lorenz.set_title(
+        "(b) Cumulative Activation Energy Concentration",
+        fontsize=12,
+        fontweight="bold",
+    )
+    ax_lorenz.legend(frameon=True, fontsize=10)
+
+    # (c) Head of Distribution (Top 200 Features, Linear Scale)
+    ax_head = axes[1, 0]
+    n_head = 200
+    if "_sorted_mags" in m_dist:
+        m_mags = m_dist["_sorted_mags"][:n_head]
+        ax_head.plot(
+            np.arange(1, len(m_mags) + 1),
+            m_mags,
+            color=colors["mice"],
+            linewidth=2.2,
+            label="MICE-SAE",
+        )
+    if s_dist and "_sorted_mags" in s_dist:
+        s_mags = s_dist["_sorted_mags"][:n_head]
+        ax_head.plot(
+            np.arange(1, len(s_mags) + 1),
+            s_mags,
+            color=colors["slideon"],
+            linewidth=2.0,
+            linestyle="--",
+            label="SlideOn",
+        )
+    ax_head.set_xlabel(f"Top {n_head} Feature Rank", fontsize=11, fontweight="bold")
+    ax_head.set_ylabel("Mean Activation Magnitude", fontsize=11, fontweight="bold")
+    ax_head.set_title(
+        f"(c) Most Active Features (Top {n_head})", fontsize=12, fontweight="bold"
+    )
+    ax_head.legend(frameon=True, fontsize=10)
+
+    # (d) Intra-Token Activation Decay by Rank (1 .. k)
+    ax_decay = axes[1, 1]
+    palette_k = ["#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#1f77b4", "#8c564b"]
+    for idx_k, k in enumerate([val for val in [4, 8, 16, 32, 64] if val in mice_res]):
+        k_dist = mice_res[k].get("activation_distribution", {})
+        if "rank_decay" in k_dist:
+            decay = k_dist["rank_decay"]
+            ax_decay.plot(
+                np.arange(1, len(decay) + 1),
+                decay,
+                marker="o",
+                markersize=4,
+                color=palette_k[idx_k % len(palette_k)],
+                linewidth=1.8,
+                label=f"MICE k={k}",
+            )
+    if s_dist and "rank_decay" in s_dist:
+        s_decay = s_dist["rank_decay"]
+        ax_decay.plot(
+            np.arange(1, len(s_decay) + 1),
+            s_decay,
+            marker="s",
+            markersize=4,
+            color="#1f77b4",
+            linewidth=2.0,
+            linestyle="--",
+            label=f"SlideOn k={ref_k}",
+        )
+    ax_decay.set_xlabel(
+        "Latent Rank within Token ($1 \\dots k$)", fontsize=11, fontweight="bold"
+    )
+    ax_decay.set_ylabel("Mean Activation Magnitude", fontsize=11, fontweight="bold")
+    ax_decay.set_title(
+        "(d) Intra-Token Activation Magnitude Decay",
+        fontsize=12,
+        fontweight="bold",
+    )
+    ax_decay.legend(frameon=True, fontsize=10)
+
+    fig.tight_layout()
+    p_act = output_dir / "activation_magnitude_distribution.png"
+    fig.savefig(p_act)
+    plt.close(fig)
+
+    if artifact_dir:
+        shutil.copy(p_act, artifact_dir / p_act.name)
+
+    logger.info("Activation distribution plots successfully generated and saved.")
+
+
 def format_and_save_summary_tables(
     k_values: List[int],
-    mice_res: Dict[int, Dict[str, float]],
-    slideon_res: Optional[Dict[int, Dict[str, float]]],
+    mice_res: Dict[int, Dict[str, Any]],
+    slideon_res: Optional[Dict[int, Dict[str, Any]]],
     output_dir: Path,
 ) -> Tuple[List[Dict[str, Any]], str]:
     """Formats ASCII summary table and saves results.json and results.md."""
@@ -973,12 +1349,86 @@ def format_and_save_summary_tables(
     output_text = "\n".join(lines)
     print("\n" + output_text + "\n")
 
+    # Clean private fields like _sorted_mags before saving results.json
+    cleaned_table_data = clean_results_for_json(table_data)
     with open(output_dir / "results.json", "w") as f:
-        json.dump(table_data, f, indent=2)
+        json.dump(cleaned_table_data, f, indent=2)
+
+    # Reference k for activation distribution summary table
+    ref_k = 32 if 32 in mice_res else max(k_values)
+    m_dist = mice_res.get(ref_k, {}).get("activation_distribution", {})
+    s_dist = (
+        slideon_res.get(ref_k, {}).get("activation_distribution", {})
+        if slideon_res
+        else {}
+    )
 
     with open(output_dir / "results.md", "w") as f:
         f.write("# MICE V2 SAE Reconstruction Quality Benchmark\n\n")
         f.write("```text\n" + output_text + "\n```\n\n")
+
+        # Activation distribution table
+        if m_dist:
+            f.write("## Feature Activation Magnitude Distribution\n\n")
+            f.write(
+                f"Distribution of all activations sorted by feature magnitude (evaluated at k={ref_k}):\n\n"
+            )
+            f.write(
+                "| Metric | MICE-SAE | SlideOn | Description |\n"
+                "| :--- | :---: | :---: | :--- |\n"
+            )
+            s_max = f"{s_dist.get('max_magnitude', 0.0):.4f}" if s_dist else "-"
+            s_med = (
+                f"{s_dist.get('median_active_magnitude', 0.0):.4f}" if s_dist else "-"
+            )
+            s_gini = f"{s_dist.get('gini_coefficient', 0.0):.2f}" if s_dist else "-"
+            s_top1 = f"{s_dist.get('top1_pct_mass', 0.0):.1f}%" if s_dist else "-"
+            s_top5 = f"{s_dist.get('top5_pct_mass', 0.0):.1f}%" if s_dist else "-"
+            s_top10 = f"{s_dist.get('top10_pct_mass', 0.0):.1f}%" if s_dist else "-"
+            s_act_dead = (
+                f"{s_dist.get('active_features_count', 0)} / {s_dist.get('dead_features_count', 0)}"
+                if s_dist
+                else "-"
+            )
+
+            f.write(
+                f"| **Max Feature Magnitude** | {m_dist.get('max_magnitude', 0.0):.4f} | {s_max} | Peak average magnitude of top feature |\n"
+            )
+            f.write(
+                f"| **Median Active Magnitude** | {m_dist.get('median_active_magnitude', 0.0):.4f} | {s_med} | Median magnitude among active features |\n"
+            )
+            f.write(
+                f"| **Gini Concentration** | {m_dist.get('gini_coefficient', 0.0):.2f} | {s_gini} | 0 = perfectly uniform, 1 = concentrated in single feature |\n"
+            )
+            f.write(
+                f"| **Top 1% Features Mass** | {m_dist.get('top1_pct_mass', 0.0):.1f}% | {s_top1} | Share of activation energy in top 1% features |\n"
+            )
+            f.write(
+                f"| **Top 5% Features Mass** | {m_dist.get('top5_pct_mass', 0.0):.1f}% | {s_top5} | Share of activation energy in top 5% features |\n"
+            )
+            f.write(
+                f"| **Top 10% Features Mass** | {m_dist.get('top10_pct_mass', 0.0):.1f}% | {s_top10} | Share of activation energy in top 10% features |\n"
+            )
+            f.write(
+                f"| **Active / Dead Features** | {m_dist.get('active_features_count', 0)} / {m_dist.get('dead_features_count', 0)} | {s_act_dead} | Total fired vs dead features |\n\n"
+            )
+
+            # Top 10 features list
+            top_10 = m_dist.get("top_10_features", [])
+            if top_10:
+                f.write("#### Top-10 Most Active Features (MICE-SAE):\n\n")
+                f.write("| Rank | Feature ID | Mean Magnitude | Firing Rate (%) |\n")
+                f.write("| :---: | :---: | :---: | :---: |\n")
+                for rank_idx, feat in enumerate(top_10, 1):
+                    f.write(
+                        f"| {rank_idx} | `{feat['feature_id']}` | {feat['mean_magnitude']:.5f} | {feat['firing_rate'] * 100.0:.2f}% |\n"
+                    )
+                f.write("\n")
+
+            f.write(
+                "![Activation Magnitude Distribution](activation_magnitude_distribution.png)\n\n"
+            )
+
         f.write("### Metric Definitions:\n")
         f.write(
             "- **MSE**: Mean Squared Error between uncompressed token representation and reconstructed vector.\n"
@@ -1164,6 +1614,9 @@ class EvaluateSAEReconstruction(Task):
         plot_reconstruction_results(
             self.k_values, mice_results, slideon_results, self.output_dir
         )
+        plot_activation_distribution(
+            self.k_values, mice_results, slideon_results, self.output_dir
+        )
 
         # 9. Copy to results_dir (in xp.resultspath) if provided
         if self.results_dir:
@@ -1313,6 +1766,175 @@ def plot_grid_comparison_results(
     plt.close(fig)
 
 
+def plot_grid_activation_distribution(
+    k_values: List[int],
+    grid_results: Dict[str, Dict[int, Dict[str, Any]]],
+    slideon_res: Optional[Dict[int, Dict[str, Any]]],
+    output_dir: Path,
+):
+    """Plots multi-model feature activation magnitude distributions on the same figures."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    plt.style.use(
+        "seaborn-v0_8-whitegrid"
+        if "seaborn-v0_8-whitegrid" in plt.style.available
+        else "default"
+    )
+
+    palette = [
+        "#ff7f0e",
+        "#2ca02c",
+        "#d62728",
+        "#9467bd",
+        "#8c564b",
+        "#e377c2",
+        "#17becf",
+        "#bcbd22",
+    ]
+
+    ref_k = 32 if 32 in k_values else max(k_values)
+    fig, axes = plt.subplots(1, 2, figsize=(16, 6), dpi=150)
+
+    # 1. Feature Rank vs Magnitude (Log-Log)
+    ax_rank = axes[0]
+    if slideon_res and ref_k in slideon_res:
+        s_dist = slideon_res[ref_k].get("activation_distribution", {})
+        if "_sorted_mags" in s_dist:
+            s_mags = s_dist["_sorted_mags"]
+            ranks_s = np.arange(1, len(s_mags) + 1)
+            pos_mask_s = s_mags > 0
+            if pos_mask_s.any():
+                ax_rank.plot(
+                    ranks_s[pos_mask_s],
+                    s_mags[pos_mask_s],
+                    color="#1f77b4",
+                    linewidth=2.2,
+                    linestyle=":",
+                    label="SlideOn (22L)",
+                )
+        elif "sorted_curve_sampled" in s_dist:
+            pts = s_dist["sorted_curve_sampled"]
+            r_s = [
+                p["rank"] if isinstance(p, dict) else p[0]
+                for p in pts
+                if (p["magnitude"] if isinstance(p, dict) else p[1]) > 0
+            ]
+            m_s = [
+                p["magnitude"] if isinstance(p, dict) else p[1]
+                for p in pts
+                if (p["magnitude"] if isinstance(p, dict) else p[1]) > 0
+            ]
+            if r_s:
+                ax_rank.plot(
+                    r_s,
+                    m_s,
+                    color="#1f77b4",
+                    linewidth=2.2,
+                    linestyle=":",
+                    label="SlideOn (22L)",
+                )
+
+    for i, (name, m_res) in enumerate(grid_results.items()):
+        color = palette[i % len(palette)]
+        model_k = ref_k if ref_k in m_res else max(m_res.keys())
+        m_dist = m_res.get(model_k, {}).get("activation_distribution", {})
+        if "_sorted_mags" in m_dist:
+            m_mags = m_dist["_sorted_mags"]
+            ranks = np.arange(1, len(m_mags) + 1)
+            pos_mask = m_mags > 0
+            if pos_mask.any():
+                ax_rank.plot(
+                    ranks[pos_mask],
+                    m_mags[pos_mask],
+                    color=color,
+                    linewidth=1.8,
+                    label=name,
+                )
+        elif "sorted_curve_sampled" in m_dist:
+            pts = m_dist["sorted_curve_sampled"]
+            r_m = [
+                p["rank"] if isinstance(p, dict) else p[0]
+                for p in pts
+                if (p["magnitude"] if isinstance(p, dict) else p[1]) > 0
+            ]
+            m_m = [
+                p["magnitude"] if isinstance(p, dict) else p[1]
+                for p in pts
+                if (p["magnitude"] if isinstance(p, dict) else p[1]) > 0
+            ]
+            if r_m:
+                ax_rank.plot(
+                    r_m,
+                    m_m,
+                    color=color,
+                    linewidth=1.8,
+                    label=name,
+                )
+
+    ax_rank.set_xscale("log")
+    ax_rank.set_yscale("log")
+    ax_rank.set_xlabel(
+        "Feature Rank (Sorted by Magnitude)", fontsize=11, fontweight="bold"
+    )
+    ax_rank.set_ylabel("Mean Activation Magnitude", fontsize=11, fontweight="bold")
+    ax_rank.set_title(
+        "Grid Comparison: Feature Activation Magnitude by Rank",
+        fontsize=12,
+        fontweight="bold",
+    )
+    if ax_rank.get_legend_handles_labels()[0]:
+        ax_rank.legend(frameon=True, fontsize=9)
+
+    # 2. Intra-Token Rank Decay
+    ax_decay = axes[1]
+    if slideon_res and ref_k in slideon_res:
+        s_dist = slideon_res[ref_k].get("activation_distribution", {})
+        if "rank_decay" in s_dist:
+            s_decay = s_dist["rank_decay"]
+            ax_decay.plot(
+                np.arange(1, len(s_decay) + 1),
+                s_decay,
+                marker="o",
+                markersize=4,
+                color="#1f77b4",
+                linewidth=2.0,
+                linestyle=":",
+                label="SlideOn (22L)",
+            )
+
+    for i, (name, m_res) in enumerate(grid_results.items()):
+        color = palette[i % len(palette)]
+        model_k = ref_k if ref_k in m_res else max(m_res.keys())
+        m_dist = m_res.get(model_k, {}).get("activation_distribution", {})
+        if "rank_decay" in m_dist:
+            decay = m_dist["rank_decay"]
+            ax_decay.plot(
+                np.arange(1, len(decay) + 1),
+                decay,
+                marker="s",
+                markersize=4,
+                color=color,
+                linewidth=1.8,
+                label=f"{name} (Gini={m_dist.get('gini_coefficient', 0.0):.2f})",
+            )
+
+    ax_decay.set_xlabel(
+        "Latent Rank within Token ($1 \\dots k$)", fontsize=11, fontweight="bold"
+    )
+    ax_decay.set_ylabel("Mean Activation Magnitude", fontsize=11, fontweight="bold")
+    ax_decay.set_title(
+        "Grid Comparison: Intra-Token Activation Decay",
+        fontsize=12,
+        fontweight="bold",
+    )
+    if ax_decay.get_legend_handles_labels()[0]:
+        ax_decay.legend(frameon=True, fontsize=9)
+
+    fig.tight_layout()
+    fig.savefig(output_dir / "grid_activation_magnitude_distribution.png")
+    fig.savefig(output_dir / "activation_magnitude_distribution.png")
+    plt.close(fig)
+
+
 def aggregate_grid_evaluation_results(
     eval_tasks_with_tags: List[Tuple[Any, Dict[str, Any]]],
     results_dir: Optional[Path] = None,
@@ -1441,6 +2063,12 @@ def aggregate_grid_evaluation_results(
 
         # 1. Comparison plots
         plot_grid_comparison_results(k_values, grid_results, slideon_results, res_dir)
+        try:
+            plot_grid_activation_distribution(
+                k_values, grid_results, slideon_results, res_dir
+            )
+        except Exception as e:
+            logger.warning(f"Could not generate grid activation distribution plot: {e}")
 
         # 2. Markdown summary table
         with open(res_dir / "grid_results.md", "w") as f:
@@ -1460,12 +2088,82 @@ def aggregate_grid_evaluation_results(
                 line_cols = [str(row.get(c, "-")) for c in header_cols]
                 f.write("| " + " | ".join(line_cols) + " |\n")
 
+            f.write("\n### Feature Activation Concentration & Utilization\n\n")
+            act_header = [
+                "model",
+                *tag_keys,
+                "Gini",
+                "Top 1% Mass",
+                "Top 5% Mass",
+                "Top 10% Mass",
+                "Active Features",
+            ]
+            f.write("| " + " | ".join(act_header) + " |\n")
+            f.write("| " + " | ".join(["---"] * len(act_header)) + " |\n")
+
+            # SlideOn row if present
+            ref_k = max(k_values)
+            if slideon_results and ref_k in slideon_results:
+                s_dist = slideon_results[ref_k].get("activation_distribution", {})
+                if s_dist:
+                    s_gini = f"{s_dist.get('gini_coefficient', 0.0):.3f}"
+                    s_t1 = f"{s_dist.get('top_1pct_mass', 0.0) * 100:.1f}%"
+                    s_t5 = f"{s_dist.get('top_5pct_mass', 0.0) * 100:.1f}%"
+                    s_t10 = f"{s_dist.get('top_10pct_mass', 0.0) * 100:.1f}%"
+                    s_act = f"{s_dist.get('num_active_features', 0)} / {s_dist.get('total_features', 0)}"
+                    s_row = [
+                        "SlideOn (22L)",
+                        *["-" for _ in tag_keys],
+                        s_gini,
+                        s_t1,
+                        s_t5,
+                        s_t10,
+                        s_act,
+                    ]
+                    f.write("| " + " | ".join(s_row) + " |\n")
+
+            for (task, tags), (variant_label, m_res) in zip(
+                valid_tasks, grid_results.items()
+            ):
+                m_k = ref_k if ref_k in m_res else max(m_res.keys())
+                m_dist = m_res.get(m_k, {}).get("activation_distribution", {})
+                if m_dist:
+                    m_gini = f"{m_dist.get('gini_coefficient', 0.0):.3f}"
+                    m_t1 = f"{m_dist.get('top_1pct_mass', 0.0) * 100:.1f}%"
+                    m_t5 = f"{m_dist.get('top_5pct_mass', 0.0) * 100:.1f}%"
+                    m_t10 = f"{m_dist.get('top_10pct_mass', 0.0) * 100:.1f}%"
+                    m_act = f"{m_dist.get('num_active_features', 0)} / {m_dist.get('total_features', 0)}"
+                else:
+                    m_gini, m_t1, m_t5, m_t10, m_act = "-", "-", "-", "-", "-"
+
+                row_vals = [
+                    "MICE",
+                    *[str(tags.get(k, "-")) for k in tag_keys],
+                    m_gini,
+                    m_t1,
+                    m_t5,
+                    m_t10,
+                    m_act,
+                ]
+                f.write("| " + " | ".join(row_vals) + " |\n")
+
             f.write("\n### Metric Descriptions\n")
             f.write(
                 "- **MSE (CosSim)**: Mean Squared Error (lower is better) and Cosine Similarity (higher is better).\n"
             )
             f.write(
                 "- **FVU (%)**: Fraction of Variance Unexplained `Var(x - recon) / Var(x)`. Lower is better (0% = perfect).\n"
+            )
+            f.write(
+                "- **Gini**: Gini concentration coefficient across mean feature activations ($0 = \\text{uniform}$, $1 = \\text{all mass on one feature}$).\n"
+            )
+            f.write(
+                "- **Top 1%/5%/10% Mass**: Fraction of total activation mass concentrated in the top percentile of features.\n\n"
+            )
+            f.write("### Visualizations\n\n")
+            f.write("![Reconstruction Comparison](reconstruction_comparison.png)\n\n")
+            f.write(
+                "![Grid Activation Magnitude Distribution](grid_activation_magnitude_distribution.png)\n"
             )
 
         # 3. CSV summary table
