@@ -9,6 +9,11 @@ from xpm_torch.module import ModuleLoader
 from MICE.modeling.mice_v2.modernbert_xpm import SaeConfig as ModernBertSaeConfig
 
 
+def default_hierarchical_cutoffs(k: int) -> List[int]:
+    """Return default power-of-two cutoffs starting at 4 up to k."""
+    return sorted(set([c for c in [4, 8, 16, 32, 64, 128] if c <= k] + [k]))
+
+
 class SAERecipeTaskConfig(Config):
     """Task-level Experimaestro Config with Param attributes for TrainSAE / PrepareSAETokens.
 
@@ -115,6 +120,18 @@ class SAERecipeTaskConfig(Config):
     val_strategy: Param[str] = field(default="tail", ignore_default=True)
     """Splitting strategy for validation tokens ('tail' for document-level holdout or 'random')."""
 
+    # Hierarchical (Matryoshka) reconstruction loss
+    hierarchical: Param[bool] = field(default=False, ignore_default=True)
+    """Whether to compute hierarchical reconstruction loss over nested top-k prefixes."""
+
+    hierarchical_cutoffs: Param[Optional[List[int]]] = field(
+        default=None, ignore_default=True
+    )
+    """Prefix cutoffs for hierarchical loss (defaults to powers of 2 from 4 up to k when hierarchical=True)."""
+
+    hierarchical_mode: Param[str] = field(default="mean", ignore_default=True)
+    """Aggregation mode for hierarchical prefix MSE losses ('mean' or 'sum')."""
+
 
 @configuration()
 class SAERecipeConfig:
@@ -157,6 +174,11 @@ class SAERecipeConfig:
     val_batch_size: GridSearch[int] = 4096
     val_strategy: GridSearch[str] = "tail"
 
+    # Hierarchical (Matryoshka) reconstruction loss
+    hierarchical: GridSearch[bool] = False
+    hierarchical_cutoffs: GridSearch[Optional[List[int]]] = None
+    hierarchical_mode: GridSearch[str] = "mean"
+
     sae: Optional["SaeConfig"] = None
     """Optional embedded SaeConfig (used when defined inside recipe in standalone SAE experiments)."""
 
@@ -171,8 +193,14 @@ class SAERecipeConfig:
         if final_sae is None and self.sae is not None:
             final_sae = self.sae.build_sae_config()
 
+        resolved_sae = final_sae or ModernBertSaeConfig.C(features=32768, k=32)
+        resolved_cutoffs = self.hierarchical_cutoffs
+        if self.hierarchical and resolved_cutoffs is None:
+            k_val = resolved_sae.k if resolved_sae.k is not None else 32
+            resolved_cutoffs = default_hierarchical_cutoffs(k_val)
+
         return SAERecipeTaskConfig.C(
-            sae=final_sae or ModernBertSaeConfig.C(features=32768, k=32),
+            sae=resolved_sae,
             load_from_experiment=load_from_experiment,
             model_loader=model_loader,
             dataset_source=self.dataset_source,
@@ -199,6 +227,9 @@ class SAERecipeConfig:
             val_steps=self.val_steps,
             val_batch_size=self.val_batch_size,
             val_strategy=self.val_strategy,
+            hierarchical=self.hierarchical,
+            hierarchical_cutoffs=resolved_cutoffs,
+            hierarchical_mode=self.hierarchical_mode,
         )
 
     @classmethod

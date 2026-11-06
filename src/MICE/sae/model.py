@@ -3,7 +3,7 @@
 import logging
 from pathlib import Path
 import random
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import safetensors.torch
 import torch
@@ -11,6 +11,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 logger = logging.getLogger("mice.sae.model")
+
+
+def default_hierarchical_cutoffs(k: int) -> List[int]:
+    """Return default power-of-two cutoffs starting at 4 up to k."""
+    return sorted(set([c for c in [4, 8, 16, 32, 64, 128] if c <= k] + [k]))
 
 
 class TopKSAE(nn.Module):
@@ -38,6 +43,8 @@ class TopKSAE(nn.Module):
         balance_temperature: float = 1.0,
         seed: int = 42,
         normalize_reconstruction: bool = False,
+        hierarchical_cutoffs: Optional[List[int]] = None,
+        hierarchical_mode: str = "mean",
     ):
         super().__init__()
         self.d_model = d_model
@@ -50,6 +57,13 @@ class TopKSAE(nn.Module):
         self.balance_temperature = balance_temperature
         self.seed = seed
         self.normalize_reconstruction = normalize_reconstruction
+        self.hierarchical_mode = hierarchical_mode
+        if hierarchical_cutoffs:
+            self.hierarchical_cutoffs: Optional[List[int]] = sorted(
+                set([c for c in hierarchical_cutoffs if 1 <= c <= self.k] + [self.k])
+            )
+        else:
+            self.hierarchical_cutoffs = None
 
         # Decoder codebook: (features, d_model), unit L2 norm per row
         decoder = F.normalize(torch.randn(features, d_model), dim=-1)
@@ -124,10 +138,26 @@ class TopKSAE(nn.Module):
         values = values.relu()
 
         # Reconstruction: sum_k values_k * W_dec[indices_k] + b_dec
-        recon = (values.unsqueeze(-1) * self.W_dec[indices]).sum(dim=1) + self.b_dec
-        if self.normalize_reconstruction:
-            recon = F.normalize(recon, dim=-1, eps=1e-12)
-        mse = (recon.float() - x.float()).square().mean()
+        terms = values.unsqueeze(-1) * self.W_dec[indices]
+        if not self.hierarchical_cutoffs:
+            recon = terms.sum(dim=1) + self.b_dec
+            if self.normalize_reconstruction:
+                recon = F.normalize(recon, dim=-1, eps=1e-12)
+            mse = (recon.float() - x.float()).square().mean()
+        else:
+            cum_recon = terms.cumsum(dim=1) + self.b_dec
+            if self.normalize_reconstruction:
+                cum_recon = F.normalize(cum_recon, dim=-1, eps=1e-12)
+            recon = cum_recon[:, -1]
+
+            mse_list = [
+                (cum_recon[:, c - 1].float() - x.float()).square().mean()
+                for c in self.hierarchical_cutoffs
+            ]
+            if self.hierarchical_mode == "sum":
+                mse = sum(mse_list)
+            else:
+                mse = sum(mse_list) / len(mse_list)
 
         aux = mse.new_zeros(())
         balance = mse.new_zeros(())
