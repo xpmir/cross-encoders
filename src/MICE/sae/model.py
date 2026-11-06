@@ -1,6 +1,7 @@
 """Top-k Sparse Autoencoder (SAE) neural module matching the LightOn SlideOn-SAE pretraining recipe."""
 
 import logging
+import math
 from pathlib import Path
 import random
 from typing import Optional, Tuple
@@ -202,3 +203,210 @@ class TopKSAE(nn.Module):
         }
         safetensors.torch.save_file(state, str(output_path))
         logger.info(f"[TopKSAE] Saved bottleneck state to {output_path}")
+
+
+class BinaryTopKSAE(nn.Module):
+    """Binary Top-k Sparse Autoencoder with Straight-Through Estimator and multi-scale decoder norms.
+
+    Key Architectural Properties:
+    - Inputs on unit sphere S^(d-1) (L2 normalized).
+    - Encoder: dynamically row-normalized W_enc, bounded b_enc, learnable temperature log_tau.
+      h = tau * (Norm_row(W_enc) @ x + b_enc)
+    - Straight-Through Estimator (STE) binary gates:
+      S_k = argtopk(h, k)
+      g_soft = sigmoid(h[S_k])
+      g = 1.0 - sg(g_soft) + g_soft  (1.0 forward, passes gradient backward)
+    - Decoder: unconstrained row norms ||d_i||_2 (no unit-norm re-normalization).
+      x_tilde = sum_{i in S_k} g_i * d_i
+      x_hat = x_tilde / (||x_tilde||_2 + eps)
+    - Loss objectives:
+      L_rec = 1.0 - <x, x_hat>
+      L_aux: Spherical tangent-space AuxK loss on dead latents (steps_since_fired > dead_steps).
+      L_scale: ( (1/K) sum ||d_i||_2^2 - 1.0 )^2 anchors the mean squared norm to 1.0.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        features: int = 32768,
+        k: int = 4,
+        aux_k: int = 32,
+        aux_coef: float = 0.1,
+        scale_coef: float = 1e-3,
+        dead_steps: int = 2500,
+        tau_init: float = 10.0,
+        tau_max: float = 20.0,
+        clamp_b_enc: float = 2.0,
+        seed: int = 42,
+    ):
+        super().__init__()
+        self.d_model = d_model
+        self.features = features
+        self.k = k
+        self.aux_k = aux_k
+        self.aux_coef = aux_coef
+        self.scale_coef = scale_coef
+        self.dead_steps = dead_steps
+        self.tau_init = tau_init
+        self.tau_max = tau_max
+        self.clamp_b_enc = clamp_b_enc
+        self.seed = seed
+
+        # Decoder codebook: (features, d_model), initialized unit norm, unconstrained thereafter
+        decoder = F.normalize(torch.randn(features, d_model), dim=-1)
+        self.W_dec = nn.Parameter(decoder)
+
+        # Encoder: (features, d_model), row-normalized on the fly
+        self.W_enc = nn.Parameter(decoder.clone())
+        self.b_enc = nn.Parameter(torch.zeros(features))
+        self.log_tau = nn.Parameter(
+            torch.tensor(math.log(tau_init), dtype=torch.float32)
+        )
+
+        # Dead latent tracker: counts steps since each latent fired
+        self.register_buffer(
+            "steps_since_fired", torch.zeros(features, dtype=torch.long)
+        )
+
+    @torch.no_grad()
+    def initialize(
+        self, tokens: torch.Tensor, rng: Optional[random.Random] = None
+    ) -> None:
+        """Data-driven atom initialization from sampled token representations."""
+        rng = rng or random.Random(self.seed)
+        tokens_float = tokens.float()
+
+        num_available = len(tokens_float)
+        if num_available < self.features:
+            logger.warning(
+                f"[BinaryTopKSAE] Available tokens ({num_available}) < features ({self.features}); sampling with replacement."
+            )
+            indices = rng.choices(range(num_available), k=self.features)
+        else:
+            indices = rng.sample(range(num_available), self.features)
+
+        atoms = F.normalize(tokens_float[indices], dim=-1).to(self.W_dec.device)
+        self.W_dec.copy_(atoms)
+        self.W_enc.copy_(atoms)
+        logger.info(
+            f"[BinaryTopKSAE] Initialized {self.features} dictionary atoms from {num_available} token samples."
+        )
+
+    def forward(
+        self, x: torch.Tensor
+    ) -> Tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        """Forward pass computing binary STE reconstruction, spherical tangent AuxK, and scale loss.
+
+        Args:
+            x: Input token representations of shape (batch_size, d_model).
+
+        Returns:
+            Tuple of:
+            - total loss
+            - reconstructed representations on S^(d-1) (batch_size, d_model)
+            - soft sigmoid gate values for diagnostics (batch_size, k)
+            - top-k latent indices (batch_size, k)
+            - detached reconstruction loss (1 - <x, x_hat>)
+            - detached AuxK loss
+            - detached scale loss
+        """
+        # 1. Input normalization onto unit sphere S^(d-1)
+        x_norm = F.normalize(x.float(), p=2, dim=-1, eps=1e-8)
+
+        # 2. Encoder projection with on-the-fly row-normalized W_enc and temperature scaling
+        W_enc_norm = F.normalize(self.W_enc, p=2, dim=-1, eps=1e-8)
+        tau = self.log_tau.exp().clamp(max=self.tau_max)
+        logits = tau * (F.linear(x_norm, W_enc_norm) + self.b_enc)
+
+        # 3. Top-k selection and Straight-Through Estimator (STE) binary gating
+        eff_k = min(self.k, self.features)
+        top_logits, indices = logits.topk(eff_k, dim=-1)
+        g_soft = torch.sigmoid(top_logits)
+        # STE: forward pass is exactly 1.0, backward pass passes gradient d(g_soft)/d(logits)
+        g = 1.0 - g_soft.detach() + g_soft
+
+        # 4. Decoder reconstruction: unweighted sum + spherical normalization
+        active_atoms = self.W_dec[indices]  # (B, k, d_model)
+        recon_raw = (g.unsqueeze(-1) * active_atoms).sum(dim=1)
+        recon = F.normalize(recon_raw, p=2, dim=-1, eps=1e-8)
+
+        # 5. Cosine reconstruction loss: 1 - <x, x_hat>
+        rec_loss = (1.0 - (x_norm * recon).sum(dim=-1)).mean()
+
+        # 6. Spherical Tangent-Space AuxK loss on dead latents
+        aux_loss = rec_loss.new_zeros(())
+        dead = self.steps_since_fired > self.dead_steps
+        if self.aux_k and dead.any():
+            recon_detached = recon.detach()
+            proj = (x_norm * recon_detached).sum(dim=-1, keepdim=True) * recon_detached
+            r = x_norm - proj
+            r_norm = F.normalize(r, p=2, dim=-1, eps=1e-8)
+
+            dead_count = min(self.aux_k, int(dead.sum()))
+            dead_logits = logits.masked_fill(~dead, -float("inf"))
+            aux_logits, aux_indices = dead_logits.topk(dead_count, dim=-1)
+
+            aux_g_soft = torch.sigmoid(aux_logits)
+            aux_g = 1.0 - aux_g_soft.detach() + aux_g_soft
+
+            aux_atoms = self.W_dec[aux_indices]
+            aux_recon_raw = (aux_g.unsqueeze(-1) * aux_atoms).sum(dim=1)
+            aux_recon = F.normalize(aux_recon_raw, p=2, dim=-1, eps=1e-8)
+
+            aux_loss = (1.0 - (r_norm * aux_recon).sum(dim=-1)).mean()
+
+        # 7. Dictionary mean-norm regularizer: anchors average ||d_i||_2^2 to 1.0
+        atom_norms_sq = self.W_dec.square().sum(dim=-1)
+        scale_loss = (atom_norms_sq.mean() - 1.0).square()
+
+        total_loss = rec_loss + self.aux_coef * aux_loss + self.scale_coef * scale_loss
+        return (
+            total_loss,
+            recon.to(x.dtype),
+            g_soft.detach(),
+            indices,
+            rec_loss.detach(),
+            aux_loss.detach(),
+            scale_loss.detach(),
+        )
+
+    @torch.no_grad()
+    def project_decoder_gradient(self) -> None:
+        """No-op for BinaryTopKSAE: decoder atom norms are unconstrained."""
+        pass
+
+    @torch.no_grad()
+    def after_step(self, values: torch.Tensor, indices: torch.Tensor) -> None:
+        """Updates firing counters and clamps encoder parameters (no W_dec normalization)."""
+        # 1. Update latent firing buffer
+        fired = torch.zeros_like(self.steps_since_fired)
+        fired[indices.unique()] = 1
+        self.steps_since_fired.add_(1)
+        self.steps_since_fired[fired.bool()] = 0
+
+        # 2. Numerical clamps on encoder bounds
+        if self.clamp_b_enc > 0:
+            self.b_enc.clamp_(-self.clamp_b_enc, self.clamp_b_enc)
+        self.log_tau.clamp_(max=math.log(self.tau_max))
+
+    def save_bottleneck_state(self, output_path: Path) -> None:
+        """Saves weights matching MICE V2 SparseTopKSAEDocumentBottleneck format."""
+        state = {
+            "head.W_enc": self.W_enc.t()
+            .detach()
+            .cpu()
+            .contiguous(),  # (d_model, features)
+            "head.b_enc": self.b_enc.detach().cpu().contiguous(),  # (features,)
+            "head.log_tau": self.log_tau.detach().cpu().contiguous(),  # (1,)
+            "head.W_dec": self.W_dec.detach().cpu().contiguous(),  # (features, d_model)
+        }
+        safetensors.torch.save_file(state, str(output_path))
+        logger.info(f"[BinaryTopKSAE] Saved bottleneck state to {output_path}")

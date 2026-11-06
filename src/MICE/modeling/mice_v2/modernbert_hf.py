@@ -967,11 +967,13 @@ class SparseTopKSAEDocumentBottleneck(BaseDocumentBottleneck):
         backend: str = "native",
         dtype: torch.dtype = torch.float32,
         normalize_reconstruction: bool = False,
+        binary: bool = False,
     ):
         super().__init__()
         self.num_features = num_features
         self.k = k
-        self.normalize_reconstruction = normalize_reconstruction
+        self.binary = binary
+        self.normalize_reconstruction = normalize_reconstruction or binary
         self.compress = TopKSAEEncoder(
             d_in=in_features,
             num_features=num_features,
@@ -1001,12 +1003,15 @@ class SparseTopKSAEDocumentBottleneck(BaseDocumentBottleneck):
 
     @property
     def storage_dim(self) -> int:
-        return 2 * self.k
+        return self.k if self.binary else 2 * self.k
 
     def encode(
         self, h: torch.Tensor, k: Optional[int] = None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        return self.compress(h, k=k)
+        top_indices, top_mags = self.compress(h, k=k)
+        if self.binary:
+            top_mags = torch.ones_like(top_indices, dtype=h.dtype)
+        return top_indices, top_mags
 
     def decode(
         self, compressed: Union[Tuple[torch.Tensor, torch.Tensor], torch.Tensor]
@@ -1015,6 +1020,14 @@ class SparseTopKSAEDocumentBottleneck(BaseDocumentBottleneck):
             top_indices, top_mags = compressed
         else:
             top_indices, top_mags = self.unpack(compressed)
+        if self.binary:
+            if isinstance(self.decompress, NativeSparseSAEDecoder):
+                codebook_dtype = self.decompress.codebook.weight.dtype
+            elif isinstance(self.decompress, SparsifyTritonSAEDecoder):
+                codebook_dtype = self.decompress.W_dec_T.dtype
+            else:
+                codebook_dtype = torch.float32
+            top_mags = torch.ones_like(top_indices, dtype=codebook_dtype)
         h = self.decompress(top_indices, top_mags)
         if self.normalize_reconstruction:
             h = torch.nn.functional.normalize(h, p=2, dim=-1, eps=1e-12)
@@ -1026,9 +1039,15 @@ class SparseTopKSAEDocumentBottleneck(BaseDocumentBottleneck):
         if isinstance(compressed, torch.Tensor):
             return compressed
         top_indices, top_mags = compressed
+        if self.binary:
+            return top_indices.to(torch.int32)
         return torch.cat([top_indices.to(top_mags.dtype), top_mags], dim=-1)
 
     def unpack(self, packed: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self.binary:
+            indices = packed.to(torch.long)
+            mags = torch.ones_like(indices, dtype=torch.float32)
+            return indices, mags
         k = self.k
         indices = packed[..., :k].to(torch.long)
         mags = packed[..., k:]
@@ -1070,6 +1089,7 @@ class ModernBertMiceConfig(ModernBertConfig):
         doc_sae_aux_loss_weight: float = 0.0,
         doc_sae_normalize_codebook: bool = True,
         doc_sae_normalize_reconstruction: bool = False,
+        doc_sae_binary: bool = False,
         doc_norm_mode: str = "mean_l2",
         use_cross_attn: bool = True,
         head_type: str = "linear",
@@ -1150,12 +1170,14 @@ class ModernBertMiceConfig(ModernBertConfig):
             self.doc_sae_aux_loss_weight = doc_sae_aux_loss_weight
             self.doc_sae_normalize_codebook = doc_sae_normalize_codebook
             self.doc_sae_normalize_reconstruction = doc_sae_normalize_reconstruction
+            self.doc_sae_binary = doc_sae_binary
             self._bottleneck_type = "sae"
         else:
             self.doc_bottleneck_dim = None
             self.doc_sae_features = None
             self.doc_sae_k = None
             self.doc_sae_normalize_reconstruction = False
+            self.doc_sae_binary = False
             self._bottleneck_type = None
 
         assert doc_norm_mode in ("mean_l2", "l2"), (
@@ -1812,6 +1834,7 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
                 normalize_reconstruction=getattr(
                     self.config, "doc_sae_normalize_reconstruction", False
                 ),
+                binary=getattr(self.config, "doc_sae_binary", False),
             )
         else:
             self.bottleneck = None

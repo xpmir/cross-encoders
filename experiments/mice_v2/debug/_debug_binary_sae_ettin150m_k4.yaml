@@ -1,0 +1,50 @@
+id: debug_binary_sae_ettin150m_k4
+title: "Debug Binary Top-k SAE Pretraining on Ettin-150m (k=4)"
+description:
+    💡 Fast debug config for Binary Top-k SAE (BinaryTopKSAE) pretraining on contextualized
+    representations from pretrained MICE-Ettin-150m (train_micev2_ettin150m_l0).
+
+module: MICE.experiments.sae_training
+load_from_experiment:
+    id: train_micev2_ettin150m_l0
+pre_experiment: pre_experiment
+
+encode_batch_size: 32
+requirements:
+    preprocessing: duration=30m & cpu(cores=8, mem=16G) & cuda(mem=30G) * 1
+    learning: duration=30m & cpu(cores=8, mem=16G) & cuda(mem=30G) * 1
+    eval: duration=15m & cpu(cores=4, mem=16G) & cuda(mem=20G) * 1
+
+fabric:
+    precision: bf16-mixed
+
+recipe:
+    dataset_source: cross_encoder.ettin_reranker_v1_data
+    ettin_subsets:
+        - agnews
+    max_cached_tokens: 100_000
+    max_doc_length: 512
+    batch_size: 512
+    lr: 3.0e-4
+    epochs: 5
+    warmup_ratio: 0.05
+    k_schedule: "0.0:16,0.1:8,0.2:4"
+    scale_coef: 0.001
+    tau_init: 10.0
+    tau_max: 20.0
+    clamp_b_enc: 2.0
+    sae:
+        features: 4096
+        k: 4
+        binary: true
+        backend: native
+    aux_k: 32
+    aux_coef: 0.1
+    dead_steps: 100
+
+evaluation:
+    n_samples: 10
+    batch_size: 8
+    max_length: 256
+    token_chunk_size: 256
+    k_values: [1, 2, 4, 8, 16]

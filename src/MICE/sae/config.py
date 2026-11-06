@@ -115,6 +115,22 @@ class SAERecipeTaskConfig(Config):
     val_strategy: Param[str] = field(default="tail", ignore_default=True)
     """Splitting strategy for validation tokens ('tail' for document-level holdout or 'random')."""
 
+    # Binary SAE and progressive annealing options
+    k_schedule: Param[Optional[str]] = field(default=None, ignore_default=True)
+    """Optional k-annealing schedule during training (e.g., '0.0:16,0.1:8,0.2:4')."""
+
+    scale_coef: Param[float] = field(default=1e-3, ignore_default=True)
+    """Weight coefficient for decoder atom mean squared norm regularizer."""
+
+    tau_init: Param[float] = field(default=10.0, ignore_default=True)
+    """Initial encoder temperature scale for binary SAE."""
+
+    tau_max: Param[float] = field(default=20.0, ignore_default=True)
+    """Maximum upper clamp on encoder temperature scale to avoid sigmoid saturation."""
+
+    clamp_b_enc: Param[float] = field(default=2.0, ignore_default=True)
+    """Maximum absolute bound for encoder bias clamp [-clamp_b_enc, clamp_b_enc]."""
+
 
 @configuration()
 class SAERecipeConfig:
@@ -156,6 +172,13 @@ class SAERecipeConfig:
     val_steps: GridSearch[int] = 500
     val_batch_size: GridSearch[int] = 4096
     val_strategy: GridSearch[str] = "tail"
+
+    # Binary SAE and progressive annealing options
+    k_schedule: GridSearch[Optional[str]] = None
+    scale_coef: GridSearch[float] = 1e-3
+    tau_init: GridSearch[float] = 10.0
+    tau_max: GridSearch[float] = 20.0
+    clamp_b_enc: GridSearch[float] = 2.0
 
     sae: Optional["SaeConfig"] = None
     """Optional embedded SaeConfig (used when defined inside recipe in standalone SAE experiments)."""
@@ -199,6 +222,11 @@ class SAERecipeConfig:
             val_steps=self.val_steps,
             val_batch_size=self.val_batch_size,
             val_strategy=self.val_strategy,
+            k_schedule=self.k_schedule,
+            scale_coef=self.scale_coef,
+            tau_init=self.tau_init,
+            tau_max=self.tau_max,
+            clamp_b_enc=self.clamp_b_enc,
         )
 
     @classmethod
@@ -226,6 +254,9 @@ class SaeConfig:
     normalize_reconstruction: GridSearch[bool] = False
     """Whether to L2-normalize document representations after SAE reconstruction."""
 
+    binary: GridSearch[bool] = False
+    """Whether to use discrete binary activations (g_i = 1.0) in SAE bottleneck."""
+
     recipe: SAERecipeConfig = attr.Factory(SAERecipeConfig)
     """Hyperparameters for SAE pretraining (LightOn SlideOn defaults)."""
 
@@ -239,6 +270,7 @@ class SaeConfig:
             k=self.k,
             backend=self.backend,
             normalize_reconstruction=self.normalize_reconstruction,
+            binary=self.binary,
         )
 
 

@@ -1,6 +1,7 @@
 """Unit tests for Sparse Autoencoder (SAE) training module, data streaming, and MICE grafting."""
 
 import json
+import math
 import random
 
 import numpy as np
@@ -15,7 +16,8 @@ from MICE.modeling.mice_v2.modernbert_hf import (
 )
 from MICE.sae.config import SAERecipeTaskConfig
 from MICE.sae.data import TokenBatches, TokenCache
-from MICE.sae.model import TopKSAE
+from MICE.sae.model import BinaryTopKSAE, TopKSAE
+from MICE.sae.tasks import parse_k_schedule
 
 
 def test_topk_sae_forward_and_shapes():
@@ -946,3 +948,260 @@ def test_train_sae_validation_loop(tmp_path):
 
     # Check that TensorBoard logs were produced
     assert any(logpath.glob("events.out.tfevents.*"))
+
+
+def test_binary_topk_sae_forward_and_shapes():
+    """Verify BinaryTopKSAE forward output shapes, unit-norm output, and STE gradient propagation."""
+    B, D, M, K = 8, 32, 64, 4
+    model = BinaryTopKSAE(d_model=D, features=M, k=K, seed=42)
+
+    x = torch.randn(B, D)
+    loss, recon, values, indices, rec_loss, aux, scale = model(x)
+
+    assert recon.shape == (B, D), f"Expected recon shape {(B, D)}, got {recon.shape}"
+    assert values.shape == (B, K), f"Expected values shape {(B, K)}, got {values.shape}"
+    assert indices.shape == (B, K), (
+        f"Expected indices shape {(B, K)}, got {indices.shape}"
+    )
+
+    # Soft gates must be probabilities in (0, 1)
+    assert (values > 0.0).all() and (values < 1.0).all()
+
+    # Reconstructed representations must be unit-normalized on S^(d-1)
+    recon_norms = recon.norm(dim=-1)
+    assert torch.allclose(recon_norms, torch.ones_like(recon_norms), atol=1e-5)
+
+    # Cosine reconstruction loss 1 - <x, recon> must be in [0, 2]
+    assert 0.0 <= rec_loss.item() <= 2.0
+    assert loss >= rec_loss
+
+    # Verify STE gradient flow back to encoder and decoder parameters
+    loss.backward()
+    assert model.W_enc.grad is not None and not torch.allclose(
+        model.W_enc.grad, torch.zeros_like(model.W_enc.grad)
+    ), "W_enc must receive STE gradients"
+    assert model.b_enc.grad is not None and not torch.allclose(
+        model.b_enc.grad, torch.zeros_like(model.b_enc.grad)
+    ), "b_enc must receive STE gradients"
+    assert model.log_tau.grad is not None and model.log_tau.grad != 0.0, (
+        "log_tau must receive gradients"
+    )
+    assert model.W_dec.grad is not None and not torch.allclose(
+        model.W_dec.grad, torch.zeros_like(model.W_dec.grad)
+    ), "W_dec must receive gradients"
+
+
+def test_binary_topk_sae_aux_loss_on_dead_latents():
+    """Verify that spherical tangent-space AuxK activates when latents exceed dead_steps."""
+    B, D, M, K = 4, 16, 32, 4
+    model = BinaryTopKSAE(
+        d_model=D,
+        features=M,
+        k=K,
+        aux_k=8,
+        aux_coef=0.1,
+        dead_steps=10,
+        seed=42,
+    )
+
+    x = torch.randn(B, D)
+
+    # Initially no dead latents
+    _, _, _, _, _, aux_clean, _ = model(x)
+    assert aux_clean == 0.0, "AuxK loss must be zero when no latents are dead"
+
+    # Age all latents past dead_steps
+    model.steps_since_fired.fill_(15)
+    loss_dead, _, _, _, rec_dead, aux_dead, _ = model(x)
+    assert aux_dead > 0.0, (
+        "Spherical AuxK loss must be positive when dead latents exist"
+    )
+    assert loss_dead > rec_dead, "Total loss must include auxiliary penalty"
+
+
+def test_binary_topk_sae_scale_loss_and_unconstrained_norms():
+    """Verify dictionary mean-norm regularization and unconstrained atom norm dynamics."""
+    B, D, M, K = 4, 16, 32, 4
+    model = BinaryTopKSAE(d_model=D, features=M, k=K, scale_coef=1.0, seed=42)
+
+    # Scale loss at initial unit norm should be ~ 0
+    _, _, _, _, _, _, scale_init = model(torch.randn(B, D))
+    assert scale_init.item() < 1e-4, (
+        f"Scale loss should be near 0 at unit norm, got {scale_init}"
+    )
+
+    # Artificially expand atom norms
+    with torch.no_grad():
+        model.W_dec.mul_(2.0)  # Average squared norm becomes 4.0
+    _, _, values, indices, _, _, scale_expanded = model(torch.randn(B, D))
+    # (4.0 - 1.0)^2 = 9.0
+    assert torch.isclose(scale_expanded, torch.tensor(9.0), atol=0.1)
+
+    # after_step must NOT reset atom norms to 1.0 (norms are unconstrained)
+    model.b_enc.data.fill_(10.0)  # Exceed clamp bound
+    model.log_tau.data.fill_(10.0)  # Exceed tau_max
+    model.after_step(values, indices)
+
+    norms_after = model.W_dec.norm(dim=-1)
+    assert not torch.allclose(norms_after, torch.ones_like(norms_after), atol=0.1), (
+        "Decoder atom norms must remain unconstrained after after_step"
+    )
+
+    # Encoder parameters must be clamped
+    assert (model.b_enc <= model.clamp_b_enc).all() and (
+        model.b_enc >= -model.clamp_b_enc
+    ).all()
+    assert model.log_tau.item() <= math.log(model.tau_max) + 1e-5
+
+
+def test_parse_k_schedule():
+    """Verify parse_k_schedule parses comma-separated fraction:k pairs correctly."""
+    assert parse_k_schedule(None) is None
+    assert parse_k_schedule("") is None
+
+    schedule = parse_k_schedule("0.0:16, 0.1:8, 0.2:4")
+    assert schedule == [(0.0, 16), (0.1, 8), (0.2, 4)]
+
+    # Out of order schedule is sorted by fraction
+    schedule_unsorted = parse_k_schedule("0.2:4, 0.0:16, 0.1:8")
+    assert schedule_unsorted == [(0.0, 16), (0.1, 8), (0.2, 4)]
+
+
+def test_binary_sae_bottleneck_pack_unpack_and_mice_grafting(tmp_path):
+    """Verify SparseTopKSAEDocumentBottleneck with binary=True and MICE V2 grafting."""
+    d_model, features, k = 16, 32, 4
+    bottleneck = SparseTopKSAEDocumentBottleneck(
+        in_features=d_model,
+        num_features=features,
+        k=k,
+        out_features=d_model,
+        binary=True,
+    )
+    assert bottleneck.storage_dim == k, (
+        f"Expected storage_dim={k}, got {bottleneck.storage_dim}"
+    )
+
+    h = torch.randn(2, 5, d_model)
+    top_indices, top_mags = bottleneck.encode(h)
+    assert top_indices.shape == (2, 5, k)
+    assert (top_mags == 1.0).all(), "Binary SAE active magnitudes must be 1.0"
+
+    # Packing and unpacking
+    packed = bottleneck.pack((top_indices, top_mags))
+    assert packed.shape == (2, 5, k)
+    unpacked_idx, unpacked_mags = bottleneck.unpack(packed)
+    assert torch.equal(top_indices, unpacked_idx)
+
+    # Decoding must produce L2-normalized vectors
+    decomp = bottleneck.decode((top_indices, top_mags))
+    assert decomp.shape == (2, 5, d_model)
+    decomp_norms = decomp.norm(dim=-1)
+    assert torch.allclose(decomp_norms, torch.ones_like(decomp_norms), atol=1e-5)
+
+    # Test saving state from BinaryTopKSAE and grafting into MICE model
+    binary_sae = BinaryTopKSAE(d_model=d_model, features=features, k=k, seed=42)
+    sae_path = tmp_path / "sae.safetensors"
+    binary_sae.save_bottleneck_state(sae_path)
+    assert sae_path.exists()
+
+    with safetensors.torch.safe_open(str(sae_path), framework="pt") as f:
+        keys = set(f.keys())
+        assert "head.W_enc" in keys
+        assert "head.W_dec" in keys
+        assert "head.b_enc" in keys
+        assert "head.log_tau" in keys
+
+
+def test_train_sae_binary_execution(tmp_path):
+    """Verify end-to-end TrainSAE execution with BinaryTopKSAE and k-annealing."""
+    from MICE.modeling.mice_v2.modernbert_xpm import SaeConfig as ModernBertSaeConfig
+    from xpm_torch.configuration import FabricConfiguration
+    from MICE.sae.tasks import SAETokenCache, TrainSAE
+
+    total_tokens, d_model = 1000, 16
+    raw = np.random.randn(total_tokens, d_model).astype(np.float16)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / "tokens.bin").write_bytes(raw.tobytes())
+    (cache_dir / "manifest.json").write_text(
+        json.dumps({"d_model": d_model, "total_tokens": total_tokens})
+    )
+
+    recipe = SAERecipeTaskConfig.C(
+        sae=ModernBertSaeConfig.C(features=32, k=4, binary=True),
+        load_from_experiment="dummy_binary_model",
+        batch_size=50,
+        epochs=2,
+        val_tokens=100,
+        val_steps=2,
+        val_batch_size=50,
+        val_strategy="tail",
+        k_schedule="0.0:4,0.5:2",
+    )
+
+    output_dir = tmp_path / "output_binary"
+    logpath = tmp_path / "runs_binary"
+
+    task_obj = TrainSAE.__new__(TrainSAE)
+    task_obj.token_cache = SAETokenCache.C(
+        path=cache_dir,
+        d_model=d_model,
+        total_tokens=total_tokens,
+    )
+    task_obj.recipe = recipe
+    task_obj.fabric_config = FabricConfiguration.C(devices="1", precision="32-true")
+    task_obj.output_dir = output_dir
+    task_obj.logpath = logpath
+    task_obj.log_steps = 2
+    task_obj.save_steps = 100
+
+    task_obj.execute()
+
+    # Check saved artifacts
+    final_dir = output_dir / "final"
+    assert (final_dir / "sae.safetensors").exists()
+    assert (final_dir / "config.json").exists()
+    cfg = json.loads((final_dir / "config.json").read_text())
+    assert cfg["binary"] is True
+    assert cfg["k"] == 4
+
+    # Verify metrics logged
+    metrics_file = output_dir / "metrics.jsonl"
+    assert metrics_file.exists()
+    lines = [json.loads(line) for line in metrics_file.read_text().splitlines() if line]
+    train_lines = [entry for entry in lines if entry.get("split") != "val"]
+    assert len(train_lines) > 0
+    last_metric = train_lines[-1]
+    assert "cos_sim" in last_metric
+    assert "gate_mean" in last_metric
+    assert "norms_mean" in last_metric
+    assert "redundancy" in last_metric
+
+
+def test_binary_sae_experiment_yaml_validation():
+    """Verify that experiments/mice_v2/ablations/train_binary_sae_ettin150m_k4.yaml loads and validates."""
+    import yaml
+    from pathlib import Path
+    from experimaestro.experiments.grid import generate_grid
+    from experimaestro.utils.config import validate_attrs
+    from MICE.experiments.sae_training import SAETrainingConfig
+
+    yaml_path = Path("experiments/mice_v2/ablations/train_binary_sae_ettin150m_k4.yaml")
+    assert yaml_path.exists(), f"{yaml_path} must exist"
+    with yaml_path.open() as f:
+        raw_dict = yaml.safe_load(f)
+
+    raw_cfg = validate_attrs(SAETrainingConfig, raw_dict)
+    all_cfgs, _ = generate_grid(raw_cfg)
+    cfg = all_cfgs[0]
+
+    assert cfg.id == "train_binary_sae_ettin150m_k4"
+    assert cfg.recipe.sae.binary is True
+    assert cfg.recipe.sae.k == 4
+    assert cfg.recipe.k_schedule == "0.0:16,0.1:8,0.2:4"
+    assert cfg.recipe.scale_coef == 0.001
+
+    task_recipe = cfg.get_task_recipe(load_from_experiment="train_micev2_ettin150m_l0")
+    assert task_recipe.sae.binary is True
+    assert task_recipe.sae.k == 4
+    assert task_recipe.k_schedule == "0.0:16,0.1:8,0.2:4"

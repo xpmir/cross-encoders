@@ -221,6 +221,8 @@ def resolve_sae_weights_file(
                             metadata["features"] = cfg_data["features"]
                         if "k" in cfg_data:
                             metadata["sae_k"] = cfg_data["k"]
+                        if "binary" in cfg_data:
+                            metadata["binary"] = cfg_data["binary"]
                         if "d_model" in cfg_data:
                             metadata["d_model"] = cfg_data["d_model"]
                         if "recipe" in cfg_data:
@@ -283,6 +285,7 @@ def load_mice_model_with_sae(
     features = sae_metadata.get("features", 32768)
     d_model = sae_metadata.get("d_model", 768)
     default_k = sae_metadata.get("sae_k", 32)
+    is_binary = sae_metadata.get("binary", False)
 
     if n_ctx is None:
         n_ctx = determine_default_n_ctx(mice_source)
@@ -341,22 +344,32 @@ def load_mice_model_with_sae(
     # Attach SparseTopKSAEDocumentBottleneck if not already present
     if getattr(model, "bottleneck", None) is None:
         logger.info(
-            f"Attaching SparseTopKSAEDocumentBottleneck (features={features}, d_model={d_model}, k={default_k})..."
+            f"Attaching SparseTopKSAEDocumentBottleneck (features={features}, d_model={d_model}, k={default_k}, binary={is_binary})..."
         )
-        norm_recon = getattr(model.config, "doc_sae_normalize_reconstruction", False)
+        norm_recon = (
+            getattr(model.config, "doc_sae_normalize_reconstruction", False)
+            or is_binary
+        )
         model.bottleneck = SparseTopKSAEDocumentBottleneck(
             in_features=d_model,
             num_features=features,
             k=default_k,
             out_features=d_model,
-            use_pre_bias=True,
+            use_pre_bias=not is_binary,
             backend="native",
             normalize_reconstruction=norm_recon,
+            binary=is_binary,
         )
         model.config.doc_sae_features = features
         model.config.doc_sae_k = default_k
         model.config.doc_sae_normalize_reconstruction = norm_recon
+        model.config.doc_sae_binary = is_binary
         model.config.bottleneck_type = "sae"
+    elif is_binary:
+        model.bottleneck.binary = True
+        model.bottleneck.normalize_reconstruction = True
+        model.config.doc_sae_binary = True
+        model.config.doc_sae_normalize_reconstruction = True
 
     # Graft trained SAE weights
     logger.info(
@@ -364,6 +377,12 @@ def load_mice_model_with_sae(
     )
     with safetensors.torch.safe_open(str(sae_file), framework="pt") as f:
         keys = set(f.keys())
+        if not is_binary and ("head.log_tau" in keys or "log_tau" in keys):
+            is_binary = True
+            model.bottleneck.binary = True
+            model.bottleneck.normalize_reconstruction = True
+            model.config.doc_sae_binary = True
+            model.config.doc_sae_normalize_reconstruction = True
 
         def get_t(name: str):
             if f"head.{name}" in keys:

@@ -21,9 +21,25 @@ from MICE.sae.data import (
     TokenCache,
     stream_document_texts,
 )
-from MICE.sae.model import TopKSAE
+from MICE.sae.model import BinaryTopKSAE, TopKSAE
 
 logger = logging.getLogger("mice.sae.tasks")
+
+
+def parse_k_schedule(
+    schedule_str: Optional[str],
+) -> Optional[List[tuple[float, int]]]:
+    """Parses a comma-separated schedule of progress_fraction:k (e.g. '0.0:16,0.1:8,0.2:4')."""
+    if not schedule_str:
+        return None
+    entries = []
+    for part in schedule_str.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        frac_str, k_str = part.split(":")
+        entries.append((float(frac_str), int(k_str)))
+    return sorted(entries, key=lambda x: x[0])
 
 
 class SAETokenCache(Config):
@@ -493,18 +509,34 @@ class TrainSAE(Task):
 
         features = recipe.sae.features if recipe.sae.features is not None else 32768
         k = recipe.sae.k if recipe.sae.k is not None else 32
+        is_binary = recipe.sae.binary
 
-        model = TopKSAE(
-            d_model=cache.d_model,
-            features=features,
-            k=k,
-            aux_k=recipe.aux_k,
-            aux_coef=recipe.aux_coef,
-            dead_steps=recipe.dead_steps,
-            balance_weight=recipe.balance_weight,
-            balance_temperature=recipe.balance_temperature,
-            seed=recipe.seed,
-        ).to(device)
+        if is_binary:
+            model = BinaryTopKSAE(
+                d_model=cache.d_model,
+                features=features,
+                k=k,
+                aux_k=recipe.aux_k,
+                aux_coef=recipe.aux_coef,
+                scale_coef=recipe.scale_coef,
+                dead_steps=recipe.dead_steps,
+                tau_init=recipe.tau_init,
+                tau_max=recipe.tau_max,
+                clamp_b_enc=recipe.clamp_b_enc,
+                seed=recipe.seed,
+            ).to(device)
+        else:
+            model = TopKSAE(
+                d_model=cache.d_model,
+                features=features,
+                k=k,
+                aux_k=recipe.aux_k,
+                aux_coef=recipe.aux_coef,
+                dead_steps=recipe.dead_steps,
+                balance_weight=recipe.balance_weight,
+                balance_temperature=recipe.balance_temperature,
+                seed=recipe.seed,
+            ).to(device)
 
         # 1. Initialize dictionary atoms from sampled training tokens
         logger.info(
@@ -526,9 +558,16 @@ class TrainSAE(Task):
 
         # 3. Initialize b_dec with the mean of the first token batch (LightOn recipe)
         first_batch = next(batcher)
-        batch_mean = first_batch.mean(dim=0)
-        with torch.no_grad():
-            model.b_dec.copy_(batch_mean)
+        if isinstance(model, TopKSAE):
+            batch_mean = first_batch.mean(dim=0)
+            with torch.no_grad():
+                model.b_dec.copy_(batch_mean)
+
+        k_schedule = parse_k_schedule(recipe.k_schedule)
+        if k_schedule:
+            logger.info(
+                f"[TrainSAE] Using progressive k-annealing schedule: {k_schedule}"
+            )
 
         optimizer = torch.optim.AdamW(
             model.parameters(),
@@ -582,6 +621,14 @@ class TrainSAE(Task):
         pending_batch: Optional[torch.Tensor] = first_batch
         with tqdm(total=total_steps, desc="Training SAE", unit="step") as pbar:
             for step in range(total_steps):
+                if k_schedule:
+                    progress = float(step) / float(max(1, total_steps))
+                    curr_k = k_schedule[0][1]
+                    for thresh, sched_k in k_schedule:
+                        if progress >= thresh:
+                            curr_k = sched_k
+                    model.k = curr_k
+
                 x = pending_batch if pending_batch is not None else next(batcher)
                 pending_batch = None
 
@@ -666,7 +713,10 @@ class TrainSAE(Task):
                         effective_dims = float(entropy.exp().item())
 
                         terms = values.unsqueeze(-1) * model.W_dec[indices]
-                        cum_recon = terms.cumsum(dim=1) + model.b_dec
+                        b_dec_term = model.b_dec if isinstance(model, TopKSAE) else 0.0
+                        cum_recon = terms.cumsum(dim=1) + b_dec_term
+                        if is_binary:
+                            cum_recon = F.normalize(cum_recon, p=2, dim=-1, eps=1e-8)
 
                         var_denom = variance.clamp_min(1e-12)
                         cutoffs = sorted(
@@ -698,13 +748,82 @@ class TrainSAE(Task):
                             "lr": current_lr,
                         }
 
+                        if is_binary:
+                            cos_sim = float(
+                                F.cosine_similarity(
+                                    recon.float(), x.float(), dim=-1, eps=1e-8
+                                )
+                                .mean()
+                                .item()
+                            )
+                            gate_mean = float(values.mean().item())
+                            gate_min = float(values.min().item())
+                            gate_max = float(values.max().item())
+                            dec_norms = model.W_dec.norm(dim=-1)
+                            norm_mean = float(dec_norms.mean().item())
+                            norm_std = float(dec_norms.std().item())
+                            norm_min = float(dec_norms.min().item())
+                            norm_max = float(dec_norms.max().item())
+
+                            if model.k >= 2:
+                                sub_k = min(model.k, indices.size(-1))
+                                sub_idx = indices[: min(256, indices.size(0)), :sub_k]
+                                sub_atoms = F.normalize(
+                                    model.W_dec[sub_idx], p=2, dim=-1
+                                )
+                                sim_mat = torch.bmm(
+                                    sub_atoms, sub_atoms.transpose(1, 2)
+                                )
+                                triu_idx = torch.triu_indices(
+                                    sub_k, sub_k, offset=1, device=device
+                                )
+                                redundancy = float(
+                                    sim_mat[:, triu_idx[0], triu_idx[1]].mean().item()
+                                )
+                            else:
+                                redundancy = 0.0
+
+                            metrics.update(
+                                {
+                                    "cos_sim": cos_sim,
+                                    "gate_mean": gate_mean,
+                                    "gate_min": gate_min,
+                                    "gate_max": gate_max,
+                                    "norms_mean": norm_mean,
+                                    "norms_std": norm_std,
+                                    "norms_min": norm_min,
+                                    "norms_max": norm_max,
+                                    "redundancy": redundancy,
+                                    "current_k": model.k,
+                                }
+                            )
+
                     with (self.output_dir / "metrics.jsonl").open("a") as f:
                         f.write(json.dumps(metrics) + "\n")
                     if writer is not None:
                         writer.add_scalar("loss/total", metrics["loss"], step + 1)
                         writer.add_scalar("loss/mse", metrics["mse"], step + 1)
                         writer.add_scalar("loss/aux", metrics["aux"], step + 1)
-                        writer.add_scalar("loss/balance", metrics["balance"], step + 1)
+                        if is_binary:
+                            writer.add_scalar(
+                                "loss/scale", metrics["balance"], step + 1
+                            )
+                            writer.add_scalar("sae/cosine_sim", cos_sim, step + 1)
+                            writer.add_scalar("sae/gate/mean", gate_mean, step + 1)
+                            writer.add_scalar("sae/gate/min", gate_min, step + 1)
+                            writer.add_scalar("sae/gate/max", gate_max, step + 1)
+                            writer.add_scalar("sae/norms/mean", norm_mean, step + 1)
+                            writer.add_scalar("sae/norms/std", norm_std, step + 1)
+                            writer.add_scalar("sae/norms/min", norm_min, step + 1)
+                            writer.add_scalar("sae/norms/max", norm_max, step + 1)
+                            writer.add_scalar(
+                                "sae/intra_token_redundancy", redundancy, step + 1
+                            )
+                            writer.add_scalar("sae/current_k", model.k, step + 1)
+                        else:
+                            writer.add_scalar(
+                                "loss/balance", metrics["balance"], step + 1
+                            )
                         writer.add_scalar("sae/fvu", metrics["fvu"], step + 1)
                         writer.add_scalar(
                             "sae/dead_latents_pct",
@@ -723,14 +842,25 @@ class TrainSAE(Task):
                             )
                         writer.add_scalar("optim/lr", metrics["lr"], step + 1)
 
-                    pbar.set_postfix(
-                        {
-                            "fvu": f"{fvu:.4f}",
-                            "k90": f"{k90:.1f}",
-                            "dead": f"{dead_pct:.1f}%",
-                        },
-                        refresh=False,
-                    )
+                    if is_binary:
+                        pbar.set_postfix(
+                            {
+                                "cos": f"{cos_sim:.4f}",
+                                "k": f"{model.k}",
+                                "fvu": f"{fvu:.4f}",
+                                "dead": f"{dead_pct:.1f}%",
+                            },
+                            refresh=False,
+                        )
+                    else:
+                        pbar.set_postfix(
+                            {
+                                "fvu": f"{fvu:.4f}",
+                                "k90": f"{k90:.1f}",
+                                "dead": f"{dead_pct:.1f}%",
+                            },
+                            refresh=False,
+                        )
 
                 # In-training validation on held-out test tokens
                 if (
@@ -781,6 +911,7 @@ class TrainSAE(Task):
             "features": features,
             "k": k,
             "d_model": cache.d_model,
+            "binary": is_binary,
             "load_from_experiment": recipe.load_from_experiment,
             "steps": total_steps,
             "val_tokens": val_count if has_val else 0,
