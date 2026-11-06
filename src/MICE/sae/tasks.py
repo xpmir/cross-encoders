@@ -814,9 +814,10 @@ class TrainSAE(Task):
                             writer.add_scalar("sae/gate/min", gate_min, step + 1)
                             writer.add_scalar("sae/gate/max", gate_max, step + 1)
                             writer.add_scalar("sae/norms/mean", norm_mean, step + 1)
-                            writer.add_scalar("sae/norms/std", norm_std, step + 1)
-                            writer.add_scalar("sae/norms/min", norm_min, step + 1)
-                            writer.add_scalar("sae/norms/max", norm_max, step + 1)
+                            if hasattr(writer, "add_histogram"):
+                                writer.add_histogram(
+                                    "sae/norms", dec_norms.detach().cpu(), step + 1
+                                )
                             writer.add_scalar(
                                 "sae/intra_token_redundancy", redundancy, step + 1
                             )
