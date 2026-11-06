@@ -504,6 +504,9 @@ class TrainSAE(Task):
             balance_weight=recipe.balance_weight,
             balance_temperature=recipe.balance_temperature,
             seed=recipe.seed,
+            normalize_reconstruction=recipe.sae.normalize_reconstruction
+            if recipe.sae is not None
+            else False,
         ).to(device)
 
         # 1. Initialize dictionary atoms from sampled training tokens
@@ -667,6 +670,8 @@ class TrainSAE(Task):
 
                         terms = values.unsqueeze(-1) * model.W_dec[indices]
                         cum_recon = terms.cumsum(dim=1) + model.b_dec
+                        if model.normalize_reconstruction:
+                            cum_recon = F.normalize(cum_recon, dim=-1, eps=1e-12)
 
                         var_denom = variance.clamp_min(1e-12)
                         cutoffs = sorted(

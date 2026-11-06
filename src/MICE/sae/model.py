@@ -37,6 +37,7 @@ class TopKSAE(nn.Module):
         balance_weight: float = 0.0,
         balance_temperature: float = 1.0,
         seed: int = 42,
+        normalize_reconstruction: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
@@ -48,6 +49,7 @@ class TopKSAE(nn.Module):
         self.balance_weight = balance_weight
         self.balance_temperature = balance_temperature
         self.seed = seed
+        self.normalize_reconstruction = normalize_reconstruction
 
         # Decoder codebook: (features, d_model), unit L2 norm per row
         decoder = F.normalize(torch.randn(features, d_model), dim=-1)
@@ -123,6 +125,8 @@ class TopKSAE(nn.Module):
 
         # Reconstruction: sum_k values_k * W_dec[indices_k] + b_dec
         recon = (values.unsqueeze(-1) * self.W_dec[indices]).sum(dim=1) + self.b_dec
+        if self.normalize_reconstruction:
+            recon = F.normalize(recon, dim=-1, eps=1e-12)
         mse = (recon.float() - x.float()).square().mean()
 
         aux = mse.new_zeros(())

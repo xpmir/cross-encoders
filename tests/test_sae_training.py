@@ -36,6 +36,45 @@ def test_topk_sae_forward_and_shapes():
     assert loss >= mse, "Total loss must be at least MSE loss"
 
 
+def test_topk_sae_normalize_reconstruction_and_gradients():
+    """Verify that normalize_reconstruction=True projects recon onto unit sphere and gradients flow."""
+    B, D, M, K = 8, 32, 64, 8
+    model = TopKSAE(
+        d_model=D,
+        features=M,
+        k=K,
+        seed=42,
+        normalize_reconstruction=True,
+    )
+
+    x = F.normalize(torch.randn(B, D), dim=-1)
+    loss, recon, values, indices, mse, aux, balance = model(x)
+
+    # 1. Output vectors must have unit norm
+    norms = recon.norm(dim=-1)
+    assert torch.allclose(norms, torch.ones_like(norms), atol=1e-5)
+
+    # 2. Backward gradients flow to all trainable parameters
+    loss.backward()
+    for name, p in [
+        ("W_enc", model.W_enc),
+        ("W_dec", model.W_dec),
+        ("b_enc", model.b_enc),
+        ("b_dec", model.b_dec),
+    ]:
+        assert p.grad is not None, f"Gradient for {name} must not be None"
+        assert torch.isfinite(p.grad).all(), f"Gradient for {name} must be finite"
+
+    # 3. Step and after_step
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
+    model.project_decoder_gradient()
+    optimizer.step()
+    model.after_step(values, indices)
+
+    dec_norms = model.W_dec.norm(dim=-1)
+    assert torch.allclose(dec_norms, torch.ones_like(dec_norms), atol=1e-5)
+
+
 def test_topk_sae_aux_loss_on_dead_latents():
     """Verify that AuxK loss activates when latents exceed dead_steps threshold."""
     B, D, M, K = 4, 16, 32, 4
