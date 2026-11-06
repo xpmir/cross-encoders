@@ -514,7 +514,8 @@ class TrainSAE(Task):
         hierarchical_cutoffs = None
         if recipe.hierarchical:
             hierarchical_cutoffs = (
-                recipe.hierarchical_cutoffs or default_hierarchical_cutoffs(k)
+                recipe.hierarchical_cutoffs
+                or default_hierarchical_cutoffs(k, binary=is_binary)
             )
             logger.info(
                 f"[TrainSAE] Hierarchical reconstruction loss enabled with cutoffs={hierarchical_cutoffs} (mode={recipe.hierarchical_mode})"
@@ -533,6 +534,8 @@ class TrainSAE(Task):
                 tau_max=recipe.tau_max,
                 clamp_b_enc=recipe.clamp_b_enc,
                 seed=recipe.seed,
+                hierarchical_cutoffs=hierarchical_cutoffs,
+                hierarchical_mode=recipe.hierarchical_mode,
             ).to(device)
         else:
             model = TopKSAE(
@@ -850,8 +853,8 @@ class TrainSAE(Task):
                             writer.add_scalar(
                                 "loss/balance", metrics["balance"], step + 1
                             )
-                            for c_key, mse_c in truncated_mse.items():
-                                writer.add_scalar(f"loss/{c_key}", mse_c, step + 1)
+                        for c_key, mse_c in truncated_mse.items():
+                            writer.add_scalar(f"loss/{c_key}", mse_c, step + 1)
                         writer.add_scalar("sae/fvu", metrics["fvu"], step + 1)
                         writer.add_scalar(
                             "sae/dead_latents_pct",

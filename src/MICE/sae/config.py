@@ -9,9 +9,14 @@ from xpm_torch.module import ModuleLoader
 from MICE.modeling.mice_v2.modernbert_xpm import SaeConfig as ModernBertSaeConfig
 
 
-def default_hierarchical_cutoffs(k: int) -> List[int]:
-    """Return default power-of-two cutoffs starting at 4 up to k."""
-    return sorted(set([c for c in [4, 8, 16, 32, 64, 128] if c <= k] + [k]))
+def default_hierarchical_cutoffs(k: int, binary: bool = False) -> List[int]:
+    """Return default power-of-two cutoffs.
+
+    For binary SAEs (which operate at smaller k e.g. 1..16), powers of 2 start at 1.
+    For standard SAEs, powers of 2 start at 4 up to k.
+    """
+    candidates = [1, 2, 4, 8, 16, 32, 64, 128] if binary else [4, 8, 16, 32, 64, 128]
+    return sorted(set([c for c in candidates if c <= k] + [k]))
 
 
 class SAERecipeTaskConfig(Config):
@@ -224,7 +229,8 @@ class SAERecipeConfig:
         resolved_cutoffs = self.hierarchical_cutoffs
         if self.hierarchical and resolved_cutoffs is None:
             k_val = resolved_sae.k if resolved_sae.k is not None else 32
-            resolved_cutoffs = default_hierarchical_cutoffs(k_val)
+            is_bin = getattr(resolved_sae, "binary", False)
+            resolved_cutoffs = default_hierarchical_cutoffs(k_val, binary=is_bin)
 
         return SAERecipeTaskConfig.C(
             sae=resolved_sae,

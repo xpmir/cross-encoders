@@ -14,9 +14,14 @@ import torch.nn.functional as F
 logger = logging.getLogger("mice.sae.model")
 
 
-def default_hierarchical_cutoffs(k: int) -> List[int]:
-    """Return default power-of-two cutoffs starting at 4 up to k."""
-    return sorted(set([c for c in [4, 8, 16, 32, 64, 128] if c <= k] + [k]))
+def default_hierarchical_cutoffs(k: int, binary: bool = False) -> List[int]:
+    """Return default power-of-two cutoffs.
+
+    For binary SAEs (which operate at smaller k e.g. 1..16), powers of 2 start at 1.
+    For standard SAEs, powers of 2 start at 4 up to k.
+    """
+    candidates = [1, 2, 4, 8, 16, 32, 64, 128] if binary else [4, 8, 16, 32, 64, 128]
+    return sorted(set([c for c in candidates if c <= k] + [k]))
 
 
 class TopKSAE(nn.Module):
@@ -272,6 +277,8 @@ class BinaryTopKSAE(nn.Module):
         tau_max: float = 20.0,
         clamp_b_enc: float = 2.0,
         seed: int = 42,
+        hierarchical_cutoffs: Optional[List[int]] = None,
+        hierarchical_mode: str = "mean",
     ):
         super().__init__()
         self.d_model = d_model
@@ -285,6 +292,12 @@ class BinaryTopKSAE(nn.Module):
         self.tau_max = tau_max
         self.clamp_b_enc = clamp_b_enc
         self.seed = seed
+        self.hierarchical_cutoffs = (
+            sorted(set([c for c in hierarchical_cutoffs if c <= k]))
+            if hierarchical_cutoffs
+            else None
+        )
+        self.hierarchical_mode = hierarchical_mode
 
         # Decoder codebook: (features, d_model), initialized unit norm, unconstrained thereafter
         decoder = F.normalize(torch.randn(features, d_model), dim=-1)
@@ -369,11 +382,31 @@ class BinaryTopKSAE(nn.Module):
 
         # 4. Decoder reconstruction: unweighted sum + spherical normalization
         active_atoms = self.W_dec[indices]  # (B, k, d_model)
-        recon_raw = (g.unsqueeze(-1) * active_atoms).sum(dim=1)
-        recon = F.normalize(recon_raw, p=2, dim=-1, eps=1e-8)
+        terms = g.unsqueeze(-1) * active_atoms
 
-        # 5. Cosine reconstruction loss: 1 - <x, x_hat>
-        rec_loss = (1.0 - (x_norm * recon).sum(dim=-1)).mean()
+        if not self.hierarchical_cutoffs:
+            recon_raw = terms.sum(dim=1)
+            recon = F.normalize(recon_raw, p=2, dim=-1, eps=1e-8)
+            # 5. Cosine reconstruction loss: 1 - <x, x_hat>
+            rec_loss = (1.0 - (x_norm * recon).sum(dim=-1)).mean()
+        else:
+            cum_recon_raw = terms.cumsum(dim=1)
+            cum_recon = F.normalize(cum_recon_raw, p=2, dim=-1, eps=1e-8)
+            recon = cum_recon[:, -1]
+
+            # Compute cosine reconstruction loss at each hierarchical cutoff
+            rec_loss_list = [
+                (1.0 - (x_norm * cum_recon[:, min(c, eff_k) - 1]).sum(dim=-1)).mean()
+                for c in self.hierarchical_cutoffs
+                if c <= eff_k
+            ]
+            if not rec_loss_list:
+                rec_loss_list = [(1.0 - (x_norm * recon).sum(dim=-1)).mean()]
+
+            if self.hierarchical_mode == "sum":
+                rec_loss = sum(rec_loss_list)
+            else:
+                rec_loss = sum(rec_loss_list) / len(rec_loss_list)
 
         # 6. Spherical Tangent-Space AuxK loss on dead latents
         aux_loss = rec_loss.new_zeros(())

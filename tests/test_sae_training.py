@@ -1398,3 +1398,114 @@ def test_binary_sae_experiment_yaml_validation():
     assert task_recipe.sae.binary is True
     assert task_recipe.sae.k == 4
     assert task_recipe.k_schedule == "0.0:16,0.1:8,0.2:4"
+
+
+def test_binary_topk_sae_hierarchical_forward_and_gradients():
+    """Verify that BinaryTopKSAE supports hierarchical (Matryoshka) prefix loss with valid STE gradients."""
+    from MICE.sae.model import BinaryTopKSAE
+
+    B, D, M, K = 4, 16, 32, 8
+    model = BinaryTopKSAE(
+        d_model=D,
+        features=M,
+        k=K,
+        hierarchical_cutoffs=[1, 2, 4, 8],
+        hierarchical_mode="mean",
+        seed=42,
+    )
+
+    x = torch.randn(B, D)
+    loss, recon, gates, indices, rec_loss, aux_loss, scale_loss = model(x)
+
+    assert recon.shape == (B, D)
+    # Reconstructed representations must lie on unit sphere S^(D-1)
+    norms = recon.norm(dim=-1)
+    assert torch.allclose(norms, torch.ones_like(norms), atol=1e-5)
+
+    assert loss.requires_grad
+    loss.backward()
+
+    # STE backward passes gradients through to W_enc and b_enc
+    assert model.W_enc.grad is not None
+    assert torch.isfinite(model.W_enc.grad).all()
+    assert model.b_enc.grad is not None
+    assert torch.isfinite(model.b_enc.grad).all()
+    assert model.W_dec.grad is not None
+    assert torch.isfinite(model.W_dec.grad).all()
+
+
+def test_binary_topk_sae_hierarchical_parity_with_single_cutoff():
+    """Verify that hierarchical_cutoffs=[K] produces identical loss and reconstruction as standard BinaryTopKSAE."""
+    from MICE.sae.model import BinaryTopKSAE
+
+    B, D, M, K = 8, 32, 64, 8
+    torch.manual_seed(123)
+    model_std = BinaryTopKSAE(d_model=D, features=M, k=K, seed=42)
+
+    torch.manual_seed(123)
+    model_hier = BinaryTopKSAE(
+        d_model=D,
+        features=M,
+        k=K,
+        hierarchical_cutoffs=[K],
+        hierarchical_mode="mean",
+        seed=42,
+    )
+
+    x = torch.randn(B, D)
+    loss_std, recon_std, _, _, rec_std, _, _ = model_std(x)
+    loss_hier, recon_hier, _, _, rec_hier, _, _ = model_hier(x)
+
+    assert torch.allclose(recon_std, recon_hier, atol=1e-6)
+    assert torch.allclose(rec_std, rec_hier, atol=1e-6)
+    assert torch.allclose(loss_std, loss_hier, atol=1e-6)
+
+
+def test_train_sae_binary_hierarchical_execution(tmp_path):
+    """Verify end-to-end TrainSAE execution with BinaryTopKSAE and hierarchical (Matryoshka) loss."""
+    from MICE.modeling.mice_v2.modernbert_xpm import SaeConfig as ModernBertSaeConfig
+    from xpm_torch.configuration import FabricConfiguration
+    from MICE.sae.tasks import SAETokenCache, TrainSAE
+
+    total_tokens, d_model = 1000, 16
+    raw = np.random.randn(total_tokens, d_model).astype(np.float16)
+    cache_dir = tmp_path / "cache_hier"
+    cache_dir.mkdir(parents=True)
+    raw.tofile(cache_dir / "tokens.bin")
+
+    sae_cfg = ModernBertSaeConfig.C(features=32, k=4, binary=True)
+    recipe = SAERecipeTaskConfig.C(
+        sae=sae_cfg,
+        load_from_experiment="dummy",
+        batch_size=32,
+        buffer_tokens=200,
+        epochs=2,
+        val_tokens=100,
+        val_steps=2,
+        val_batch_size=50,
+        val_strategy="tail",
+        hierarchical=True,
+        hierarchical_cutoffs=[1, 2, 4],
+        hierarchical_mode="mean",
+    )
+
+    output_dir = tmp_path / "output_binary_hier"
+    logpath = tmp_path / "runs_binary_hier"
+
+    task_obj = TrainSAE.__new__(TrainSAE)
+    task_obj.token_cache = SAETokenCache.C(
+        path=cache_dir,
+        d_model=d_model,
+        total_tokens=total_tokens,
+    )
+    task_obj.recipe = recipe
+    task_obj.fabric_config = FabricConfiguration.C(devices="1", precision="32-true")
+    task_obj.output_dir = output_dir
+    task_obj.logpath = logpath
+    task_obj.log_steps = 2
+    task_obj.save_steps = 100
+
+    task_obj.execute()
+
+    assert (output_dir / "final" / "sae.safetensors").exists()
+    assert (output_dir / "metrics.jsonl").exists()
