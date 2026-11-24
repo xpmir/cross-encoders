@@ -144,6 +144,9 @@ class SAERecipeTaskConfig(Config):
     clamp_b_enc: Param[float] = field(default=2.0, ignore_default=True)
     """Maximum absolute bound for encoder bias clamp [-clamp_b_enc, clamp_b_enc]."""
 
+    detached_norm_ste: Param[bool] = field(default=False, ignore_default=True)
+    """Whether to use detached reconstruction norm in the binary gate STE path."""
+
     # Hierarchical (Matryoshka) reconstruction loss
     hierarchical: Param[bool] = field(default=False, ignore_default=True)
     """Whether to compute hierarchical reconstruction loss over nested top-k prefixes."""
@@ -155,6 +158,11 @@ class SAERecipeTaskConfig(Config):
 
     hierarchical_mode: Param[str] = field(default="mean", ignore_default=True)
     """Aggregation mode for hierarchical prefix MSE losses ('mean' or 'sum')."""
+
+    hierarchical_weights: Param[Optional[List[float]]] = field(
+        default=None, ignore_default=True
+    )
+    """Optional explicit weights aligned with hierarchical_cutoffs (overrides hierarchical_mode)."""
 
 
 @configuration()
@@ -205,11 +213,13 @@ class SAERecipeConfig:
     tau_init: GridSearch[float] = 10.0
     tau_max: GridSearch[float] = 20.0
     clamp_b_enc: GridSearch[float] = 2.0
+    detached_norm_ste: GridSearch[bool] = False
 
     # Hierarchical (Matryoshka) reconstruction loss
     hierarchical: GridSearch[bool] = False
     hierarchical_cutoffs: GridSearch[Optional[List[int]]] = None
     hierarchical_mode: GridSearch[str] = "mean"
+    hierarchical_weights: GridSearch[Optional[List[float]]] = None
 
     sae: Optional["SaeConfig"] = None
     """Optional embedded SaeConfig (used when defined inside recipe in standalone SAE experiments)."""
@@ -266,9 +276,11 @@ class SAERecipeConfig:
             tau_init=self.tau_init,
             tau_max=self.tau_max,
             clamp_b_enc=self.clamp_b_enc,
+            detached_norm_ste=self.detached_norm_ste,
             hierarchical=self.hierarchical,
             hierarchical_cutoffs=resolved_cutoffs,
             hierarchical_mode=self.hierarchical_mode,
+            hierarchical_weights=self.hierarchical_weights,
         )
 
     @classmethod

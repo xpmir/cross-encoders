@@ -269,6 +269,8 @@ class BinaryTopKSAE(nn.Module):
         seed: int = 42,
         hierarchical_cutoffs: Optional[List[int]] = None,
         hierarchical_mode: str = "mean",
+        hierarchical_weights: Optional[List[float]] = None,
+        detached_norm_ste: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
@@ -282,12 +284,34 @@ class BinaryTopKSAE(nn.Module):
         self.tau_max = tau_max
         self.clamp_b_enc = clamp_b_enc
         self.seed = seed
-        self.hierarchical_cutoffs = (
-            sorted(set([c for c in hierarchical_cutoffs if c <= k]))
-            if hierarchical_cutoffs
-            else None
-        )
+        self.detached_norm_ste = detached_norm_ste
         self.hierarchical_mode = hierarchical_mode
+
+        if hierarchical_cutoffs:
+            if hierarchical_weights is not None:
+                if len(hierarchical_weights) != len(hierarchical_cutoffs):
+                    raise ValueError(
+                        f"hierarchical_weights length ({len(hierarchical_weights)}) must match "
+                        f"hierarchical_cutoffs length ({len(hierarchical_cutoffs)})."
+                    )
+                pairs = sorted(
+                    {
+                        c: float(w)
+                        for c, w in zip(hierarchical_cutoffs, hierarchical_weights)
+                        if c <= k
+                    }.items(),
+                    key=lambda item: item[0],
+                )
+                self.hierarchical_cutoffs: Optional[List[int]] = [c for c, _ in pairs]
+                self.hierarchical_weights: Optional[List[float]] = [w for _, w in pairs]
+            else:
+                self.hierarchical_cutoffs = sorted(
+                    set([c for c in hierarchical_cutoffs if c <= k])
+                )
+                self.hierarchical_weights = None
+        else:
+            self.hierarchical_cutoffs = None
+            self.hierarchical_weights = None
 
         # Decoder codebook: (features, d_model), initialized unit norm, unconstrained thereafter
         decoder = F.normalize(torch.randn(features, d_model), dim=-1)
@@ -372,31 +396,80 @@ class BinaryTopKSAE(nn.Module):
 
         # 4. Decoder reconstruction: unweighted sum + spherical normalization
         active_atoms = self.W_dec[indices]  # (B, k, d_model)
-        terms = g.unsqueeze(-1) * active_atoms
 
         if not self.hierarchical_cutoffs:
-            recon_raw = terms.sum(dim=1)
-            recon = F.normalize(recon_raw, p=2, dim=-1, eps=1e-8)
+            if self.detached_norm_ste:
+                # Forward value is identical (g == 1.0 -> gate_delta == 0.0).
+                # Decoder gets exact spherical gradient; gate g gets detached-norm gradient d_i / sg(||x_tilde||_2).
+                raw_dec = active_atoms.sum(dim=1)
+                recon_dec = F.normalize(raw_dec, p=2, dim=-1, eps=1e-8)
+                norm_det = (
+                    raw_dec.norm(p=2, dim=-1, keepdim=True).detach().clamp_min(1e-8)
+                )
+                gate_delta = ((g - 1.0).unsqueeze(-1) * active_atoms.detach()).sum(
+                    dim=1
+                ) / norm_det
+                recon = recon_dec + gate_delta
+            else:
+                terms = g.unsqueeze(-1) * active_atoms
+                recon_raw = terms.sum(dim=1)
+                recon = F.normalize(recon_raw, p=2, dim=-1, eps=1e-8)
             # 5. Cosine reconstruction loss: 1 - <x, x_hat>
             rec_loss = (1.0 - (x_norm * recon).sum(dim=-1)).mean()
         else:
-            cum_recon_raw = terms.cumsum(dim=1)
-            cum_recon = F.normalize(cum_recon_raw, p=2, dim=-1, eps=1e-8)
+            if self.detached_norm_ste:
+                cum_raw_dec = active_atoms.cumsum(dim=1)
+                cum_recon_dec = F.normalize(cum_raw_dec, p=2, dim=-1, eps=1e-8)
+                cum_norm_det = (
+                    cum_raw_dec.norm(p=2, dim=-1, keepdim=True).detach().clamp_min(1e-8)
+                )
+                cum_gate_delta = (
+                    (g - 1.0).unsqueeze(-1) * active_atoms.detach()
+                ).cumsum(dim=1) / cum_norm_det
+                cum_recon = cum_recon_dec + cum_gate_delta
+            else:
+                terms = g.unsqueeze(-1) * active_atoms
+                cum_recon_raw = terms.cumsum(dim=1)
+                cum_recon = F.normalize(cum_recon_raw, p=2, dim=-1, eps=1e-8)
             recon = cum_recon[:, -1]
 
             # Compute cosine reconstruction loss at each hierarchical cutoff
-            rec_loss_list = [
-                (1.0 - (x_norm * cum_recon[:, min(c, eff_k) - 1]).sum(dim=-1)).mean()
-                for c in self.hierarchical_cutoffs
-                if c <= eff_k
+            active_cutoff_indices = [
+                idx for idx, c in enumerate(self.hierarchical_cutoffs) if c <= eff_k
             ]
-            if not rec_loss_list:
-                rec_loss_list = [(1.0 - (x_norm * recon).sum(dim=-1)).mean()]
-
-            if self.hierarchical_mode == "sum":
-                rec_loss = sum(rec_loss_list)
+            if not active_cutoff_indices:
+                rec_loss = (1.0 - (x_norm * recon).sum(dim=-1)).mean()
+            elif self.hierarchical_weights is not None:
+                rec_loss = sum(
+                    self.hierarchical_weights[idx]
+                    * (
+                        1.0
+                        - (
+                            x_norm
+                            * cum_recon[
+                                :, min(self.hierarchical_cutoffs[idx], eff_k) - 1
+                            ]
+                        ).sum(dim=-1)
+                    ).mean()
+                    for idx in active_cutoff_indices
+                )
             else:
-                rec_loss = sum(rec_loss_list) / len(rec_loss_list)
+                rec_loss_list = [
+                    (
+                        1.0
+                        - (
+                            x_norm
+                            * cum_recon[
+                                :, min(self.hierarchical_cutoffs[idx], eff_k) - 1
+                            ]
+                        ).sum(dim=-1)
+                    ).mean()
+                    for idx in active_cutoff_indices
+                ]
+                if self.hierarchical_mode == "sum":
+                    rec_loss = sum(rec_loss_list)
+                else:
+                    rec_loss = sum(rec_loss_list) / len(rec_loss_list)
 
         # 6. Spherical Tangent-Space AuxK loss on dead latents
         aux_loss = rec_loss.new_zeros(())
@@ -464,11 +537,9 @@ class BinaryTopKSAE(nn.Module):
 
     def save_bottleneck_state(self, output_path: Path) -> None:
         """Saves weights matching MICE V2 SparseTopKSAEDocumentBottleneck format."""
+        W_enc_norm = F.normalize(self.W_enc.detach(), p=2, dim=-1, eps=1e-8)
         state = {
-            "head.W_enc": self.W_enc.t()
-            .detach()
-            .cpu()
-            .contiguous(),  # (d_model, features)
+            "head.W_enc": W_enc_norm.t().cpu().contiguous(),  # (d_model, features)
             "head.b_enc": self.b_enc.detach().cpu().contiguous(),  # (features,)
             "head.log_tau": self.log_tau.detach().cpu().contiguous(),  # (1,)
             "head.W_dec": self.W_dec.detach().cpu().contiguous(),  # (features, d_model)

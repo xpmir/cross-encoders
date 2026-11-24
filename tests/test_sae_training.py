@@ -1509,3 +1509,123 @@ def test_train_sae_binary_hierarchical_execution(tmp_path):
 
     assert (output_dir / "final" / "sae.safetensors").exists()
     assert (output_dir / "metrics.jsonl").exists()
+
+
+def test_binary_topk_sae_detached_norm_ste():
+    """Verify detached_norm_ste matches forward output exactly and passes finite gradients to W_enc and W_dec."""
+    from MICE.sae.model import BinaryTopKSAE
+
+    B, D, M, K = 16, 32, 64, 4
+    x = torch.randn(B, D)
+
+    for cutoffs in [None, [2, 4]]:
+        torch.manual_seed(7)
+        model_std = BinaryTopKSAE(
+            d_model=D,
+            features=M,
+            k=K,
+            hierarchical_cutoffs=cutoffs,
+            detached_norm_ste=False,
+        )
+        torch.manual_seed(7)
+        model_det = BinaryTopKSAE(
+            d_model=D,
+            features=M,
+            k=K,
+            hierarchical_cutoffs=cutoffs,
+            detached_norm_ste=True,
+        )
+
+        loss_std, recon_std, _, idx_std, rec_std, _, _ = model_std(x)
+        loss_det, recon_det, _, idx_det, rec_det, _, _ = model_det(x)
+
+        assert torch.equal(idx_std, idx_det)
+        assert torch.allclose(recon_std, recon_det, atol=1e-6)
+        assert torch.allclose(rec_std, rec_det, atol=1e-6)
+
+        loss_det.backward()
+        assert model_det.W_enc.grad is not None and torch.isfinite(model_det.W_enc.grad).all()
+        assert model_det.W_enc.grad.abs().sum() > 0
+        assert model_det.W_dec.grad is not None and torch.isfinite(model_det.W_dec.grad).all()
+        assert model_det.W_dec.grad.abs().sum() > 0
+
+
+def test_binary_topk_sae_weighted_hierarchical_loss():
+    """Verify weighted hierarchical prefix loss computes exact w_2 * L_2 + w_4 * L_4."""
+    import pytest
+    from MICE.sae.model import BinaryTopKSAE
+
+    B, D, M, K = 16, 32, 64, 4
+    x = torch.randn(B, D)
+
+    torch.manual_seed(99)
+    m_k2 = BinaryTopKSAE(d_model=D, features=M, k=K, hierarchical_cutoffs=[2])
+    torch.manual_seed(99)
+    m_k4 = BinaryTopKSAE(d_model=D, features=M, k=K, hierarchical_cutoffs=[4])
+    torch.manual_seed(99)
+    m_weighted = BinaryTopKSAE(
+        d_model=D,
+        features=M,
+        k=K,
+        hierarchical_cutoffs=[2, 4],
+        hierarchical_weights=[0.3, 0.7],
+    )
+
+    _, _, _, _, rec_2, _, _ = m_k2(x)
+    _, _, _, _, rec_4, _, _ = m_k4(x)
+    _, _, _, _, rec_w, _, _ = m_weighted(x)
+
+    assert torch.allclose(rec_w, 0.3 * rec_2 + 0.7 * rec_4, atol=1e-6)
+
+    with pytest.raises(ValueError, match="hierarchical_weights length"):
+        BinaryTopKSAE(
+            d_model=D,
+            features=M,
+            k=K,
+            hierarchical_cutoffs=[2, 4],
+            hierarchical_weights=[0.5],
+        )
+
+
+def test_binary_topk_sae_save_and_bottleneck_parity(tmp_path):
+    """Verify BinaryTopKSAE saved weights match SparseTopKSAEDocumentBottleneck(binary=True) even with drifted W_enc norms and negative logits."""
+    import safetensors.torch
+    from MICE.modeling.mice_v2.modernbert_hf import SparseTopKSAEDocumentBottleneck
+    from MICE.sae.model import BinaryTopKSAE
+
+    B, D, M, K = 12, 32, 64, 4
+    torch.manual_seed(11)
+    sae = BinaryTopKSAE(d_model=D, features=M, k=K)
+    with torch.no_grad():
+        # Simulate drifted W_enc row norms and negative bias so some top-k logits are negative
+        row_scales = torch.linspace(0.2, 5.0, M).unsqueeze(-1)
+        sae.W_enc.mul_(row_scales)
+        sae.b_enc.fill_(-1.5)
+        sae.W_dec.mul_(torch.linspace(0.5, 2.0, M).unsqueeze(-1))
+
+    weights_path = tmp_path / "binary_sae.safetensors"
+    sae.save_bottleneck_state(weights_path)
+
+    bottleneck = SparseTopKSAEDocumentBottleneck(
+        in_features=D,
+        num_features=M,
+        k=K,
+        out_features=D,
+        use_pre_bias=False,
+        backend="native",
+        normalize_reconstruction=True,
+        binary=True,
+    )
+    with safetensors.torch.safe_open(str(weights_path), framework="pt") as f:
+        bottleneck.compress.W_enc.weight.data.copy_(f.get_tensor("head.W_enc").t())
+        bottleneck.compress.W_enc.bias.data.copy_(f.get_tensor("head.b_enc"))
+        bottleneck.decompress.codebook.weight.data.copy_(f.get_tensor("head.W_dec"))
+
+    x = torch.randn(B, D) * 3.0  # non-unit inputs
+    with torch.no_grad():
+        _, recon_sae, _, idx_sae, _, _, _ = sae(x)
+        idx_bn, mags_bn = bottleneck.encode(x, k=K)
+        recon_bn = bottleneck.decode((idx_bn, mags_bn))
+
+    assert torch.equal(idx_sae, idx_bn)
+    assert torch.allclose(recon_sae, recon_bn, atol=1e-5)

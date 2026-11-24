@@ -536,6 +536,8 @@ class TrainSAE(Task):
                 seed=recipe.seed,
                 hierarchical_cutoffs=hierarchical_cutoffs,
                 hierarchical_mode=recipe.hierarchical_mode,
+                hierarchical_weights=recipe.hierarchical_weights,
+                detached_norm_ste=recipe.detached_norm_ste,
             ).to(device)
         else:
             model = TopKSAE(
