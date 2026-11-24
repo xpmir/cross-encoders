@@ -219,12 +219,11 @@ def test_aggregate_grid_evaluation_results(tmp_path: Path):
         "max_magnitude": 1.25,
         "median_active_magnitude": 0.45,
         "gini_coefficient": 0.82,
-        "top_1pct_mass": 0.25,
-        "top_5pct_mass": 0.55,
-        "top_10pct_mass": 0.72,
+        "top1_pct_mass": 25.0,
+        "top5_pct_mass": 55.0,
+        "top10_pct_mass": 72.0,
         "active_features_count": 350,
         "dead_features_count": 162,
-        "total_features": 512,
         "rank_decay": [1.2, 0.9, 0.7, 0.5, 0.4, 0.3, 0.2, 0.1],
         "sorted_curve_sampled": [
             {"rank": 1, "magnitude": 1.25},
@@ -320,3 +319,7 @@ def test_aggregate_grid_evaluation_results(tmp_path: Path):
     )
     assert "SlideOn (22L)" in md_content
     assert "Feature Activation Concentration & Utilization" in md_content
+    assert "25.0%" in md_content
+    assert "55.0%" in md_content
+    assert "72.0%" in md_content
+    assert "350 / 512" in md_content

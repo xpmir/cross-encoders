@@ -482,6 +482,7 @@ def load_mice_model_with_sae(
         model.config.bottleneck_type = "sae"
     elif is_binary:
         model.bottleneck.binary = True
+        model.bottleneck.compress.binary = True
         model.bottleneck.normalize_reconstruction = True
         model.config.doc_sae_binary = True
         model.config.doc_sae_normalize_reconstruction = True
@@ -495,6 +496,7 @@ def load_mice_model_with_sae(
         if not is_binary and ("head.log_tau" in keys or "log_tau" in keys):
             is_binary = True
             model.bottleneck.binary = True
+            model.bottleneck.compress.binary = True
             model.bottleneck.normalize_reconstruction = True
             model.config.doc_sae_binary = True
             model.config.doc_sae_normalize_reconstruction = True
@@ -512,6 +514,10 @@ def load_mice_model_with_sae(
                 w_enc_t = w_enc.t().contiguous()
             else:
                 w_enc_t = w_enc.contiguous()
+            if is_binary:
+                w_enc_t = F.normalize(w_enc_t.float(), p=2, dim=-1, eps=1e-8).to(
+                    w_enc_t.dtype
+                )
             model.bottleneck.compress.W_enc.weight.data.copy_(w_enc_t)
 
         b_enc = get_t("b_enc")
@@ -2126,10 +2132,12 @@ def aggregate_grid_evaluation_results(
                 s_dist = slideon_results[ref_k].get("activation_distribution", {})
                 if s_dist:
                     s_gini = f"{s_dist.get('gini_coefficient', 0.0):.3f}"
-                    s_t1 = f"{s_dist.get('top_1pct_mass', 0.0) * 100:.1f}%"
-                    s_t5 = f"{s_dist.get('top_5pct_mass', 0.0) * 100:.1f}%"
-                    s_t10 = f"{s_dist.get('top_10pct_mass', 0.0) * 100:.1f}%"
-                    s_act = f"{s_dist.get('num_active_features', 0)} / {s_dist.get('total_features', 0)}"
+                    s_t1 = f"{s_dist.get('top1_pct_mass', 0.0):.1f}%"
+                    s_t5 = f"{s_dist.get('top5_pct_mass', 0.0):.1f}%"
+                    s_t10 = f"{s_dist.get('top10_pct_mass', 0.0):.1f}%"
+                    s_active = s_dist.get("active_features_count", 0)
+                    s_total = s_active + s_dist.get("dead_features_count", 0)
+                    s_act = f"{s_active} / {s_total}"
                     s_row = [
                         "SlideOn (22L)",
                         *["-" for _ in tag_keys],
@@ -2148,10 +2156,12 @@ def aggregate_grid_evaluation_results(
                 m_dist = m_res.get(m_k, {}).get("activation_distribution", {})
                 if m_dist:
                     m_gini = f"{m_dist.get('gini_coefficient', 0.0):.3f}"
-                    m_t1 = f"{m_dist.get('top_1pct_mass', 0.0) * 100:.1f}%"
-                    m_t5 = f"{m_dist.get('top_5pct_mass', 0.0) * 100:.1f}%"
-                    m_t10 = f"{m_dist.get('top_10pct_mass', 0.0) * 100:.1f}%"
-                    m_act = f"{m_dist.get('num_active_features', 0)} / {m_dist.get('total_features', 0)}"
+                    m_t1 = f"{m_dist.get('top1_pct_mass', 0.0):.1f}%"
+                    m_t5 = f"{m_dist.get('top5_pct_mass', 0.0):.1f}%"
+                    m_t10 = f"{m_dist.get('top10_pct_mass', 0.0):.1f}%"
+                    m_active = m_dist.get("active_features_count", 0)
+                    m_total = m_active + m_dist.get("dead_features_count", 0)
+                    m_act = f"{m_active} / {m_total}"
                 else:
                     m_gini, m_t1, m_t5, m_t10, m_act = "-", "-", "-", "-", "-"
 

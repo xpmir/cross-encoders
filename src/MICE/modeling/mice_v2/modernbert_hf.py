@@ -753,11 +753,13 @@ class TopKSAEEncoder(nn.Module):
         num_features: int,
         k: int,
         use_pre_bias: bool = True,
+        binary: bool = False,
     ):
         super().__init__()
         self.d_in = d_in
         self.num_features = num_features
         self.k = k
+        self.binary = binary
         self.W_enc = nn.Linear(d_in, num_features, bias=True)
         self.b_pre = nn.Parameter(torch.zeros(d_in)) if use_pre_bias else None
         self.reset_parameters()
@@ -771,10 +773,15 @@ class TopKSAEEncoder(nn.Module):
     def forward(
         self, x: torch.Tensor, k: Optional[int] = None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        eff_k = k if k is not None else self.k
+        if self.binary:
+            x_norm = torch.nn.functional.normalize(x, p=2, dim=-1, eps=1e-8)
+            pre_acts = self.W_enc(x_norm)  # (..., num_features)
+            top_mags, top_indices = torch.topk(pre_acts, k=eff_k, dim=-1, sorted=True)
+            return top_indices, top_mags
         if self.b_pre is not None:
             x = x - self.b_pre
         pre_acts = torch.relu(self.W_enc(x))  # (..., num_features)
-        eff_k = k if k is not None else self.k
         top_mags, top_indices = torch.topk(pre_acts, k=eff_k, dim=-1, sorted=False)
         return top_indices, top_mags
 
@@ -979,6 +986,7 @@ class SparseTopKSAEDocumentBottleneck(BaseDocumentBottleneck):
             num_features=num_features,
             k=k,
             use_pre_bias=use_pre_bias,
+            binary=binary,
         )
         if backend == "sparsify" and HAS_SPARSIFY:
             self.decompress = SparsifyTritonSAEDecoder(
