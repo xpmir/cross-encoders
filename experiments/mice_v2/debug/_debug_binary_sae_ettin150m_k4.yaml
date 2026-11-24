@@ -12,7 +12,7 @@ pre_experiment: pre_experiment
 encode_batch_size: 32
 requirements:
     preprocessing: duration=30m & cpu(cores=8, mem=16G) & cuda(mem=30G) * 1
-    learning: duration=30m & cpu(cores=8, mem=24G) & cuda(mem=40G) * 1
+    learning: duration=1h & cpu(cores=8, mem=24G) & cuda(mem=40G) * 1
     eval: duration=15m & cpu(cores=4, mem=16G) & cuda(mem=20G) * 1
 
 fabric:
@@ -21,11 +21,15 @@ fabric:
 recipe:
     dataset_source: cross_encoder.ettin_reranker_v1_data
     max_cached_tokens: 10_000_000 # ~50k tokens per subset for limited sample regime (~3 GB tensors in FP16)
-    batch_size: 4096
+    batch_size: 8000
+    hierarchical: false
+    epochs: 40
     lr: 9.0e-4
     warmup_ratio: 0.05
     scale_coef: 0.001
     clamp_b_enc: 0.25
+    tau_init: 3.0
+    tau_max: 5.0
     sae:
         features: 32768
         binary: true
@@ -44,12 +48,12 @@ evaluation:
 grid_search:
     config_dicts:
      # 1. Best baseline (R3-3, 0.915 CosSim): focus 100% loss at k=4, spend 60% of steps at k=4
-     - {recipe.lr: 9.0e-4, recipe.epochs: 30, recipe.hierarchical: false, recipe.tau_init: 3.0, recipe.tau_max: 5.0, recipe.k_schedule: "0.0:16, 0.15:8, 0.40:4", recipe.aux_coef: 0.1, recipe.scale_coef: 0.001}
+     - {recipe.lr: 9.0e-4, recipe.k_schedule: "0.0:16, 0.15:8, 0.40:4", recipe.aux_coef: 0.1, recipe.scale_coef: 0.001}
      # 2. Faster schedule to k=4: start at k=8 to give maximum epochs (75%) settling at k=4
-     - {recipe.lr: 9.0e-4, recipe.epochs: 30, recipe.hierarchical: false, recipe.tau_init: 3.0, recipe.tau_max: 5.0, recipe.k_schedule: "0.0:8, 0.25:4",          recipe.aux_coef: 0.1, recipe.scale_coef: 0.001}
+     - {recipe.lr: 9.0e-4, recipe.k_schedule: "0.0:8, 0.25:4",          recipe.aux_coef: 0.1, recipe.scale_coef: 0.001}
      # 3. Higher learning rate (1.2e-3) with cosine decay to accelerate unconstrained W_dec norm growth
-     - {recipe.lr: 1.2e-3, recipe.epochs: 30, recipe.hierarchical: false, recipe.tau_init: 3.0, recipe.tau_max: 5.0, recipe.k_schedule: "0.0:16, 0.15:8, 0.40:4", recipe.aux_coef: 0.1, recipe.scale_coef: 0.001}
+     - {recipe.lr: 1.2e-3, recipe.k_schedule: "0.0:16, 0.15:8, 0.40:4", recipe.aux_coef: 0.1, recipe.scale_coef: 0.001}
      # 4. Weaker mean-norm regularization (scale_coef=1e-4) to allow sharper anchor vs modifier norm divergence
-     - {recipe.lr: 9.0e-4, recipe.epochs: 30, recipe.hierarchical: false, recipe.tau_init: 3.0, recipe.tau_max: 5.0, recipe.k_schedule: "0.0:16, 0.15:8, 0.40:4", recipe.aux_coef: 0.1, recipe.scale_coef: 0.0001}
+     - {recipe.lr: 9.0e-4, recipe.k_schedule: "0.0:16, 0.15:8, 0.40:4", recipe.aux_coef: 0.1, recipe.scale_coef: 0.0001}
      # 5. Mild aux_coef (0.05) to minimize interference with k=4 reconstruction
-     - {recipe.lr: 9.0e-4, recipe.epochs: 30, recipe.hierarchical: false, recipe.tau_init: 3.0, recipe.tau_max: 5.0, recipe.k_schedule: "0.0:16, 0.15:8, 0.40:4", recipe.aux_coef: 0.05, recipe.scale_coef: 0.001}
+     - {recipe.lr: 9.0e-4, recipe.k_schedule: "0.0:16, 0.15:8, 0.40:4", recipe.aux_coef: 0.05, recipe.scale_coef: 0.001}
