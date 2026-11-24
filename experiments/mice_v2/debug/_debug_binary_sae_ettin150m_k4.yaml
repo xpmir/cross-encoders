@@ -1,4 +1,4 @@
-id: debug_binary_sae_ettin150m_k4
+id: debug_binary_sae_ettin150m_k4_r5
 title: "Debug Binary Top-k SAE Pretraining on Ettin-150m (k=4)"
 description:
     💡 Fast debug config for Binary Top-k SAE (BinaryTopKSAE) pretraining on contextualized
@@ -23,19 +23,21 @@ recipe:
     max_cached_tokens: 10_000_000 # ~50k tokens per subset for limited sample regime (~3 GB tensors in FP16)
     batch_size: 8000
     hierarchical: false
+    detached_norm_ste: false
     epochs: 40
-    lr: 9.0e-4
+    lr: 1.2e-3
     warmup_ratio: 0.05
-    scale_coef: 0.001
+    scale_coef: 0.0001
     clamp_b_enc: 0.25
     tau_init: 3.0
     tau_max: 5.0
     sae:
         features: 32768
+        k: 4
         binary: true
         backend: native
     aux_k: 16
-    aux_coef: 0.1
+    aux_coef: 0.05
     dead_steps: 1500
 
 evaluation:
@@ -47,13 +49,15 @@ evaluation:
 
 grid_search:
     config_dicts:
-     # 1. Best baseline (R3-3, 0.915 CosSim): focus 100% loss at k=4, spend 60% of steps at k=4
-     - {recipe.lr: 9.0e-4, recipe.k_schedule: "0.0:16, 0.15:8, 0.40:4", recipe.aux_coef: 0.1, recipe.scale_coef: 0.001}
-     # 2. Faster schedule to k=4: start at k=8 to give maximum epochs (75%) settling at k=4
-     - {recipe.lr: 9.0e-4, recipe.k_schedule: "0.0:8, 0.25:4",          recipe.aux_coef: 0.1, recipe.scale_coef: 0.001}
-     # 3. Higher learning rate (1.2e-3) with cosine decay to accelerate unconstrained W_dec norm growth
-     - {recipe.lr: 1.2e-3, recipe.k_schedule: "0.0:16, 0.15:8, 0.40:4", recipe.aux_coef: 0.1, recipe.scale_coef: 0.001}
-     # 4. Weaker mean-norm regularization (scale_coef=1e-4) to allow sharper anchor vs modifier norm divergence
-     - {recipe.lr: 9.0e-4, recipe.k_schedule: "0.0:16, 0.15:8, 0.40:4", recipe.aux_coef: 0.1, recipe.scale_coef: 0.0001}
-     # 5. Mild aux_coef (0.05) to minimize interference with k=4 reconstruction
-     - {recipe.lr: 9.0e-4, recipe.k_schedule: "0.0:16, 0.15:8, 0.40:4", recipe.aux_coef: 0.05, recipe.scale_coef: 0.001}
+     # R5-1: Combined Round 4 winners (lr=1.2e-3, aux_coef=0.05, scale_coef=1e-4) on 16->8->4 schedule
+     - {recipe.sae.k: 4, recipe.lr: 1.2e-3, recipe.k_schedule: "0.0:16, 0.15:8, 0.40:4", recipe.detached_norm_ste: false, recipe.hierarchical: false, recipe.hierarchical_cutoffs: null,   recipe.hierarchical_weights: null}
+     # R5-2: Combined Round 4 winners on fast 8->4 schedule (75% of steps at k=4)
+     - {recipe.sae.k: 4, recipe.lr: 1.2e-3, recipe.k_schedule: "0.0:8, 0.25:4",          recipe.detached_norm_ste: false, recipe.hierarchical: false, recipe.hierarchical_cutoffs: null,   recipe.hierarchical_weights: null}
+     # R5-3: Detached-norm gate STE (vs R5-2) to remove zero-sum gradient competition across atoms 3 & 4
+     - {recipe.sae.k: 4, recipe.lr: 1.2e-3, recipe.k_schedule: "0.0:8, 0.25:4",          recipe.detached_norm_ste: true,  recipe.hierarchical: false, recipe.hierarchical_cutoffs: null,   recipe.hierarchical_weights: null}
+     # R5-4: Weighted hierarchical prefix loss [2, 4] with [0.3, 0.7] weights (vs R5-2)
+     - {recipe.sae.k: 4, recipe.lr: 1.2e-3, recipe.k_schedule: "0.0:8, 0.25:4",          recipe.detached_norm_ste: false, recipe.hierarchical: true,  recipe.hierarchical_cutoffs: [2, 4], recipe.hierarchical_weights: [0.3, 0.7]}
+     # R5-5: Primary k=2 operating point (two 16-bit indices = 4 bytes/token)
+     - {recipe.sae.k: 2, recipe.lr: 1.2e-3, recipe.k_schedule: "0.0:8, 0.20:4, 0.50:2", recipe.detached_norm_ste: false, recipe.hierarchical: false, recipe.hierarchical_cutoffs: null,   recipe.hierarchical_weights: null}
+     # R5-6: Higher LR (1.5e-3) on fast 8->4 schedule to test upper LR boundary
+     - {recipe.sae.k: 4, recipe.lr: 1.5e-3, recipe.k_schedule: "0.0:8, 0.25:4",          recipe.detached_norm_ste: false, recipe.hierarchical: false, recipe.hierarchical_cutoffs: null,   recipe.hierarchical_weights: null}
