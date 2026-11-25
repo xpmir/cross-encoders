@@ -59,3 +59,5 @@ grid_search:
 
     - {recipe.sae.k: 16 , recipe.lr: 9.0e-4, recipe.sae.normalize_reconstruction: false, recipe.hierarchical: true}
     - {recipe.sae.k: 16 , recipe.lr: 9.0e-4, recipe.sae.normalize_reconstruction: true,  recipe.hierarchical: true}
+
+    - {recipe.sae.k: 8 , recipe.lr: 1.0e-3, recipe.sae.normalize_reconstruction: true,  recipe.hierarchical: true}

@@ -295,3 +295,64 @@ def test_mice_v2_bottleneck_plaid_unit_norm(model_id):
         logging.info(f"Doc {i} 32-d bottleneck token norms: {norms}")
         assert torch.allclose(norms, torch.ones_like(norms), atol=1e-5), \
             f"Expected unit L2 norm (1.0), got {norms}"
+
+
+@pytest.mark.parametrize("model_id", ["jhu-clsp/ettin-encoder-17m"])
+def test_mice_v2_hard_concrete_plaid_parity_and_document_token_embeddings(model_id):
+    """Regression test: ModernBertMiceScorer.document_token_embeddings with hard_pruning=True
+    must use the post-pruning doc_mask (not tokenized.mask) and match end-to-end scores even
+    when partial Hard Concrete gates (0 < u < 1) are present.
+    """
+    torch.manual_seed(0)
+    scorer_cfg, init_tasks = mice_v2_scorer(
+        hf_id=model_id,
+        n_contextualization_layers=2,
+        utility_pred=True,
+        use_hard_concrete=True,
+        hard_pruning=True,
+        hard_prune_threshold=0.0,
+        top_layers_doc_ln=True,
+        gate_target="h",
+        utility_bias=0.0,
+        utility_temp=1.0,
+        normalize_doc_embeds=True,
+    )
+    scorer = scorer_cfg.instance()
+    for task in init_tasks:
+        task.instance().execute()
+    scorer.initialize()
+    scorer.eval()
+
+    queries = ["What is the capital of France?", "How fast does a cheetah run?"]
+    documents = [
+        "Paris is the capital and most populous city of France, located along the Seine river.",
+        "Cheetahs can reach top speeds of over 100 kilometers per hour in short bursts.",
+    ]
+    input_records = PointwiseItems.from_texts(topics=queries, documents=documents)
+    doc_records = list(input_records.documents)
+
+    with torch.no_grad():
+        standard_scores = scorer(input_records)
+
+        # Direct scorer.document_token_embeddings (previously crashed/leaked padding on hard_pruning=True)
+        scorer_embs = scorer.document_token_embeddings(doc_records)
+        assert len(scorer_embs) == 2
+        for emb in scorer_embs:
+            assert emb.ndim == 2 and emb.shape[0] >= 1
+
+        # MiceV2DocumentEncoder path
+        doc_encoder = scorer_cfg.get_document_encoder().instance()
+        doc_encoder.model = scorer
+        doc_encoder.eval()
+        encoder_embs = doc_encoder.document_token_embeddings(doc_records)
+        assert [e.shape for e in scorer_embs] == [e.shape for e in encoder_embs]
+
+        tokenized_q = scorer.batch_tokenize(input_records, input_nature=QueryDocInput.QUERY)
+        plaid_scores = scorer(
+            tokenized=MICETokenizedTexts(tokenized_q=tokenized_q, tokenized_docs=None),
+            doc_hidden_states=scorer_embs,
+        )
+
+    assert torch.allclose(standard_scores, plaid_scores, atol=1e-4), (
+        f"MICE-S PLAID parity mismatch: standard={standard_scores} vs plaid={plaid_scores}"
+    )

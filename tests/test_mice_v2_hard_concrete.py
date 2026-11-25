@@ -532,3 +532,313 @@ def test_hard_pruning_hc_end_to_end_gradient_flow():
     assert model.utility_predictor.wo.weight.grad.abs().sum() > 0.0
     assert model.utility_predictor.wi.weight.grad is not None
     assert model.utility_predictor.wi.weight.grad.abs().sum() > 0.0
+
+
+def test_gating_policy_truth_table():
+    """Verify resolve_gating_policy covers all pruning/gating regimes cleanly."""
+    base = dict(
+        hidden_size=32,
+        intermediate_size=64,
+        num_attention_heads=2,
+        num_hidden_layers=2,
+        n_contextualization_layers=1,
+        _attn_implementation="sdpa",
+    )
+
+    # 1. No utility predictor
+    m_no_util = ModernBertMiceForSequenceClassification(
+        ModernBertMiceConfig(utility_pred=False, **base)
+    )
+    p = m_no_util.resolve_gating_policy(training=False)
+    assert (p.hard_prune, p.prune_threshold, p.scaling) == (False, 0.0, "none")
+
+    # 2. Hard Concrete with hard_prune_threshold=0.0 (MICE-S default from micev2_training.py)
+    m_hc = ModernBertMiceForSequenceClassification(
+        ModernBertMiceConfig(
+            utility_pred=True,
+            use_hard_concrete=True,
+            hard_pruning=True,
+            hard_prune_threshold=0.0,
+            top_layers_doc_ln=True,
+            gate_target="h",
+            **base,
+        )
+    )
+    p_eval = m_hc.resolve_gating_policy(training=False)
+    assert (p_eval.hard_prune, p_eval.prune_threshold, p_eval.scaling) == (
+        True,
+        0.5,
+        "none",
+    )
+    p_train = m_hc.resolve_gating_policy(training=True)
+    assert (p_train.hard_prune, p_train.prune_threshold, p_train.scaling) == (
+        True,
+        0.0,
+        "top_layers",
+    )
+
+    # 3. Hard Concrete eval respects explicit override hard_prune_threshold > 0
+    m_hc_custom = ModernBertMiceForSequenceClassification(
+        ModernBertMiceConfig(
+            utility_pred=True,
+            use_hard_concrete=True,
+            hard_pruning=True,
+            hard_prune_threshold=0.7,
+            top_layers_doc_ln=True,
+            **base,
+        )
+    )
+    p_custom = m_hc_custom.resolve_gating_policy(training=False)
+    assert (p_custom.prune_threshold, p_custom.scaling) == (0.7, "none")
+
+    # 4. Legacy sigmoid Phase 2 hard pruning
+    m_sig_p2 = ModernBertMiceForSequenceClassification(
+        ModernBertMiceConfig(
+            utility_pred=True,
+            use_hard_concrete=False,
+            hard_pruning=True,
+            hard_prune_threshold=0.3,
+            top_layers_doc_ln=True,
+            **base,
+        )
+    )
+    p_sig = m_sig_p2.resolve_gating_policy(training=False)
+    assert (p_sig.hard_prune, p_sig.prune_threshold, p_sig.scaling) == (
+        True,
+        0.3,
+        "none",
+    )
+
+    # 5. Soft gating (hard_pruning=False) with top_layers_doc_ln=True
+    m_soft = ModernBertMiceForSequenceClassification(
+        ModernBertMiceConfig(
+            utility_pred=True,
+            use_hard_concrete=False,
+            hard_pruning=False,
+            top_layers_doc_ln=True,
+            gate_target="h",
+            **base,
+        )
+    )
+    p_soft = m_soft.resolve_gating_policy(training=False)
+    assert (p_soft.hard_prune, p_soft.scaling) == (False, "top_layers")
+
+
+@pytest.mark.parametrize(
+    "top_layers_doc_ln,gate_target,doc_bottleneck_dim,use_cross_attn",
+    [
+        (True, "h", None, True),   # MICE-S
+        (True, "v", None, True),   # Value-only with doc LN
+        (False, "v", None, True),  # Value-only without doc LN
+        (False, "h", None, True),  # HC without doc LN
+        (True, "h", 16, True),     # Dense bottleneck (Mice-S-128 style)
+        (True, "h", None, False),  # Concat-Self-Attention
+    ],
+)
+def test_hard_concrete_eval_and_train_cached_parity(
+    top_layers_doc_ln, gate_target, doc_bottleneck_dim, use_cross_attn
+):
+    """End-to-end forward(doc_ids) must match encode_documents -> forward(doc_hidden)
+    in both eval() (binary median rounding, no doc_utilities needed) and train() (with
+    doc_utilities), even when partial gates 0 < u < 1 are deliberately induced.
+    """
+    torch.manual_seed(7)
+    config = ModernBertMiceConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_attention_heads=2,
+        num_hidden_layers=2,
+        n_contextualization_layers=1,
+        utility_pred=True,
+        use_hard_concrete=True,
+        hard_pruning=True,
+        hard_prune_threshold=0.0,
+        top_layers_doc_ln=top_layers_doc_ln,
+        gate_target=gate_target,
+        doc_bottleneck_dim=doc_bottleneck_dim,
+        use_cross_attn=use_cross_attn,
+        utility_bias=0.0,
+        utility_temp=1.0,
+        normalize_doc_embeds=True,
+        _attn_implementation="sdpa",
+    )
+    model = ModernBertMiceForSequenceClassification(config)
+
+    query_ids = torch.randint(4, 100, (2, 6))
+    query_mask = torch.tensor([[1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 0, 0]], dtype=torch.long)
+    doc_ids = torch.randint(4, 100, (2, 20))
+    doc_mask = torch.tensor(
+        [[1] * 20, [1] * 14 + [0] * 6],
+        dtype=torch.long,
+    )
+
+    # --- eval(): binary median rounding (u >= 0.5), no doc_utilities required ---
+    model.eval()
+    with torch.no_grad():
+        out_e2e = model(
+            query_ids=query_ids, query_mask=query_mask, doc_ids=doc_ids, doc_mask=doc_mask
+        )
+        # Continuous u observability is preserved in out.utilities
+        valid_u = out_e2e.utilities[doc_mask.bool().unsqueeze(-1)]
+        assert ((valid_u > 0.0) & (valid_u < 1.0)).any(), (
+            "Test setup must induce partial gates 0 < u < 1 to exercise the discrepancy"
+        )
+        # Verify median cutoff u > 0.5 was applied
+        expected_kept_0 = max(int((out_e2e.utilities[0, :, 0] > 0.5).sum().item()), 1)
+        d_hidden, d_mask, d_utils = model.encode_documents(
+            doc_ids, doc_mask, return_utilities=True
+        )
+        assert d_utils is None
+        assert int(d_mask[0].sum().item()) == expected_kept_0
+
+        out_cached = model(
+            query_ids=query_ids,
+            query_mask=query_mask,
+            doc_hidden=d_hidden,
+            doc_mask=d_mask,
+        )
+
+    assert torch.allclose(out_e2e.logits, out_cached.logits, atol=1e-5), (
+        f"eval() parity mismatch: e2e={out_e2e.logits} vs cached={out_cached.logits}"
+    )
+
+    # --- train(): continuous u > 0.0; deferred configs require doc_utilities ---
+    model.train()
+    train_policy = model.resolve_gating_policy()
+    with torch.no_grad():
+        torch.manual_seed(999)
+        out_tr_e2e = model(
+            query_ids=query_ids, query_mask=query_mask, doc_ids=doc_ids, doc_mask=doc_mask
+        )
+        torch.manual_seed(999)
+        d_hidden_tr, d_mask_tr, d_utils_tr = model.encode_documents(
+            doc_ids, doc_mask, return_utilities=True
+        )
+        if train_policy.scaling == "top_layers":
+            assert d_utils_tr is not None
+            with pytest.raises(ValueError, match="without doc_utilities"):
+                model(
+                    query_ids=query_ids,
+                    query_mask=query_mask,
+                    doc_hidden=d_hidden_tr,
+                    doc_mask=d_mask_tr,
+                )
+            out_tr_cached = model(
+                query_ids=query_ids,
+                query_mask=query_mask,
+                doc_hidden=d_hidden_tr,
+                doc_mask=d_mask_tr,
+                doc_utilities=d_utils_tr,
+            )
+        else:
+            assert d_utils_tr is None
+            out_tr_cached = model(
+                query_ids=query_ids,
+                query_mask=query_mask,
+                doc_hidden=d_hidden_tr,
+                doc_mask=d_mask_tr,
+            )
+
+    assert torch.allclose(out_tr_e2e.logits, out_tr_cached.logits, atol=1e-5), (
+        f"train() parity mismatch: e2e={out_tr_e2e.logits} vs cached={out_tr_cached.logits}"
+    )
+
+
+def test_hard_concrete_empty_doc_safeguard_parity():
+    """When all tokens have u = 0.0, both Path A and Path B keep 1 fallback token at u = 1.0."""
+    torch.manual_seed(11)
+    config = ModernBertMiceConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_attention_heads=2,
+        num_hidden_layers=2,
+        n_contextualization_layers=1,
+        utility_pred=True,
+        use_hard_concrete=True,
+        hard_pruning=True,
+        hard_prune_threshold=0.0,
+        top_layers_doc_ln=True,
+        gate_target="h",
+        utility_bias=-20.0,  # forces all u == 0.0
+        _attn_implementation="sdpa",
+    )
+    model = ModernBertMiceForSequenceClassification(config)
+    model.eval()
+
+    query_ids = torch.randint(4, 100, (2, 5))
+    query_mask = torch.ones((2, 5), dtype=torch.long)
+    doc_ids = torch.randint(4, 100, (2, 10))
+    doc_mask = torch.ones((2, 10), dtype=torch.long)
+
+    with torch.no_grad():
+        out_e2e = model(
+            query_ids=query_ids, query_mask=query_mask, doc_ids=doc_ids, doc_mask=doc_mask
+        )
+        assert (out_e2e.utilities == 0.0).all()
+        d_hidden, d_mask = model.encode_documents(doc_ids, doc_mask)
+        assert d_hidden.shape[1] == 1
+        assert (d_mask == 1).all()
+        out_cached = model(
+            query_ids=query_ids,
+            query_mask=query_mask,
+            doc_hidden=d_hidden,
+            doc_mask=d_mask,
+        )
+
+    assert torch.allclose(out_e2e.logits, out_cached.logits, atol=1e-5)
+
+
+@pytest.mark.parametrize("gate_target", ["h", "v"])
+def test_soft_gating_deferred_doc_utilities_parity_and_fail_loud(gate_target):
+    """For soft gating (hard_pruning=False) with deferred top-layer scaling, omitting
+    doc_utilities must raise ValueError, and passing doc_utilities must achieve exact parity.
+    """
+    torch.manual_seed(13)
+    config = ModernBertMiceConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_attention_heads=2,
+        num_hidden_layers=2,
+        n_contextualization_layers=1,
+        utility_pred=True,
+        use_hard_concrete=False,
+        hard_pruning=False,
+        top_layers_doc_ln=True,
+        gate_target=gate_target,
+        utility_bias=0.0,
+        _attn_implementation="sdpa",
+    )
+    model = ModernBertMiceForSequenceClassification(config)
+    model.eval()
+
+    query_ids = torch.randint(4, 100, (2, 5))
+    query_mask = torch.ones((2, 5), dtype=torch.long)
+    doc_ids = torch.randint(4, 100, (2, 12))
+    doc_mask = torch.tensor([[1] * 12, [1] * 8 + [0] * 4], dtype=torch.long)
+
+    with torch.no_grad():
+        out_e2e = model(
+            query_ids=query_ids, query_mask=query_mask, doc_ids=doc_ids, doc_mask=doc_mask
+        )
+        d_hidden, d_mask, d_utils = model.encode_documents(
+            doc_ids, doc_mask, return_utilities=True
+        )
+        assert d_utils is not None
+
+        with pytest.raises(ValueError, match="without doc_utilities"):
+            model(
+                query_ids=query_ids,
+                query_mask=query_mask,
+                doc_hidden=d_hidden,
+                doc_mask=d_mask,
+            )
+
+        out_cached = model(
+            query_ids=query_ids,
+            query_mask=query_mask,
+            doc_hidden=d_hidden,
+            doc_mask=d_mask,
+            doc_utilities=d_utils,
+        )
+
+    assert torch.allclose(out_e2e.logits, out_cached.logits, atol=1e-5)
