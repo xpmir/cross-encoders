@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import logging
 import math
 from collections import OrderedDict
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, List, Literal, Optional, Tuple, Union
 import torch
 import torch.nn as nn
 
@@ -63,6 +63,53 @@ class ModernBertMiceOutput(SequenceClassifierOutput):
     p_active: Optional[torch.FloatTensor] = None
     doc_hidden: Optional[torch.FloatTensor] = None
     pruned_utilities: Optional[torch.FloatTensor] = None
+
+
+@dataclass(frozen=True)
+class _GatingPolicy:
+    """Single source of truth for document token pruning and utility scaling.
+
+    Attributes:
+        hard_prune: If True, physically drop tokens with ``u <= prune_threshold``
+            via ``_hard_prune_*``. If False, keep all document positions
+            (soft gating or no utility predictor).
+        prune_threshold: Strict utility cutoff (keep iff ``u > prune_threshold``)
+            for hard pruning and eval sparsity logging. Always ``0.0`` in Hard
+            Concrete ``train()`` so interior tokens stay alive for gradients;
+            ``0.5`` (or explicit ``> 0`` override) in Hard Concrete ``eval()``;
+            ``config.hard_prune_threshold`` for legacy sigmoid models.
+        scaling: Where (if anywhere) continuous utilities ``u`` multiply token
+            representations (mutually exclusive by construction):
+            - ``"none"``: Binary keep/drop only — no multiplication by ``u``
+              (no utility predictor, Hard Concrete ``eval()``, or legacy Phase 2
+              with ``top_layers_doc_ln=True``).
+            - ``"post_process"``: Bake ``d_hidden * u`` inside
+              ``_document_embed_post_process`` (``gate_target="h"`` with
+              ``top_layers_doc_ln=False``).
+            - ``"top_layers"``: Defer ``u`` to ``ModernBertMiceTopLayer``
+              (post-LayerNorm or Value-only cross-attention). Calling
+              ``forward(doc_hidden=...)`` without ``doc_utilities`` raises
+              ``ValueError``.
+    """
+
+    hard_prune: bool
+    prune_threshold: float
+    scaling: Literal["none", "post_process", "top_layers"]
+
+
+@dataclass
+class _DocPostProcessOutput:
+    """Named output of ``_document_embed_post_process`` (replaces positional 9-tuple)."""
+
+    d_hidden: Any
+    doc_mask: Optional[torch.Tensor]
+    cu_seqlens_d: Optional[torch.Tensor]
+    max_seqlen_d: Optional[int]
+    d_pos_ids: Optional[torch.Tensor]
+    utilities: Optional[torch.Tensor]
+    p_active: Optional[torch.Tensor]
+    d_hidden_pre_gate: torch.Tensor
+    pruned_utilities: Optional[torch.Tensor]
 
 
 def is_fa2_available() -> bool:
@@ -288,8 +335,8 @@ def _hard_prune_unpadded_documents(
     Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, torch.Tensor],
 ]:
     """
-    Hard-prunes document tokens whose utility score < threshold from 1D unpadded FA2 sequence.
-    When threshold == 0.0 (Hard Concrete pruning), keeps tokens with utility > 0.0.
+    Hard-prunes document tokens whose utility score <= threshold from 1D unpadded FA2 sequence
+    (keeps tokens with utility > threshold).
     Retains original positional indices (d_pos_ids) for RoPE embeddings in top layers.
     Rebuilds cu_seqlens_d and max_seqlen_d for remaining unpruned tokens.
     If return_pruned_utilities is True, also returns pruned_utilities.
@@ -349,8 +396,8 @@ def _hard_prune_padded_documents(
     Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
 ]:
     """
-    Hard-prunes document tokens whose utility score < threshold from 3D padded sequence [B, L_d, D].
-    When threshold == 0.0 (Hard Concrete pruning), keeps tokens with utility > 0.0.
+    Hard-prunes document tokens whose utility score <= threshold from 3D padded sequence [B, L_d, D]
+    (keeps tokens with utility > threshold).
     Constructs new 3D padded tensor [B, max_kept_len, D], new mask [B, max_kept_len],
     and retained position_ids [B, max_kept_len] preserving original token positions for RoPE.
     If return_pruned_utilities is True, also returns new_utilities [B, max_kept_len, 1].
@@ -1816,6 +1863,8 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
         else:
             self.bottleneck = None
 
+        self._logged_hc_eval_threshold_upgrade = False
+
         head_dim = top_config.hidden_size
         num_labels = self.config.num_labels if hasattr(self.config, "num_labels") else 1
         head_type_val = getattr(self.config, "head_type", "linear")
@@ -2366,6 +2415,80 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
             param.requires_grad = False
         logger.info("[MICE v2] Frozen top layers and classification head.")
 
+    def resolve_gating_policy(self, training: Optional[bool] = None) -> _GatingPolicy:
+        """Resolve the active document pruning and utility-scaling policy.
+
+        Args:
+            training: Explicit training-mode override (defaults to ``self.training``).
+        """
+        if self.utility_predictor is None:
+            return _GatingPolicy(
+                hard_prune=False,
+                prune_threshold=0.0,
+                scaling="none",
+            )
+
+        is_training = self.training if training is None else training
+        hard_prune = self.config.hard_pruning
+        use_hc = self.config.use_hard_concrete
+        top_doc_ln = self.config.top_layers_doc_ln
+        gate_target = self.config.gate_target
+        if gate_target not in ("h", "v"):
+            raise ValueError(
+                f"Unknown gate_target: '{gate_target}'. Expected 'h' or 'v'."
+            )
+
+        if hard_prune and use_hc:
+            if not is_training:
+                # Hard Concrete eval: binary median-rounded gates (keep u > 0.5)
+                # with no continuous scaling, guaranteeing exact end-to-end vs PLAID parity.
+                cfg_thr = self.config.hard_prune_threshold
+                if cfg_thr > 0.0:
+                    threshold = cfg_thr
+                else:
+                    threshold = 0.5
+                    if not self._logged_hc_eval_threshold_upgrade:
+                        logger.info(
+                            "[ModernBertMiceModel] Hard Concrete eval(): upgrading "
+                            "hard_prune_threshold=%s to median rounding threshold 0.5 "
+                            "(keep u > 0.5, binary eval gates).",
+                            cfg_thr,
+                        )
+                        self._logged_hc_eval_threshold_upgrade = True
+                return _GatingPolicy(
+                    hard_prune=True,
+                    prune_threshold=threshold,
+                    scaling="none",
+                )
+            # Hard Concrete train: keep u > 0.0 so interior tokens receive analytical gradients.
+            scaling = (
+                "top_layers" if (top_doc_ln or gate_target == "v") else "post_process"
+            )
+            return _GatingPolicy(
+                hard_prune=True,
+                prune_threshold=0.0,
+                scaling=scaling,
+            )
+
+        if hard_prune:
+            # Legacy sigmoid Phase 2 hard pruning: top layers never apply deferred utilities.
+            scaling = (
+                "post_process" if (gate_target == "h" and not top_doc_ln) else "none"
+            )
+            return _GatingPolicy(
+                hard_prune=True,
+                prune_threshold=self.config.hard_prune_threshold,
+                scaling=scaling,
+            )
+
+        # Soft gating (hard_pruning=False): keep all tokens and scale continuously.
+        scaling = "top_layers" if (top_doc_ln or gate_target == "v") else "post_process"
+        return _GatingPolicy(
+            hard_prune=False,
+            prune_threshold=self.config.hard_prune_threshold,
+            scaling=scaling,
+        )
+
     def _document_embed_post_process(
         self,
         d_hidden: torch.Tensor,
@@ -2374,25 +2497,13 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
         cu_seqlens_d: Optional[torch.Tensor] = None,
         max_seqlen_d: Optional[int] = None,
         d_pos_ids: Optional[torch.Tensor] = None,
-    ) -> Tuple[
-        torch.Tensor,
-        Optional[torch.Tensor],
-        Optional[torch.Tensor],
-        Optional[int],
-        Optional[torch.Tensor],
-        Optional[torch.Tensor],
-        Optional[torch.Tensor],
-        Optional[torch.Tensor],
-        Optional[torch.Tensor],
-    ]:
+    ) -> _DocPostProcessOutput:
         """Postprocessing of the contextualized token representations:
-        First centering the hs and L2 norm for FastPLAID index and calculating
-        token utilities and applies soft gating or hard token pruning.
-        Returns updated (d_hidden, doc_mask, cu_seqlens_d, max_seqlen_d, d_pos_ids,
-        utilities, p_active, d_hidden_pre_gate, pruned_utilities).
+        First centering the hs and L2 norm for FastPLAID index, then calculating
+        token utilities and applying pruning / post-process gating per ``resolve_gating_policy()``.
         """
-        if getattr(self.config, "normalize_doc_embeds", False):
-            if getattr(self.config, "doc_norm_mode", "mean_l2") == "mean_l2":
+        if self.config.normalize_doc_embeds:
+            if self.config.doc_norm_mode == "mean_l2":
                 d_hidden = d_hidden - torch.mean(d_hidden, dim=-1, keepdim=True)
             d_hidden = torch.nn.functional.normalize(d_hidden, p=2, dim=-1)
 
@@ -2401,29 +2512,25 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
         p_active = None
         pruned_utilities = None
 
+        policy = self.resolve_gating_policy()
+
         if self.utility_predictor is not None:
-            hard_prune = self.config.hard_pruning
-            threshold = (
-                0.0
-                if getattr(self.config, "use_hard_concrete", False)
-                else self.config.hard_prune_threshold
-            )
             utilities, p_active = self.utility_predictor(d_hidden, return_p_active=True)
 
-            if hard_prune:
+            if policy.hard_prune:
                 if use_unpadded and cu_seqlens_d is not None:
                     (
                         d_hidden,
                         d_pos_ids,
                         cu_seqlens_d,
                         max_seqlen_d,
-                        pruned_utils,
+                        pruned_utilities,
                     ) = _hard_prune_unpadded_documents(
                         d_hidden,
                         d_pos_ids,
                         cu_seqlens_d,
                         utilities,
-                        threshold=threshold,
+                        threshold=policy.prune_threshold,
                         return_pruned_utilities=True,
                     )
                 else:
@@ -2437,72 +2544,65 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
                         d_hidden,
                         doc_mask,
                         d_pos_ids,
-                        pruned_utils,
+                        pruned_utilities,
                     ) = _hard_prune_padded_documents(
                         d_hidden,
                         doc_mask,
                         utilities,
-                        threshold=threshold,
+                        threshold=policy.prune_threshold,
                         return_pruned_utilities=True,
                     )
-                pruned_utilities = pruned_utils
-                gate_target = getattr(self.config, "gate_target", "h")
-                if gate_target == "h" and not getattr(
-                    self.config, "top_layers_doc_ln", False
-                ):
-                    d_hidden = d_hidden * pruned_utilities.to(d_hidden.dtype)
-            else:
-                gate_target = getattr(self.config, "gate_target", "h")
-                if gate_target == "h":
-                    if not getattr(self.config, "top_layers_doc_ln", False):
-                        # Legacy soft gating: multiply in post-processing
-                        d_hidden = d_hidden * utilities.to(d_hidden.dtype)
-                    else:
-                        # Defer soft gating to top_layers (applied post-doc_cross_attn_norm)
-                        pass
-                elif gate_target == "v":
-                    # Value-only gating: defer gating to cross-attention Value projections
-                    pass
-                else:
-                    raise ValueError(
-                        f"Unknown gate_target: '{gate_target}'. Expected 'h' or 'v'."
-                    )
+
+            if policy.scaling == "post_process":
+                active_u = pruned_utilities if policy.hard_prune else utilities
+                d_hidden = d_hidden * active_u.to(d_hidden.dtype)
 
         if self.bottleneck is not None:
             d_hidden = self.bottleneck.encode(d_hidden)
         elif self.adapter is not None:
             d_hidden = self.adapter(d_hidden)
 
-        return (
-            d_hidden,
-            doc_mask,
-            cu_seqlens_d,
-            max_seqlen_d,
-            d_pos_ids,
-            utilities,
-            p_active,
-            d_hidden_pre_gate,
-            pruned_utilities,
+        return _DocPostProcessOutput(
+            d_hidden=d_hidden,
+            doc_mask=doc_mask,
+            cu_seqlens_d=cu_seqlens_d,
+            max_seqlen_d=max_seqlen_d,
+            d_pos_ids=d_pos_ids,
+            utilities=utilities,
+            p_active=p_active,
+            d_hidden_pre_gate=d_hidden_pre_gate,
+            pruned_utilities=pruned_utilities,
         )
 
     def encode_documents(
         self,
         doc_ids: torch.LongTensor,
         doc_mask: Optional[torch.Tensor] = None,
+        return_utilities: bool = False,
         **kwargs,
-    ) -> Tuple[Any, Optional[torch.Tensor]]:
+    ) -> Union[
+        Tuple[Any, Optional[torch.Tensor]],
+        Tuple[Any, Optional[torch.Tensor], Optional[torch.Tensor]],
+    ]:
         """Encode documents through bottom contextualization layers.
 
-        Returns (d_hidden, doc_mask): doc_mask is returned alongside d_hidden because
-        hard pruning shortens d_hidden's sequence dimension, so callers need the
-        post-pruning mask rather than the original tokenizer mask to know which
-        positions are real tokens.
+        Returns ``(d_hidden, doc_mask)`` by default, or
+        ``(d_hidden, doc_mask, doc_utilities)`` when ``return_utilities=True``.
+        ``doc_utilities`` is populated iff ``resolve_gating_policy().scaling == "top_layers"``
+        (otherwise ``None``).
         """
+        policy = self.resolve_gating_policy()
         d_hidden, _ = self._forward_bottom(doc_ids, mask=doc_mask, **kwargs)
-        d_hidden, doc_mask, _, _, _, _, _, _, _ = self._document_embed_post_process(
-            d_hidden, doc_mask, use_unpadded=False
-        )
-        return d_hidden, doc_mask
+        post = self._document_embed_post_process(d_hidden, doc_mask, use_unpadded=False)
+        if return_utilities:
+            if policy.scaling == "top_layers":
+                doc_utilities = (
+                    post.pruned_utilities if policy.hard_prune else post.utilities
+                )
+            else:
+                doc_utilities = None
+            return post.d_hidden, post.doc_mask, doc_utilities
+        return post.d_hidden, post.doc_mask
 
     def _query_embed_post_process(self, q_hidden: torch.Tensor) -> torch.Tensor:
         """Mirrors `_document_embed_post_process`'s normalization + adapter
@@ -2543,6 +2643,7 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
         doc_ids: Optional[torch.LongTensor] = None,
         doc_mask: Optional[torch.Tensor] = None,
         doc_hidden: Optional[torch.Tensor] = None,
+        doc_utilities: Optional[torch.Tensor] = None,
         labels: Optional[torch.Tensor] = None,
         return_dict: Optional[bool] = None,
         **kwargs,
@@ -2579,10 +2680,13 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
             and _unpad_input is not None
         )
 
+        policy = self.resolve_gating_policy()
+
         utilities = None
         p_active = None
         d_hidden_pre_gate = None
         pruned_utilities = None
+        d_utilities = None
 
         if doc_hidden is not None:
             # Path A: Pre-encoded document embeddings (from index / cache / encode_documents).
@@ -2629,18 +2733,48 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
                     device=doc_hidden.device,
                 )
 
+            if doc_utilities is not None:
+                if doc_utilities.ndim == 2:
+                    doc_utilities = doc_utilities.unsqueeze(-1)
+                if (
+                    doc_utilities.ndim != 3
+                    or doc_utilities.shape[:2] != doc_hidden.shape[:2]
+                    or doc_utilities.shape[2] != 1
+                ):
+                    raise ValueError(
+                        f"doc_utilities shape {tuple(doc_utilities.shape)} does not match "
+                        f"doc_hidden batch/seq shape {tuple(doc_hidden.shape[:2])} (expected [B, L, 1] or [B, L])."
+                    )
+            elif policy.scaling == "top_layers":
+                raise ValueError(
+                    "forward(doc_hidden=...) was called without doc_utilities while deferred "
+                    f"top-layer gating is active (top_layers_doc_ln={self.config.top_layers_doc_ln}, "
+                    f"gate_target='{self.config.gate_target}', hard_pruning={self.config.hard_pruning}, "
+                    f"training={self.training}). Pass doc_utilities from "
+                    "encode_documents(..., return_utilities=True), or pass "
+                    "torch.ones(B, L, 1) explicitly for ungated ablations."
+                )
+
             if use_unpadded:
                 (
                     d_hidden,
                     cu_seqlens_d,
                     max_seqlen_d,
-                    _,
+                    indices_d,
                     d_pos_ids,
                 ) = _unpad_input_with_posids(doc_hidden, doc_mask)
+                if doc_utilities is not None:
+                    d_utilities = (
+                        doc_utilities.to(device=d_hidden.device)
+                        .reshape(-1, 1)[indices_d]
+                        .unsqueeze(0)
+                    )
             else:
                 d_hidden = doc_hidden
                 cu_seqlens_d = max_seqlen_d = None
                 d_pos_ids = None
+                if doc_utilities is not None:
+                    d_utilities = doc_utilities.to(device=d_hidden.device)
 
             if self.bottleneck is not None:
                 d_hidden = self.bottleneck.decode(d_hidden)
@@ -2722,17 +2856,7 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
                 q_pos_emb_top = None
 
             # 2b. Full Document Post-Processing:
-            (
-                d_hidden,
-                doc_mask,
-                cu_seqlens_d,
-                max_seqlen_d,
-                d_pos_ids,
-                utilities,
-                p_active,
-                d_hidden_pre_gate,
-                pruned_utilities,
-            ) = self._document_embed_post_process(
+            post = self._document_embed_post_process(
                 d_hidden,
                 doc_mask,
                 use_unpadded=use_unpadded,
@@ -2740,42 +2864,25 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
                 max_seqlen_d=max_seqlen_d,
                 d_pos_ids=d_pos_ids if use_unpadded else None,
             )
+            d_hidden = post.d_hidden
+            doc_mask = post.doc_mask
+            cu_seqlens_d = post.cu_seqlens_d
+            max_seqlen_d = post.max_seqlen_d
+            d_pos_ids = post.d_pos_ids
+            utilities = post.utilities
+            p_active = post.p_active
+            d_hidden_pre_gate = post.d_hidden_pre_gate
+            pruned_utilities = post.pruned_utilities
 
             # 2c. If bottleneck is active, decompress from storage dim d to interaction dim H_top.
             if self.bottleneck is not None:
                 d_hidden = self.bottleneck.decode(d_hidden)
 
-        # 3. Top Cross-Attention Utilities (for Value-gating, if active)
-        # Pre-encoded doc_hidden already baked in soft-gating or physical pruning during indexing.
-        if doc_hidden is not None:
-            d_utilities = None
-        elif self.utility_predictor is not None:
-            if getattr(self.config, "hard_pruning", False):
-                if getattr(self.config, "use_hard_concrete", False):
-                    # Hard Concrete Value-gated slicing: pass pruned utilities to top layers
-                    d_utilities = (
-                        pruned_utilities
-                        if (
-                            getattr(self.config, "top_layers_doc_ln", False)
-                            or getattr(self.config, "gate_target", "h") == "v"
-                        )
-                        else None
-                    )
-                else:
-                    # Legacy Phase 2 hard pruning: utilities discarded in top layers
-                    d_utilities = None
+            # 3. Top Cross-Attention Utilities (deferred scaling, if active in policy)
+            if policy.scaling == "top_layers":
+                d_utilities = pruned_utilities if policy.hard_prune else utilities
             else:
-                # Soft gating or unpruned ablation
-                d_utilities = (
-                    utilities
-                    if (
-                        getattr(self.config, "top_layers_doc_ln", False)
-                        or getattr(self.config, "gate_target", "h") == "v"
-                    )
-                    else None
-                )
-        else:
-            d_utilities = None
+                d_utilities = None
 
         # apply the projection for the query.
         # document are done in the post processing.

@@ -216,3 +216,51 @@ def test_init_eval_sparsity_hook_dynamic_threshold():
     hook.execute()
     assert scorer.eval_sparsity_tracker is not None
     assert pytest.approx(scorer.eval_sparsity_tracker.threshold, 1e-4) == 0.3
+
+
+def test_eval_sparsity_hook_hard_concrete_auto_upgrades_zero_threshold():
+    """Hard Concrete checkpoints saved with hard_prune_threshold=0.0 must resolve to 0.5."""
+    from MICE.modeling.mice_v2.modernbert_xpm import (
+        ValidationSparsityListener,
+        mice_v2_scorer,
+    )
+
+    scorer_cfg, init_tasks = mice_v2_scorer(
+        hf_id="jhu-clsp/ettin-encoder-17m",
+        n_contextualization_layers=2,
+        utility_pred=True,
+        use_hard_concrete=True,
+        hard_pruning=True,
+        hard_prune_threshold=0.0,
+    )
+    # 1. Uninitialized scorer config
+    hook_uninit = InitEvalSparsityHook.C(scorer=scorer_cfg)
+    hook_uninit.execute()
+    assert scorer_cfg.eval_sparsity_tracker.threshold == pytest.approx(0.5)
+
+    # 2. Initialized scorer with hf_model (explicit threshold=0.0 from Evaluation/experiment.py)
+    scorer = scorer_cfg.instance()
+    for task in init_tasks:
+        task.instance().execute()
+    scorer.initialize()
+
+    hook_init = InitEvalSparsityHook.C(scorer=scorer_cfg, threshold=0.0).instance()
+    hook_init.scorer = scorer
+    hook_init.execute()
+    assert scorer.eval_sparsity_tracker.threshold == pytest.approx(0.5)
+
+    # Strict u <= 0.5 pruned, u > 0.5 kept
+    utilities = torch.tensor([[[0.0], [0.5], [0.51], [1.0]]])
+    mask = torch.tensor([[1, 1, 1, 1]])
+    scorer.eval_sparsity_tracker.update(utilities, doc_mask=mask)
+    assert scorer.eval_sparsity_tracker.pruned_tokens == 2
+    assert scorer.eval_sparsity_tracker.total_tokens == 4
+
+    # 3. ValidationSparsityListener shares the exact same rule
+    class DummyLearner:
+        def __init__(self, model):
+            self.model = model
+
+    listener = ValidationSparsityListener.C().instance()
+    listener.initialize(DummyLearner(scorer), context=None)
+    assert scorer.eval_sparsity_tracker.threshold == pytest.approx(0.5)

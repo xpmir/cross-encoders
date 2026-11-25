@@ -8,7 +8,7 @@ import logging
 import os
 import shutil
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -1019,6 +1019,40 @@ class EvalSparsityAccumulator:
                 )
 
 
+def _resolve_eval_sparsity_threshold(
+    scorer: Any, explicit_threshold: Optional[float]
+) -> float:
+    """Resolve the eval sparsity threshold matching the model's ``eval()`` pruning cutoff.
+
+    Delegates to ``hf_model.resolve_gating_policy(training=False)`` when initialized,
+    and mirrors the Hard Concrete ``0.0 -> 0.5`` median-rounding rule on uninitialized
+    scorer configs.
+    """
+    if explicit_threshold is not None and explicit_threshold > 0.0:
+        return explicit_threshold
+
+    hf_model = getattr(scorer, "hf_model", None)
+    if isinstance(hf_model, ModernBertMiceForSequenceClassification):
+        policy = hf_model.resolve_gating_policy(training=False)
+        if explicit_threshold is None or (
+            explicit_threshold == 0.0
+            and hf_model.config.use_hard_concrete
+            and hf_model.config.hard_pruning
+        ):
+            return policy.prune_threshold
+        return explicit_threshold
+
+    if explicit_threshold is not None:
+        return explicit_threshold
+
+    use_hc = bool(scorer.use_hard_concrete)
+    hard_prune = use_hc if scorer.hard_pruning is None else bool(scorer.hard_pruning)
+    thr = scorer.hard_prune_threshold
+    if use_hc and hard_prune:
+        return thr if thr > 0.0 else 0.5
+    return thr
+
+
 class InitEvalSparsityHook(LightweightTask):
     """Init task attached to evaluations that initializes EvalSparsityAccumulator on ModernBertMiceScorer and registers an atexit hook to flush eval_sparsity.json at evaluation process exit."""
 
@@ -1031,17 +1065,10 @@ class InitEvalSparsityHook(LightweightTask):
         )
         scorer = self.scorer.module if hasattr(self.scorer, "module") else self.scorer
 
-        effective_threshold = self.threshold
-        if effective_threshold is None:
-            effective_threshold = getattr(scorer, "hard_prune_threshold", 0.5)
-            if hasattr(scorer, "hf_model") and hasattr(scorer.hf_model, "config"):
-                effective_threshold = getattr(
-                    scorer.hf_model.config, "hard_prune_threshold", effective_threshold
-                )
-
-            logger.info(
-                f"[InitEvalSparsityHook] Effective eval sparsity threshold automatically resolved to: {effective_threshold}"
-            )
+        effective_threshold = _resolve_eval_sparsity_threshold(scorer, self.threshold)
+        logger.info(
+            f"[InitEvalSparsityHook] Effective eval sparsity threshold resolved to: {effective_threshold}"
+        )
 
         if (
             not hasattr(scorer, "eval_sparsity_tracker")
@@ -1096,15 +1123,9 @@ class ValidationSparsityListener(LearnerListener):
         model = getattr(learner, "model", None)
         scorer = getattr(model, "module", model) if model is not None else None
         if scorer is not None:
-            effective_threshold = self.threshold
-            if effective_threshold is None:
-                effective_threshold = getattr(scorer, "hard_prune_threshold", 0.5)
-                if hasattr(scorer, "hf_model") and hasattr(scorer.hf_model, "config"):
-                    effective_threshold = getattr(
-                        scorer.hf_model.config,
-                        "hard_prune_threshold",
-                        effective_threshold,
-                    )
+            effective_threshold = _resolve_eval_sparsity_threshold(
+                scorer, self.threshold
+            )
             scorer.eval_sparsity_tracker = EvalSparsityAccumulator(
                 threshold=effective_threshold
             )
@@ -1515,13 +1536,21 @@ class ModernBertMiceScorer(AbstractModuleScorer):
         return super().setup_with_fabric(fabric)
 
     def encode_documents(
-        self, doc_ids: torch.Tensor, doc_mask: Optional[torch.Tensor] = None
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        self,
+        doc_ids: torch.Tensor,
+        doc_mask: Optional[torch.Tensor] = None,
+        return_utilities: bool = False,
+    ) -> Union[
+        Tuple[torch.Tensor, Optional[torch.Tensor]],
+        Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]],
+    ]:
         """Encode documents through bottom contextualization layers.
 
-        Returns (d_hidden, doc_mask), see `ModernBertMiceForSequenceClassification.encode_documents`.
+        See `ModernBertMiceForSequenceClassification.encode_documents`.
         """
-        return self.hf_model.encode_documents(doc_ids=doc_ids, doc_mask=doc_mask)
+        return self.hf_model.encode_documents(
+            doc_ids=doc_ids, doc_mask=doc_mask, return_utilities=return_utilities
+        )
 
     @property
     def model(self) -> torch.nn.Module:
@@ -1562,9 +1591,9 @@ class ModernBertMiceScorer(AbstractModuleScorer):
         bottleneck = getattr(self.hf_model, "bottleneck", None)
         if bottleneck is not None:
             encoded = bottleneck.pack(encoded)
-        # Apply pruning mask if hard_pruning / utility gating is enabled and shapes differ
-        if doc_mask is not None and doc_mask.shape[1] != encoded.shape[1]:
-            mask = doc_mask.bool()
+        # Apply post-pruning doc_mask returned by encode_documents (which matches encoded.shape[1])
+        if doc_mask is not None:
+            mask = doc_mask.to(encoded.device).bool()
         elif tokenized.mask is not None:
             mask = tokenized.mask.to(encoded.device).bool()
         else:
@@ -1644,6 +1673,7 @@ class ModernBertMiceScorer(AbstractModuleScorer):
         inputs: Optional[BaseItems] = None,
         tokenized: Optional[MICETokenizedTexts] = None,
         doc_hidden_states: Optional[List[torch.Tensor]] = None,
+        doc_utilities: Optional[List[torch.Tensor]] = None,
     ) -> torch.Tensor:
         if inputs is None and tokenized is None:
             raise ValueError("Either raw inputs or tokenized inputs must be provided.")
@@ -1675,11 +1705,37 @@ class ModernBertMiceScorer(AbstractModuleScorer):
                 doc_hidden[i, :seq_len] = d
                 doc_mask[i, :seq_len] = 1
 
+            padded_doc_utilities = None
+            if doc_utilities is not None:
+                if len(doc_utilities) != batch_size:
+                    raise ValueError(
+                        f"doc_utilities length ({len(doc_utilities)}) does not match "
+                        f"doc_hidden_states batch size ({batch_size})."
+                    )
+                padded_doc_utilities = torch.zeros(
+                    (batch_size, max_d_len, 1),
+                    dtype=doc_tensors[0].dtype,
+                    device=self.device,
+                )
+                for i, u in enumerate(doc_utilities):
+                    u_t = to_device(u, self.device)
+                    if u_t.ndim == 1:
+                        u_t = u_t.unsqueeze(-1)
+                    if u_t.shape != (doc_tensors[i].shape[0], 1):
+                        raise ValueError(
+                            f"doc_utilities[{i}] shape {tuple(u_t.shape)} does not match "
+                            f"doc_hidden_states[{i}] length {doc_tensors[i].shape[0]}."
+                        )
+                    padded_doc_utilities[i, : u_t.shape[0]] = u_t.to(
+                        padded_doc_utilities.dtype
+                    )
+
             out = self.hf_model(
                 query_ids=tokenized_q.ids,
                 query_mask=tokenized_q.mask,
                 doc_hidden=doc_hidden,
                 doc_mask=doc_mask,
+                doc_utilities=padded_doc_utilities,
             )
             target_doc_mask = doc_mask
         else:
