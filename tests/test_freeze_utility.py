@@ -43,6 +43,7 @@ class DummyScorer:
         self.hard_prune_threshold = 0.5
         self.compress_dim = 1.0
         self.compress_init_option = "seed"
+        self.sae_config = None
 
     def freeze_utility(self):
         self.hf_model.freeze_utility()
