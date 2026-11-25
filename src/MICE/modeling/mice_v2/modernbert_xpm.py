@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from datamaestro_ir.data.base import IDTextRecord
 from experimaestro import (
     Config,
@@ -49,6 +50,9 @@ from MICE.modeling.mice_v2.compress_init import initialize_compressed_top_layers
 from MICE.modeling.mice_v2.modernbert_hf import (
     ModernBertMiceConfig,
     ModernBertMiceForSequenceClassification,
+    NativeSparseSAEDecoder,
+    SparseTopKSAEDocumentBottleneck,
+    SparsifyTritonSAEDecoder,
 )
 from .scheduling import (
     compute_cosine_schedule,
@@ -541,11 +545,8 @@ class InitMiceWithSAE(LightweightTask):
         from training_utils import resolve_trained_model_loader
 
         scorer = self.scorer
-        if not scorer._initialized:
-            scorer.initialize()
-        model = scorer.hf_model
 
-        # 1. Resolve and load pretrained MICE model weights
+        # 1. Resolve and load pretrained MICE model weights BEFORE binding `model`
         if isinstance(self.mice_source, ModuleLoader):
             model_dir = Path(self.mice_source.path)
         elif isinstance(self.mice_source, (str, Path)):
@@ -564,8 +565,9 @@ class InitMiceWithSAE(LightweightTask):
             f"[InitMiceWithSAE] Loading pretrained MICE weights from {model_dir}"
         )
         scorer.load_model(model_dir)
+        model = scorer.hf_model
 
-        # 2. Resolve SAE weights file
+        # 2. Resolve SAE weights file and optional sibling config.json
         if hasattr(self.sae_source, "weights_path"):
             sae_path = Path(self.sae_source.weights_path)
         else:
@@ -593,47 +595,189 @@ class InitMiceWithSAE(LightweightTask):
                 f"[InitMiceWithSAE] SAE weights file does not exist: {sae_path}"
             )
 
+        sae_meta: Dict[str, object] = {}
+        sae_meta_path = sae_path.parent / "config.json"
+        if sae_meta_path.is_file():
+            try:
+                sae_meta = json.loads(sae_meta_path.read_text())
+            except Exception as e:
+                logger.warning(
+                    f"[InitMiceWithSAE] Failed to read SAE metadata from {sae_meta_path}: {e}"
+                )
+
         logger.info(
             f"[InitMiceWithSAE] Loading trained SAE weights into bottleneck from {sae_path}"
         )
 
-        if model.bottleneck is None:
-            raise ValueError(
-                "[InitMiceWithSAE] Target scorer does not have an active bottleneck. "
-                "Ensure doc_sae_features / SaeConfig is configured."
-            )
-
         with safetensors.torch.safe_open(str(sae_path), framework="pt") as f:
             all_keys = set(f.keys())
 
-            if "head.W_enc" in all_keys:
-                w_enc = f.get_tensor("head.W_enc")
-                model.bottleneck.compress.W_enc.weight.data.copy_(
-                    w_enc.t().contiguous()
+            def get_t(name: str) -> Optional[torch.Tensor]:
+                if f"head.{name}" in all_keys:
+                    return f.get_tensor(f"head.{name}")
+                if name in all_keys:
+                    return f.get_tensor(name)
+                return None
+
+            sae_cfg = scorer.sae_config
+            is_binary = bool(
+                (sae_cfg is not None and sae_cfg.binary)
+                or (model.config.doc_sae_binary is True)
+                or bool(sae_meta.get("binary", False))
+                or "head.log_tau" in all_keys
+                or "log_tau" in all_keys
+            )
+
+            w_enc = get_t("W_enc")
+            b_enc = get_t("b_enc")
+            b_dec = get_t("b_dec")
+            w_dec = get_t("W_dec")
+
+            # Attach (or rebuild if binary mode mismatches) SparseTopKSAEDocumentBottleneck
+            needs_attach = model.bottleneck is None or (
+                isinstance(model.bottleneck, SparseTopKSAEDocumentBottleneck)
+                and model.bottleneck.binary != is_binary
+            )
+            if needs_attach:
+                d_in = model.config.hidden_size
+                d_out = model.top_config.hidden_size
+
+                features = sae_cfg.features if sae_cfg is not None else None
+                if features is None and "features" in sae_meta:
+                    features = int(sae_meta["features"])
+                if features is None and w_dec is not None:
+                    features = int(w_dec.shape[0])
+                if features is None and b_enc is not None:
+                    features = int(b_enc.shape[0])
+                if features is None and w_enc is not None:
+                    features = int(
+                        w_enc.shape[1] if w_enc.shape[0] == d_in else w_enc.shape[0]
+                    )
+                if features is None:
+                    raise ValueError(
+                        "[InitMiceWithSAE] Cannot determine SAE `features` count to attach bottleneck. "
+                        "Configure scorer.sae_config.features or provide a valid SAE checkpoint."
+                    )
+
+                k = sae_cfg.k if sae_cfg is not None else None
+                if k is None and "k" in sae_meta:
+                    k = int(sae_meta["k"])
+                if k is None and model.config.doc_sae_k is not None:
+                    k = int(model.config.doc_sae_k)
+                if k is None:
+                    raise ValueError(
+                        "[InitMiceWithSAE] Cannot determine SAE top-`k` to attach bottleneck. "
+                        "Configure scorer.sae_config.k or provide a sibling config.json with `k`."
+                    )
+
+                backend = (
+                    sae_cfg.backend
+                    if sae_cfg is not None
+                    else model.config.doc_sae_backend
+                )
+                use_pre_bias = (
+                    sae_cfg.use_pre_bias
+                    if sae_cfg is not None
+                    else model.config.doc_sae_use_pre_bias
+                ) and not is_binary
+                norm_recon = (
+                    sae_cfg.normalize_reconstruction
+                    if sae_cfg is not None
+                    else (model.config.doc_sae_normalize_reconstruction is True)
+                ) or is_binary
+
+                logger.info(
+                    f"[InitMiceWithSAE] Attaching SparseTopKSAEDocumentBottleneck "
+                    f"(d_in={d_in}, d_out={d_out}, features={features}, k={k}, "
+                    f"backend={backend!r}, binary={is_binary}, normalize_reconstruction={norm_recon})"
+                )
+                bottleneck = SparseTopKSAEDocumentBottleneck(
+                    in_features=d_in,
+                    num_features=features,
+                    k=k,
+                    out_features=d_out,
+                    use_pre_bias=use_pre_bias,
+                    backend=backend,
+                    normalize_reconstruction=norm_recon,
+                    binary=is_binary,
+                )
+                try:
+                    ref_param = next(model.parameters())
+                    bottleneck = bottleneck.to(
+                        device=ref_param.device, dtype=ref_param.dtype
+                    )
+                except StopIteration:
+                    pass
+
+                model.bottleneck = bottleneck
+                model.config.doc_sae_features = features
+                model.config.doc_sae_k = k
+                model.config.doc_sae_use_pre_bias = use_pre_bias
+                model.config.doc_sae_backend = backend
+                model.config.doc_sae_normalize_reconstruction = norm_recon
+                model.config.doc_sae_binary = is_binary
+                model.config.bottleneck_type = "sae"
+            elif is_binary:
+                model.config.doc_sae_use_pre_bias = False
+                model.config.doc_sae_normalize_reconstruction = True
+                model.config.doc_sae_binary = True
+                model.config.bottleneck_type = "sae"
+
+            if w_enc is None or w_dec is None:
+                logger.warning(
+                    f"[InitMiceWithSAE] SAE checkpoint {sae_path} is missing expected weight(s): "
+                    f"W_enc={'present' if w_enc is not None else 'MISSING'}, "
+                    f"W_dec={'present' if w_dec is not None else 'MISSING'} "
+                    f"(available keys: {sorted(all_keys)})"
                 )
 
-            if "head.b_enc" in all_keys:
-                model.bottleneck.compress.W_enc.bias.data.copy_(
-                    f.get_tensor("head.b_enc")
-                )
+            if w_enc is not None:
+                target_shape = model.bottleneck.compress.W_enc.weight.shape
+                if w_enc.shape == (target_shape[1], target_shape[0]) and (
+                    target_shape[0] != target_shape[1] or "head.W_enc" in all_keys
+                ):
+                    w_enc_t = w_enc.t().contiguous()
+                elif w_enc.shape == target_shape:
+                    w_enc_t = w_enc.contiguous()
+                else:
+                    raise ValueError(
+                        f"[InitMiceWithSAE] W_enc shape mismatch: got {tuple(w_enc.shape)}, "
+                        f"expected {tuple(target_shape)} or {(target_shape[1], target_shape[0])}"
+                    )
+                if is_binary:
+                    w_enc_t = F.normalize(w_enc_t.float(), p=2, dim=-1, eps=1e-8).to(
+                        w_enc_t.dtype
+                    )
+                model.bottleneck.compress.W_enc.weight.data.copy_(w_enc_t)
 
-            if "head.b_dec" in all_keys:
-                b_dec = f.get_tensor("head.b_dec")
-                if getattr(model.bottleneck.compress, "b_pre", None) is not None:
-                    model.bottleneck.compress.b_pre.data.copy_(b_dec)
-                if getattr(model.bottleneck.decompress, "b_dec", None) is not None:
-                    model.bottleneck.decompress.b_dec.data.copy_(b_dec)
+            if b_enc is not None:
+                model.bottleneck.compress.W_enc.bias.data.copy_(b_enc)
 
-            if "head.W_dec" in all_keys:
-                w_dec = f.get_tensor("head.W_dec")
-                if hasattr(model.bottleneck.decompress, "codebook"):
+            if b_dec is not None:
+                if is_binary:
+                    logger.debug(
+                        "[InitMiceWithSAE] Ignoring b_dec from checkpoint in binary SAE mode."
+                    )
+                else:
+                    if model.bottleneck.compress.b_pre is not None:
+                        model.bottleneck.compress.b_pre.data.copy_(b_dec)
+                    if model.bottleneck.decompress.b_dec is not None:
+                        model.bottleneck.decompress.b_dec.data.copy_(b_dec)
+
+            if w_dec is not None:
+                if isinstance(model.bottleneck.decompress, NativeSparseSAEDecoder):
                     model.bottleneck.decompress.codebook.weight.data.copy_(w_dec)
-                elif hasattr(model.bottleneck.decompress, "W_dec_T"):
+                elif isinstance(model.bottleneck.decompress, SparsifyTritonSAEDecoder):
                     model.bottleneck.decompress.W_dec_T.data.copy_(
                         w_dec.t().contiguous()
                     )
+                else:
+                    raise TypeError(
+                        f"[InitMiceWithSAE] Unsupported SAE decoder type: "
+                        f"{type(model.bottleneck.decompress)}"
+                    )
 
-        # 3. Apply freezing flags
+        # 3. Apply freezing flags after bottleneck attachment
         if self.freeze_bottom_layers:
             scorer.freeze_bottom_layers()
         if self.freeze_top_layers:
@@ -643,11 +787,27 @@ class InitMiceWithSAE(LightweightTask):
         if self.freeze_sae and model.bottleneck is not None:
             for p in model.bottleneck.parameters():
                 p.requires_grad = False
+        elif is_binary and not self.freeze_sae and model.bottleneck is not None:
+            for p in model.bottleneck.compress.parameters():
+                p.requires_grad = False
+            logger.warning(
+                "[InitMiceWithSAE] Binary SAE with freeze_sae=False: freezing encoder "
+                "`bottleneck.compress` (W_enc/b_enc receive no gradients without STE) "
+                "and leaving only decoder `bottleneck.decompress` (W_dec) trainable."
+            )
 
+        trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        frozen_params = sum(
+            p.numel() for p in model.parameters() if not p.requires_grad
+        )
+        total_params = trainable_params + frozen_params
         logger.info(
-            f"[InitMiceWithSAE] Completed initialization: freeze_bottom={self.freeze_bottom_layers}, "
-            f"freeze_sae={self.freeze_sae}, freeze_top={self.freeze_top_layers}, "
-            f"freeze_utility={self.freeze_utility}"
+            f"[InitMiceWithSAE] Completed initialization (is_binary={is_binary}): "
+            f"freeze_bottom={self.freeze_bottom_layers}, freeze_sae={self.freeze_sae}, "
+            f"freeze_top={self.freeze_top_layers}, freeze_utility={self.freeze_utility} | "
+            f"trainable={trainable_params:,} ({100.0 * trainable_params / max(total_params, 1):.2f}%), "
+            f"frozen={frozen_params:,} ({100.0 * frozen_params / max(total_params, 1):.2f}%), "
+            f"total={total_params:,}"
         )
 
 

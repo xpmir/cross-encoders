@@ -985,19 +985,21 @@ class SparseTopKSAEDocumentBottleneck(BaseDocumentBottleneck):
             d_in=in_features,
             num_features=num_features,
             k=k,
-            use_pre_bias=use_pre_bias,
+            use_pre_bias=use_pre_bias and not binary,
             binary=binary,
         )
         if backend == "sparsify" and HAS_SPARSIFY:
             self.decompress = SparsifyTritonSAEDecoder(
                 num_features=num_features,
                 d_model=out_features,
+                use_decoder_bias=not binary,
                 dtype=dtype,
             )
         else:
             self.decompress = NativeSparseSAEDecoder(
                 num_features=num_features,
                 d_model=out_features,
+                use_decoder_bias=not binary,
                 dtype=dtype,
             )
 
@@ -1158,7 +1160,12 @@ class ModernBertMiceConfig(ModernBertConfig):
             self.doc_bottleneck_dim = doc_bottleneck_dim
             self.doc_sae_features = None
             self.doc_sae_k = None
+            self.doc_sae_use_pre_bias = doc_sae_use_pre_bias
+            self.doc_sae_backend = doc_sae_backend
+            self.doc_sae_aux_loss_weight = doc_sae_aux_loss_weight
+            self.doc_sae_normalize_codebook = doc_sae_normalize_codebook
             self.doc_sae_normalize_reconstruction = False
+            self.doc_sae_binary = False
             self._bottleneck_type = "dense"
         elif doc_sae_features is not None:
             assert doc_sae_features > 0, (
@@ -1184,6 +1191,10 @@ class ModernBertMiceConfig(ModernBertConfig):
             self.doc_bottleneck_dim = None
             self.doc_sae_features = None
             self.doc_sae_k = None
+            self.doc_sae_use_pre_bias = doc_sae_use_pre_bias
+            self.doc_sae_backend = doc_sae_backend
+            self.doc_sae_aux_loss_weight = doc_sae_aux_loss_weight
+            self.doc_sae_normalize_codebook = doc_sae_normalize_codebook
             self.doc_sae_normalize_reconstruction = False
             self.doc_sae_binary = False
             self._bottleneck_type = None

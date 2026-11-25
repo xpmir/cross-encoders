@@ -662,6 +662,13 @@ def TrainEvaluateMiceV2(
         if getattr(cfg, "freeze_sae", False):
             freeze_sae_hook = FreezeParameterHook.C(pattern=r"bottleneck")
             learner_hooks.append(freeze_sae_hook)
+        elif cfg.sae is not None and cfg.sae.binary:
+            logging.warning(
+                "[MICE V2] Binary SAE with freeze_sae=False: registering FreezeParameterHook "
+                "for `bottleneck.compress` (encoder has no STE gradients; only W_dec will train)."
+            )
+            freeze_sae_enc_hook = FreezeParameterHook.C(pattern=r"bottleneck\.compress")
+            learner_hooks.append(freeze_sae_enc_hook)
 
         if getattr(cfg, "freeze_utility", False):
             freeze_utility_hook = FreezeParameterHook.C(pattern=r"utility_predictor")
