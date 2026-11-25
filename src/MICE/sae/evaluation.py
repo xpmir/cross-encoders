@@ -5,6 +5,7 @@ import json
 import logging
 from pathlib import Path
 import shutil
+import textwrap
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import matplotlib
@@ -925,10 +926,10 @@ def plot_reconstruction_results(
         fontweight="bold",
         pad=12,
     )
-    ax.legend(frameon=True, fontsize=10)
+    ax.legend(frameon=True, fontsize=9)
     fig.tight_layout()
     p1 = output_dir / "reconstruction_mse_vs_k.png"
-    fig.savefig(p1)
+    fig.savefig(p1, bbox_inches="tight", pad_inches=0.12)
     plt.close(fig)
 
     # --- Plot 2: Cosine Similarity vs Top-k ---
@@ -965,10 +966,10 @@ def plot_reconstruction_results(
         fontweight="bold",
         pad=12,
     )
-    ax.legend(frameon=True, fontsize=10)
+    ax.legend(frameon=True, fontsize=9)
     fig.tight_layout()
     p2 = output_dir / "cosine_similarity_vs_k.png"
-    fig.savefig(p2)
+    fig.savefig(p2, bbox_inches="tight", pad_inches=0.12)
     plt.close(fig)
 
     # --- Plot 3: Effective Sparsity (k90 & k95 vs k) ---
@@ -1010,10 +1011,10 @@ def plot_reconstruction_results(
         fontweight="bold",
         pad=12,
     )
-    ax.legend(frameon=True, fontsize=10)
+    ax.legend(frameon=True, fontsize=9)
     fig.tight_layout()
     p3 = output_dir / "effective_sparsity_vs_k.png"
-    fig.savefig(p3)
+    fig.savefig(p3, bbox_inches="tight", pad_inches=0.12)
     plt.close(fig)
 
     # --- Plot 4: Combined Multi-Panel Figure ---
@@ -1104,7 +1105,7 @@ def plot_reconstruction_results(
 
     fig.tight_layout()
     p4 = output_dir / "combined_reconstruction_comparison.png"
-    fig.savefig(p4)
+    fig.savefig(p4, bbox_inches="tight", pad_inches=0.12)
     plt.close(fig)
 
     if artifact_dir:
@@ -1307,7 +1308,7 @@ def plot_activation_distribution(
 
     fig.tight_layout()
     p_act = output_dir / "activation_magnitude_distribution.png"
-    fig.savefig(p_act)
+    fig.savefig(p_act, bbox_inches="tight", pad_inches=0.12)
     plt.close(fig)
 
     if artifact_dir:
@@ -1675,6 +1676,170 @@ class EvaluateSAEReconstruction(Task):
             logger.debug(f"Could not log evaluation metrics to TensorBoard: {e}")
 
 
+_GRID_PALETTE = [
+    "#ff7f0e",
+    "#2ca02c",
+    "#d62728",
+    "#9467bd",
+    "#8c564b",
+    "#e377c2",
+    "#17becf",
+    "#bcbd22",
+    "#7f7f7f",
+    "#393b79",
+]
+
+
+def _split_comma_outside_brackets(text: str) -> List[str]:
+    """Splits a string on ', ' while keeping bracketed groups like '[2, 4]' intact."""
+    parts: List[str] = []
+    buf: List[str] = []
+    depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in "([{":
+            depth += 1
+            buf.append(ch)
+            i += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+            i += 1
+        elif depth == 0 and ch == "," and i + 1 < n and text[i + 1] == " ":
+            parts.append("".join(buf))
+            buf = []
+            i += 2
+        else:
+            buf.append(ch)
+            i += 1
+    if buf or not parts:
+        parts.append("".join(buf))
+    return parts
+
+
+def _wrap_legend_label(label: str, max_width: int = 72) -> str:
+    """Wraps long grid-search legend labels across multiple lines at comma boundaries."""
+    if len(label) <= max_width:
+        return label
+
+    parts = _split_comma_outside_brackets(label)
+    if len(parts) == 1:
+        return textwrap.fill(
+            label,
+            width=max_width,
+            break_long_words=False,
+            break_on_hyphens=False,
+        )
+
+    lines: List[str] = []
+    current = ""
+    for idx, part in enumerate(parts):
+        suffix = "," if idx < len(parts) - 1 else ""
+        token = f"{part}{suffix}"
+        if not current:
+            if len(token) > max_width:
+                wrapped_token = textwrap.wrap(
+                    token,
+                    width=max_width,
+                    break_long_words=False,
+                    break_on_hyphens=False,
+                )
+                lines.extend(wrapped_token[:-1])
+                current = wrapped_token[-1]
+            else:
+                current = token
+        elif len(current) + 1 + len(token) <= max_width:
+            current = f"{current} {token}"
+        else:
+            lines.append(current)
+            if len(token) > max_width:
+                wrapped_token = textwrap.wrap(
+                    token,
+                    width=max_width,
+                    break_long_words=False,
+                    break_on_hyphens=False,
+                )
+                lines.extend(wrapped_token[:-1])
+                current = wrapped_token[-1]
+            else:
+                current = token
+    if current:
+        lines.append(current)
+    return "\n".join(lines)
+
+
+def _add_external_grid_legend(
+    fig: plt.Figure,
+    handles: List[Any],
+    labels: List[str],
+    *,
+    ax: Optional[plt.Axes] = None,
+) -> Optional[Any]:
+    """Places a compact, line-wrapped legend below the figure so it never obscures data."""
+    if not handles:
+        return None
+
+    fig_width_in = float(fig.get_figwidth())
+    max_len = max(len(lbl) for lbl in labels)
+
+    if max_len <= 35:
+        ncol = min(len(labels), 3 if fig_width_in >= 12.0 else 2)
+        max_width = 40
+    elif fig_width_in >= 13.0:
+        ncol = min(len(labels), 2)
+        max_width = 80
+    else:
+        ncol = 1
+        max_width = 95
+
+    wrapped_labels = [_wrap_legend_label(lbl, max_width=max_width) for lbl in labels]
+
+    # Estimate total vertical legend rows to pick a compact font size
+    n_rows = (len(wrapped_labels) + ncol - 1) // ncol
+    est_lines = 0
+    for r in range(n_rows):
+        row_entries = wrapped_labels[r * ncol : (r + 1) * ncol]
+        est_lines += max(entry.count("\n") + 1 for entry in row_entries)
+
+    if est_lines <= 6:
+        fontsize = 8.5
+    elif est_lines <= 14:
+        fontsize = 8.0
+    elif est_lines <= 24:
+        fontsize = 7.5
+    else:
+        fontsize = 7.0
+
+    # Run tight_layout BEFORE attaching the outside legend so axes stay full-size
+    fig.tight_layout()
+
+    legend_kwargs = dict(
+        loc="upper center",
+        ncol=ncol,
+        frameon=True,
+        fontsize=fontsize,
+        handlelength=2.2,
+        columnspacing=1.3,
+        labelspacing=0.45,
+        borderpad=0.5,
+    )
+    if ax is not None:
+        return ax.legend(
+            handles,
+            wrapped_labels,
+            bbox_to_anchor=(0.5, -0.14),
+            **legend_kwargs,
+        )
+    return fig.legend(
+        handles,
+        wrapped_labels,
+        bbox_to_anchor=(0.5, 0.0),
+        **legend_kwargs,
+    )
+
+
 def plot_grid_comparison_results(
     k_values: List[int],
     grid_results: Dict[str, Dict[int, Dict[str, float]]],
@@ -1689,10 +1854,10 @@ def plot_grid_comparison_results(
         else "default"
     )
 
-    palette = ["#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e377c2"]
+    palette = _GRID_PALETTE
 
     # 1. Multi-model MSE vs Top-k
-    fig, ax = plt.subplots(figsize=(8.5, 6), dpi=150)
+    fig, ax = plt.subplots(figsize=(9.0, 5.8), dpi=150)
     if slideon_res:
         s_mse = [slideon_res[k]["mse"] for k in k_values]
         ax.plot(
@@ -1735,18 +1900,26 @@ def plot_grid_comparison_results(
     )
     ax.set_title(
         "Grid Comparison: SAE Reconstruction MSE vs. Top-$k$",
-        fontsize=14,
+        fontsize=13,
         fontweight="bold",
         pad=12,
     )
-    ax.legend(frameon=True, fontsize=10)
-    fig.tight_layout()
-    fig.savefig(output_dir / "grid_reconstruction_mse_vs_k.png")
-    fig.savefig(output_dir / "reconstruction_mse_vs_k.png")
+    handles, labels = ax.get_legend_handles_labels()
+    _add_external_grid_legend(fig, handles, labels, ax=ax)
+    fig.savefig(
+        output_dir / "grid_reconstruction_mse_vs_k.png",
+        bbox_inches="tight",
+        pad_inches=0.15,
+    )
+    fig.savefig(
+        output_dir / "reconstruction_mse_vs_k.png",
+        bbox_inches="tight",
+        pad_inches=0.15,
+    )
     plt.close(fig)
 
     # 2. Multi-model Cosine Similarity vs Top-k
-    fig, ax = plt.subplots(figsize=(8.5, 6), dpi=150)
+    fig, ax = plt.subplots(figsize=(9.0, 5.8), dpi=150)
     if slideon_res:
         s_cos = [slideon_res[k]["cos_sim"] for k in k_values]
         ax.plot(
@@ -1780,14 +1953,22 @@ def plot_grid_comparison_results(
     )
     ax.set_title(
         "Grid Comparison: Reconstruction Cosine Similarity vs. Top-$k$",
-        fontsize=14,
+        fontsize=13,
         fontweight="bold",
         pad=12,
     )
-    ax.legend(frameon=True, fontsize=10)
-    fig.tight_layout()
-    fig.savefig(output_dir / "grid_cosine_similarity_vs_k.png")
-    fig.savefig(output_dir / "cosine_similarity_vs_k.png")
+    handles, labels = ax.get_legend_handles_labels()
+    _add_external_grid_legend(fig, handles, labels, ax=ax)
+    fig.savefig(
+        output_dir / "grid_cosine_similarity_vs_k.png",
+        bbox_inches="tight",
+        pad_inches=0.15,
+    )
+    fig.savefig(
+        output_dir / "cosine_similarity_vs_k.png",
+        bbox_inches="tight",
+        pad_inches=0.15,
+    )
     plt.close(fig)
 
 
@@ -1805,24 +1986,22 @@ def plot_grid_activation_distribution(
         else "default"
     )
 
-    palette = [
-        "#ff7f0e",
-        "#2ca02c",
-        "#d62728",
-        "#9467bd",
-        "#8c564b",
-        "#e377c2",
-        "#17becf",
-        "#bcbd22",
-    ]
+    palette = _GRID_PALETTE
 
     ref_k = 32 if 32 in k_values else max(k_values)
-    fig, axes = plt.subplots(1, 2, figsize=(16, 6), dpi=150)
+    fig, axes = plt.subplots(1, 2, figsize=(15.0, 5.8), dpi=150)
+
+    def _label_with_gini(base_label: str, dist: Dict[str, Any]) -> str:
+        gini = dist.get("gini_coefficient")
+        if gini is not None:
+            return f"{base_label} (Gini={gini:.2f})"
+        return base_label
 
     # 1. Feature Rank vs Magnitude (Log-Log)
     ax_rank = axes[0]
     if slideon_res and ref_k in slideon_res:
         s_dist = slideon_res[ref_k].get("activation_distribution", {})
+        s_label = _label_with_gini("SlideOn (22L)", s_dist)
         if "_sorted_mags" in s_dist:
             s_mags = s_dist["_sorted_mags"]
             ranks_s = np.arange(1, len(s_mags) + 1)
@@ -1834,7 +2013,7 @@ def plot_grid_activation_distribution(
                     color="#1f77b4",
                     linewidth=2.2,
                     linestyle=":",
-                    label="SlideOn (22L)",
+                    label=s_label,
                 )
         elif "sorted_curve_sampled" in s_dist:
             pts = s_dist["sorted_curve_sampled"]
@@ -1855,13 +2034,14 @@ def plot_grid_activation_distribution(
                     color="#1f77b4",
                     linewidth=2.2,
                     linestyle=":",
-                    label="SlideOn (22L)",
+                    label=s_label,
                 )
 
     for i, (name, m_res) in enumerate(grid_results.items()):
         color = palette[i % len(palette)]
         model_k = ref_k if ref_k in m_res else max(m_res.keys())
         m_dist = m_res.get(model_k, {}).get("activation_distribution", {})
+        m_label = _label_with_gini(name, m_dist)
         if "_sorted_mags" in m_dist:
             m_mags = m_dist["_sorted_mags"]
             ranks = np.arange(1, len(m_mags) + 1)
@@ -1872,7 +2052,7 @@ def plot_grid_activation_distribution(
                     m_mags[pos_mask],
                     color=color,
                     linewidth=1.8,
-                    label=name,
+                    label=m_label,
                 )
         elif "sorted_curve_sampled" in m_dist:
             pts = m_dist["sorted_curve_sampled"]
@@ -1892,7 +2072,7 @@ def plot_grid_activation_distribution(
                     m_m,
                     color=color,
                     linewidth=1.8,
-                    label=name,
+                    label=m_label,
                 )
 
     ax_rank.set_xscale("log")
@@ -1906,8 +2086,6 @@ def plot_grid_activation_distribution(
         fontsize=12,
         fontweight="bold",
     )
-    if ax_rank.get_legend_handles_labels()[0]:
-        ax_rank.legend(frameon=True, fontsize=9)
 
     # 2. Intra-Token Rank Decay
     ax_decay = axes[1]
@@ -1923,7 +2101,7 @@ def plot_grid_activation_distribution(
                 color="#1f77b4",
                 linewidth=2.0,
                 linestyle=":",
-                label="SlideOn (22L)",
+                label=_label_with_gini("SlideOn (22L)", s_dist),
             )
 
     for i, (name, m_res) in enumerate(grid_results.items()):
@@ -1939,7 +2117,7 @@ def plot_grid_activation_distribution(
                 markersize=4,
                 color=color,
                 linewidth=1.8,
-                label=f"{name} (Gini={m_dist.get('gini_coefficient', 0.0):.2f})",
+                label=_label_with_gini(name, m_dist),
             )
 
     ax_decay.set_xlabel(
@@ -1951,12 +2129,34 @@ def plot_grid_activation_distribution(
         fontsize=12,
         fontweight="bold",
     )
-    if ax_decay.get_legend_handles_labels()[0]:
-        ax_decay.legend(frameon=True, fontsize=9)
 
-    fig.tight_layout()
-    fig.savefig(output_dir / "grid_activation_magnitude_distribution.png")
-    fig.savefig(output_dir / "activation_magnitude_distribution.png")
+    # Collect deduplicated shared legend entries across both subplots
+    seen_labels: Dict[str, Any] = {}
+    for axis in (ax_decay, ax_rank):
+        axis_handles, axis_labels = axis.get_legend_handles_labels()
+        for h, lbl in zip(axis_handles, axis_labels):
+            if lbl not in seen_labels:
+                seen_labels[lbl] = h
+    if seen_labels:
+        _add_external_grid_legend(
+            fig,
+            list(seen_labels.values()),
+            list(seen_labels.keys()),
+            ax=None,
+        )
+    else:
+        fig.tight_layout()
+
+    fig.savefig(
+        output_dir / "grid_activation_magnitude_distribution.png",
+        bbox_inches="tight",
+        pad_inches=0.15,
+    )
+    fig.savefig(
+        output_dir / "activation_magnitude_distribution.png",
+        bbox_inches="tight",
+        pad_inches=0.15,
+    )
     plt.close(fig)
 
 
