@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>MICE V2 Token Utility Pruning Analysis</title>
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            margin: 30px;
+            background-color: #ffffff;
+            color: #212529;
+            line-height: 1.6;
+        }
+        h1 {
+            color: #0d6efd;
+            border-bottom: 2px solid #0d6efd;
+            padding-bottom: 10px;
+            margin-bottom: 15px;
+        }
+        .meta-info {
+            background: #e9ecef;
+            padding: 12px 18px;
+            border-radius: 6px;
+            margin-bottom: 25px;
+            font-size: 0.95rem;
+        }
+        .stats-line {
+            font-size: 0.95rem;
+            color: #495057;
+            margin-top: 0;
+            margin-bottom: 10px;
+        }
+        .doc-block {
+            margin-bottom: 30px;
+            padding-bottom: 20px;
+            border-bottom: 1px solid #dee2e6;
+        }
+        /* Hide any internal circuitsvis headers */
+        .doc-block header,
+        .doc-block h1,
+        .doc-block h2,
+        .doc-block h3,
+        .doc-block h4 {
+            display: none !important;
+        }
+    </style>
+</head>
+<body>
+    <h1>MICE V2 Document Token Utility Analysis</h1>
+    <div class="meta-info">
+        <p style="margin: 3px 0;"><strong>Model:</strong> <code>Linkup-Platform/Mice-S-ettin130-128</code></p>
+        <p style="margin: 3px 0;"><strong>Pruning Threshold (Sigmoid Prob):</strong> <code>0.0000</code></p>
+    </div>
+
+        <div class="doc-block">
+            <p class="stats-line"><strong>Sparsity Metrics:</strong> Kept 36/125 tokens (28.8%), Pruned 89 tokens (71.2%).</p>
+            <div id="circuits-vis-8d066596-52ae" style="margin: 15px 0;"/>
+    <script crossorigin type="module">
+    import { render, ColoredTokens } from "https://unpkg.com/circuitsvis@1.43.3/dist/cdn/esm.js";
+    render(
+      "circuits-vis-8d066596-52ae",
+      ColoredTokens,
+      {"tokens": ["[CLS]", "[", "D", "]", " Information", " Ret", "riev", "al", " (", "IR", ")", " is", " the", " process", " of", " obtaining", " information", " system", " resources", " that", " are", " relevant", " to", " an", " information", " need", " from", " a", " collection", " of", " those", " resources", ".", " Sear", "ches", " can", " be", " based", " on", " full", "-", "text", " or", " other", " content", "-", "based", " indexing", ".", " Information", " retrieval", " is", " the", " science", " of", " searching", " for", " information", " in", " a", " document", ",", " searching", " for", " documents", " themselves", ",", " and", " also", " searching", " for", " metadata", " that", " describes", " data", ",", " and", " for", " databases", " of", " text", ",", " imagery", " or", " sound", ".", " Autom", "ated", " information", " retrieval", " systems", " are", " used", " to", " reduce", " information", " overload", ".", " An", " IR", " system", " is", " a", " software", " module", " that", " provides", " access", " to", " books", ",", " articles", ",", " or", " other", " documents", " and", " stores", " them", " in", " an", " organized", " structure", ".", "[SEP]"], "values": [1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]}
+    )
+    </script>
+        </div>
+
+        <div class="doc-block">
+            <p class="stats-line"><strong>Sparsity Metrics:</strong> Kept 56/123 tokens (45.5%), Pruned 67 tokens (54.5%).</p>
+            <div id="circuits-vis-d131a30c-ced1" style="margin: 15px 0;"/>
+    <script crossorigin type="module">
+    import { render, ColoredTokens } from "https://unpkg.com/circuitsvis@1.43.3/dist/cdn/esm.js";
+    render(
+      "circuits-vis-d131a30c-ced1",
+      ColoredTokens,
+      {"tokens": ["[CLS]", "[", "D", "]", " Modern", "B", "ERT", " M", "ICE", " (", "Mod", "ular", " Independent", " Context", "ual", " En", "coding", ")", " is", " a", " two", "-", "stage", " Cross", "-", "Encoder", " architecture", " designed", " to", " accelerate", " Information", " Ret", "riev", "al", ".", " In", " the", " first", " phase", ",", " documents", " and", " queries", " are", " encoded", " independently", " using", " bottom", " contextual", "ization", " layers", ".", " Next", ",", " a", " lightweight", " Utility", " Pred", "ictor", " evaluates", " every", " document", " token", "'s", " information", " density", " and", " outputs", " a", " score", " between", " 0", " and", " 1", ".", " Upper", " cross", "-", "attention", " layers", " then", " hard", " pr", "une", " un", "inform", "ative", " document", " tokens", " whose", " predicted", " utility", " is", " below", " the", " configured", " threshold", ".", " This", " drastically", " reduces", " upper", "-", "layer", " cross", "-", "attention", " FL", "OP", "s", ",", " memory", " bandwidth", " overhead", ",", " and", " latency", " while", " preserving", " ranking", " accuracy", ".", "[SEP]"], "values": [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0]}
+    )
+    </script>
+        </div>
+
+</body>
+</html>
