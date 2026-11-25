@@ -504,7 +504,7 @@ def test_binary_sae_yaml_matches_r5_train_sae_identifiers():
     adapt_dict = _load_yaml_with_parents(adapt_yaml)
     adapt_raw = validate_attrs(MiceV2_FineTuning, adapt_dict)
     adapt_configs, _ = generate_grid(adapt_raw)
-    assert len(adapt_configs) == 4
+    assert len(adapt_configs) == 5
 
     # Verify PrepareSAETokens identifier parity
     r5_base = r5_configs[0]
@@ -579,4 +579,4 @@ def test_binary_sae_yaml_matches_r5_train_sae_identifiers():
             assert adapt_train.__identifier__().all.hex()
 
     assert r5_matched == 3  # R5-6 (frozen), R5-6 (unfrozen), R5-5 (frozen)
-    assert seen_grid == {(4, True), (4, False), (2, True), (8, True)}
+    assert seen_grid == {(4, True), (4, False), (2, True), (8, True), (8, False)}
