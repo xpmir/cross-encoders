@@ -1,0 +1,65 @@
+id: ablation_micev2_130m_l0_fromCE
+title: "Mice-130m-sparse training"
+description:
+    Main Experiment for training MICE-130m-sparse with L0 regularization.
+    We keep here the best hyperparameters found in the ablations at abl_ettin_150_*
+
+
+module: MICE.experiments.micev2_training
+parent: ../_common_mice_v3.yaml
+nb_repetitions: 1
+
+# Start ftom
+# from_experiment: train_micev2_ettin150m_l12+4_v3
+base: cross-encoder/ettin-reranker-150m-v1
+n_contextualization_layers: 12
+n_interaction_layers: 4
+freeze_bottom_layers: false
+freeze_top_layers: false
+
+# This set of hyperparameters follows https://huggingface.co/blog/ettin-reranker
+learner:
+    optimization:
+        max_epochs: 6000 # 3k x 256 x 100 = 77M < 143M in dataset
+        num_warmup_steps: 20000 # Follows the original setup
+        # Values from Ettin Rerankers: https://huggingface.co/blog/ettin-reranker
+        lr: 5e-5
+        batch_size: 192
+    requirements: duration=20h & cpu(cores=16, mem=10G) & cuda(mem=50G) * 2
+
+
+#Utility settings for pruning - We use L0 Reg from Louizos et al, 2018
+utility_pred: true
+l2_reg: false
+phase2_training: false
+# Regularization settings for pruning
+use_hard_concrete: true
+reg_target: u
+
+# Utility schedule - Best settings from xp_pareto_v1
+temp_schedule: exp
+temp_start: 1.0
+temp_end: 0.1
+
+lambda_reg:
+    - 0.2
+    - 0.1
+    - 0.05
+utility_bias: 0.0
+
+
+# Eval only on BEIR
+eval_sparsity: true
+evaluation: #default = Minified tests
+    eval_checkpoint: "last"
+    all_datasets: false
+    in_domain: false
+    beir13: false
+    beir13_decontaminated: true
+
+# Conclusions
+# bias: best is lower
+#  - smaller bias gives less sparsity
+# Lambda_reg: seems
+# checkpoints - pretrained learn to prune faster.
+# lr: higher seems to prune faster as well
