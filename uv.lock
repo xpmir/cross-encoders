@@ -546,6 +546,7 @@ dev = [
     { name = "pytest-timeout", marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },
     { name = "ruff", marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },
     { name = "seaborn", marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },
+    { name = "xpm-mlboard", extra = ["tables"], marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },
 ]
 docs = [
     { name = "myst-parser", marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },
@@ -594,6 +595,7 @@ dev = [
     { name = "pytest-timeout", specifier = ">=2.4.0" },
     { name = "ruff", specifier = ">=0.9.9" },
     { name = "seaborn", specifier = ">=0.13.2" },
+    { name = "xpm-mlboard", extras = ["tables"], specifier = ">=0.4.1" },
 ]
 docs = [
     { name = "myst-parser", specifier = ">=2.0" },
@@ -2844,6 +2846,18 @@ wheels = [
 ]
 
 [[package]]
+name = "perspective-python"
+version = "5.10.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/6d/4f/3bb1693d093f9e814e59ae4f611141f9c0f1c4961b105c65f82623d3a40b/perspective_python-5.10.0.tar.gz", hash = "sha256:d344aa8f5cb0c079ab0c4487b14b15d21b6e617732708611f800aa23c57d8c18", size = 9932726, upload-time = "2026-11-23T04:51:14.741Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/0f/65/23b091b76dda697a5425c97f7b5b978dc9ee175da1ef0e5cc1d4d1f2924e/perspective_python-5.10.0-cp311-abi3-macosx_14_0_arm64.whl", hash = "sha256:6b44618141b6729e8397a1a1c03feba622ed4a9554721354e617c883766025c5", size = 15220330, upload-time = "2026-11-23T04:50:55.908Z" },
+    { url = "https://files.pythonhosted.org/packages/d9/34/5687b0555645d599911423df92276f089115ec517fe27bbbbb0bec9ace4d/perspective_python-5.10.0-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:7bd4d5788076546936f5026449a76955c8d85977c7ac669fa2b96b53c9ccd687", size = 16409814, upload-time = "2026-11-23T04:51:00.543Z" },
+    { url = "https://files.pythonhosted.org/packages/76/9a/1829fe82aae8315aacfac30d12a7dbc96d482a83f85dcf9a3dbf093e53f3/perspective_python-5.10.0-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:1c6ce5c18ff7af893450beafe74de30f7b6585ffa294899054aba514484e754c", size = 16878827, upload-time = "2026-11-23T04:51:05.224Z" },
+    { url = "https://files.pythonhosted.org/packages/01/f9/0ec086ba1283ff1b838dd7440d4264a920f96ba62741f1b3bd3acce505e8/perspective_python-5.10.0-cp311-abi3-pyemscripten_2026_0_wasm32.whl", hash = "sha256:8d00a2afd083546f27a4b458256c0f535c67033f9d0ff9ef2a85a4dc6fe5335a", size = 8719434, upload-time = "2026-11-23T04:51:08.365Z" },
+]
+
+[[package]]
 name = "pexpect"
 version = "4.9.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2928,6 +2942,32 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/dc/c8/11a5f792704b70f071a3dbc329105a98e9cc8d25daaf09f733c44eb0ef8e/plumbum-1.10.0.tar.gz", hash = "sha256:f8cbf0ecec0b73ff4e349398b65112a9e3f9300e7dc019001217dcc148d5c97c", size = 320039, upload-time = "2025-10-31T05:02:48.697Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/79/ad/45312df6b63ba64ea35b8d8f5f0c577aac16e6b416eafe8e1cb34e03f9a7/plumbum-1.10.0-py3-none-any.whl", hash = "sha256:9583d737ac901c474d99d030e4d5eec4c4e6d2d7417b1cf49728cf3be34f6dc8", size = 127383, upload-time = "2025-10-31T05:02:47.002Z" },
+]
+
+[[package]]
+name = "polars"
+version = "2.2.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "polars-runtime-32", marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/83/a3/69b118378276da546b6721b6b41a35c5a3de87f39c75779e4ef289f1aa56/polars-2.2.0.tar.gz", hash = "sha256:fce26202b9b6c3b6f4139dccef29ed46303d9461d30d9dab9965cc552e44c8b1", size = 925113, upload-time = "2026-11-24T18:18:26.64Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/03/bd/f7e92f928be51649fb5ab5b230a5a1ff86c43402836b8989d16c6491fe75/polars-2.2.0-py3-none-any.whl", hash = "sha256:892770de126ceb0233e7dee9084c69bd49dd3c8939f90c4a53eb7b5dc735d60f", size = 1031193, upload-time = "2026-11-24T18:15:56.74Z" },
+]
+
+[[package]]
+name = "polars-runtime-32"
+version = "2.2.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/ab/28/bd0d5105c29fc0531bbaa2f12e079beed0af6a6499ca2a813c22d81b4da8/polars_runtime_32-2.2.0.tar.gz", hash = "sha256:cdc981fc9b4b046b5abf1fd79b5f09e41ecdcdf3017d394fedcc77c7567e2e41", size = 4426825, upload-time = "2026-11-24T18:18:27.86Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/08/a2/e324c50dc6946cdc0545df232a5e074ebfb4e892b54f2bc54f4be92dd30a/polars_runtime_32-2.2.0-cp311-abi3-macosx_10_12_x86_64.whl", hash = "sha256:f5ab0b343284506a11b01b77b70324772f65547e48043f272bb93aba83911559", size = 50759576, upload-time = "2026-11-24T18:15:59.757Z" },
+    { url = "https://files.pythonhosted.org/packages/43/29/e8c98673ab4a88fedf7bca8b45d937bb01998e25c9b160b4e242d6c6a395/polars_runtime_32-2.2.0-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:d4a718a61f58fe852c7770c7a706966d1830518dcb57aac9527eb7fa33924684", size = 45552326, upload-time = "2026-11-24T18:16:02.948Z" },
+    { url = "https://files.pythonhosted.org/packages/53/f9/539a01f4088bb874ac2288e9252d05b841c7c41ba2e40c160cbf56f54b66/polars_runtime_32-2.2.0-cp311-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:ea23b6151a3b87e575f5ede4cddbc2068d5a08ad371fbe3025ea9445389c8d74", size = 47778772, upload-time = "2026-11-24T18:16:05.931Z" },
+    { url = "https://files.pythonhosted.org/packages/ef/f8/45a4df9586584f0ed5e5f06b684e7b1e83fa1e38eb1b67efd73647c07f66/polars_runtime_32-2.2.0-cp311-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:4e5aea725db862ebbaf7f54511d0b2a89b40c8e8fcf6b4ba8cd61331579c9ba9", size = 52143061, upload-time = "2026-11-24T18:16:08.85Z" },
+    { url = "https://files.pythonhosted.org/packages/01/f0/e6452e4b7ccb25e7a63b39c7be631285c1d2ad0d6fdd60e38881bd2ef42c/polars_runtime_32-2.2.0-cp311-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:28755e0890786cfa762141a8a927ac332bd236f599950012b414a7e1c35692b9", size = 47942625, upload-time = "2026-11-24T18:16:12.091Z" },
+    { url = "https://files.pythonhosted.org/packages/45/1e/6f8d85c61a7e98b12a595107acbd61a24d9ad743d9d0aab28ef55bb0c06a/polars_runtime_32-2.2.0-cp311-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:42252974155821799b161cb9e5166f1764375343cff3d5fbe2212643d0debb8a", size = 52216657, upload-time = "2026-11-24T18:16:15.039Z" },
 ]
 
 [[package]]
@@ -4681,6 +4721,10 @@ wheels = [
 ]
 
 [package.optional-dependencies]
+tables = [
+    { name = "perspective-python", marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },
+    { name = "polars", marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },
+]
 tensorboard = [
     { name = "tensorboard", marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },
 ]
