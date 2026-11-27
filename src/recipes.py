@@ -700,14 +700,19 @@ _LEGACY_DEFAULTS: Dict[str, Any] = {
 
 
 def _check_legacy_conflicts(cfg: Any, recipe: BaseRecipe) -> None:
-    """Raise ValueError if both `cfg.recipe` and legacy recipe fields were explicitly set to non-default values."""
-    conflicts: List[str] = []
+    """Validate that `cfg.recipe` does not conflict with explicitly overridden legacy top-level fields.
 
+    Note: ``learner.loss`` may be inherited from a shared parent YAML (e.g. ``_common.yaml``),
+    so ``cfg.recipe`` takes precedence over ``learner.loss`` with a warning rather than raising.
+    """
     if cfg.learner.loss != _LEGACY_DEFAULTS["learner.loss"] and cfg.learner.loss != recipe.name:
-        conflicts.append(
-            f"learner.loss={cfg.learner.loss!r} conflicts with recipe.name={recipe.name!r}"
+        logger.warning(
+            "[recipes] `cfg.recipe` (%r) overrides inherited/legacy `learner.loss` (%r).",
+            recipe.name,
+            cfg.learner.loss,
         )
 
+    conflicts: List[str] = []
     for attr_name in (
         "pearson_eps",
         "subset_exclude",

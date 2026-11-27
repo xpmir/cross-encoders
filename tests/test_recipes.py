@@ -152,19 +152,21 @@ def test_generate_grid_nested_recipe_and_cross_recipe_config_dicts():
     assert r1.sampled_inbatch_negs == 7
 
 
-def test_resolve_recipe_rejects_legacy_conflicts():
-    """Mixing cfg.recipe with non-default legacy fields raises ValueError."""
+def test_resolve_recipe_rejects_legacy_conflicts(caplog):
+    """Mixing cfg.recipe with non-default legacy top-level fields raises ValueError; inherited learner.loss warns."""
     cfg = CE_FineTuning()
     cfg.recipe = InfoNCELateOnRecipe(kl_weight=0.5)
     cfg.infonce_temperature = 0.05  # non-default legacy field
     with pytest.raises(ValueError, match="Conflicting recipe configuration"):
         resolve_recipe(cfg)
 
+    # Inherited learner.loss (e.g. from _common.yaml) is overridden cleanly with a warning
     cfg2 = CE_FineTuning()
     cfg2.recipe = InfoNCELateOnRecipe(kl_weight=0.5)
     cfg2.learner.loss = Losses.MSE_mixedbread_large.value
-    with pytest.raises(ValueError, match="Conflicting recipe configuration"):
-        resolve_recipe(cfg2)
+    resolved = resolve_recipe(cfg2)
+    assert isinstance(resolved, InfoNCELateOnRecipe)
+    assert "overrides inherited/legacy" in caplog.text
 
 
 def test_infonce_lateon_recipe_range_validation():
