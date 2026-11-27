@@ -1,0 +1,46 @@
+id: ablation_micev2_ettin150m_l12+4_infonce_kl
+title: "Mice-Ettin-150m InfoNCE + KL Distillation"
+description:
+    Ablation of additive KL divergence distillation (SPARSEUP-v2 style) combined with InfoNCE on LightOn fine-tuning data (mxbai-rerank-large-v2 teacher scores)
+
+module: MICE.experiments.micev2_training
+parent: ../_common_mice_v3.yaml
+nb_repetitions: 2
+
+base: cross-encoder/ettin-reranker-150m-v1
+n_contextualization_layers: 12
+n_interaction_layers: 4
+query_prompt: "[Q] "
+doc_prompt: "[D] "
+
+### Compute requirements for preprocessing
+preprocessing:
+    requirements: duration=2h & cpu(cores=16, mem=10G) & cuda(mem=16G)
+
+### Typed training recipe (overrides inherited learner.loss from _common.yaml)
+recipe:
+    name: infoNCE_LateOn
+    negatives_per_query: 7
+    temperature: 1.0 # Cross-encoder logits scale (override if testing sharper temperatures)
+    sampled_inbatch_negs: 7 # Listwise + 7 sampled in-batch negs (KL applied strictly on 1+7 teacher-scored docs)
+    kl_student_temperature: 1.0
+    kl_teacher_temperature: 1.0
+
+learner:
+    optimization:
+        max_epochs: 6000 # 6k x 256 x 100 = 153M > 143M in dataset
+        num_warmup_steps: 20000
+        batch_size: 256
+        lr: 5e-6
+        re_no_l2_regularization: ['\.bias$', '(?i)norm']
+    requirements: duration=20h & cpu(cores=16) & cuda(mem=80G) * 2 # H100
+
+evaluation:
+    eval_checkpoint: "last"
+    all_datasets: false
+    in_domain: false
+    beir13: false
+    beir13_decontaminated: true
+
+grid_search:
+    recipe.kl_weight: [0.0, 0.1, 0.5, 1.0]
