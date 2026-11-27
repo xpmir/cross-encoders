@@ -161,7 +161,13 @@ def build_STMultiVectorEncoder(cfg) -> tuple[STMultiVectorEncoder, list]:
         )
         doc_maxlen = 512
 
-    loss_val = getattr(cfg.learner, "loss", None) if hasattr(cfg, "learner") else None
+    from recipes import resolve_recipe_name
+
+    loss_val = (
+        resolve_recipe_name(cfg)
+        if (hasattr(cfg, "recipe") or hasattr(cfg, "learner"))
+        else None
+    )
     if isinstance(loss_val, Losses):
         loss_val = loss_val.value
 
