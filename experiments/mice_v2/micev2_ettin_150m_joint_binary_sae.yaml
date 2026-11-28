@@ -9,7 +9,7 @@ description: >-
 module: MICE.experiments.micev2_training
 parent: _common_mice_v3.yaml
 nb_repetitions: 1
-export_trained_models: true
+export_trained_models: false
 pre_experiment: ""
 
 load_from_experiment:
