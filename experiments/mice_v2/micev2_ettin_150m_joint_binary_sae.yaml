@@ -62,12 +62,15 @@ sae:
 
 grid_search:
     config_dicts:
+        # Reused baselines from train_micev2_ettin150m_l0_binary_sae (R5-6 k=4: frozen SAE & decoder-only)
+        - {freeze_bottom_layers: true, freeze_sae: true, freeze_sae_enc: null, add_sae_aux_loss: false, sae_lr: null}
+        - {freeze_bottom_layers: true, freeze_sae: false, freeze_sae_enc: null, add_sae_aux_loss: false, sae_lr: null}
         # Joint SAE (enc+dec) + top layers, bottom layers frozen
-        - {freeze_bottom_layers: true, sae_lr: 1.0e-4}
-        - {freeze_bottom_layers: true, sae_lr: 3.0e-4}
+        - {freeze_bottom_layers: true, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 1.0e-4}
+        - {freeze_bottom_layers: true, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 3.0e-4}
         # Full end-to-end: bottom layers + SAE (enc+dec) + top layers
-        - {freeze_bottom_layers: false, sae_lr: 1.0e-4}
-        - {freeze_bottom_layers: false, sae_lr: 3.0e-4}
+        - {freeze_bottom_layers: false, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 1.0e-4}
+        - {freeze_bottom_layers: false, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 3.0e-4}
 
 learner:
     optimization:
