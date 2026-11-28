@@ -1,7 +1,7 @@
 id: ablation_micev2_ettin150m_l12+4_mse_vs_kl_3k
-title: "Mice-Ettin-150m MSE (ref) vs InfoNCE+KL (from_experiment, 3K epochs)"
+title: "Mice-Ettin-150m InfoNCE+KL (from_experiment, 3K epochs, bs=192)"
 description:
-    Side-by-side comparison starting from already-adapted MICE V2 (train_micev2_ettin150m_l12+4_v3). Keeps the best MSE run (00bc95da from ablation_micev2_130m_l0reg) with identical hyperparams so Experimaestro reuses its cached job/evals, and launches only the 3K-epoch InfoNCE+KL runs (kl_weight=1.0 vs 5.0, sampled_inbatch_negs=7 vs 0).
+    3K-epoch InfoNCE+KL ablation starting from already-adapted MICE V2 (train_micev2_ettin150m_l12+4_v3) with bs=192, sweeping kl_weight (1.0 vs 5.0) and sampled_inbatch_negs (7 vs 0) to compare against cached best MSE ref 00bc95da in results_db.
 
 module: MICE.experiments.micev2_training
 parent: ../_common_mice_v3.yaml
@@ -15,22 +15,28 @@ n_contextualization_layers: 12
 n_interaction_layers: 4
 freeze_bottom_layers: false
 freeze_top_layers: false
+utility_pred: false
 
 ### Compute requirements for preprocessing
 preprocessing:
     requirements: duration=2h & cpu(cores=16, mem=10G) & cuda(mem=16G)
 
-# Base optimization matches abl_ettin150_l0.yaml so the MSE ref run hits cache
+recipe:
+    name: infoNCE_LateOn
+    negatives_per_query: 7
+    temperature: 1.0
+    kl_student_temperature: 1.0
+    kl_teacher_temperature: 1.0
+
 learner:
     optimization:
-        max_epochs: 5000
-        num_warmup_steps: 20000
-        lr: 5.0e-5
+        max_epochs: 3000
+        num_warmup_steps: 10000
+        lr: 5.0e-6
         batch_size: 192
         re_no_l2_regularization: ['\.bias$', '(?i)norm']
     requirements: duration=12h & cpu(cores=16) & cuda(mem=80G) * 2 # H100
 
-eval_sparsity: true
 evaluation:
     eval_checkpoint: "last"
     all_datasets: false
@@ -38,80 +44,6 @@ evaluation:
     beir13: false
     beir13_decontaminated: true
 
-# Utility defaults matching abl_ettin150_l0.yaml (disabled on KL runs below)
-utility_pred: true
-l2_reg: false
-phase2_training: false
-use_hard_concrete: true
-reg_target: u
-temp_schedule: exp
-temp_start: 2.0
-utility_bias: 2.0
-temp_end: 0.1
-lambda_reg: 0.2
-
 grid_search:
-    config_dicts:
-        # 1. Best MSE reference run (matches 00bc95da in ablation_micev2_130m_l0reg -> cached, not relaunched)
-        - recipe:
-              name: MSE_mixedbread_large
-          learner.optimization.lr: 5.0e-5
-          learner.optimization.max_epochs: 5000
-          learner.optimization.num_warmup_steps: 20000
-          utility_pred: true
-
-        # 2. InfoNCE + KL (kl_weight=1.0, sampled_inbatch_negs=7, 3K epochs from MICE checkpoint)
-        - recipe:
-              name: infoNCE_LateOn
-              negatives_per_query: 7
-              temperature: 1.0
-              sampled_inbatch_negs: 7
-              kl_weight: 1.0
-              kl_student_temperature: 1.0
-              kl_teacher_temperature: 1.0
-          learner.optimization.lr: 5.0e-6
-          learner.optimization.max_epochs: 3000
-          learner.optimization.num_warmup_steps: 10000
-          utility_pred: false
-
-        # 3. InfoNCE + KL (kl_weight=1.0, sampled_inbatch_negs=0 -> tests arguana hypothesis)
-        - recipe:
-              name: infoNCE_LateOn
-              negatives_per_query: 7
-              temperature: 1.0
-              sampled_inbatch_negs: 0
-              kl_weight: 1.0
-              kl_student_temperature: 1.0
-              kl_teacher_temperature: 1.0
-          learner.optimization.lr: 5.0e-6
-          learner.optimization.max_epochs: 3000
-          learner.optimization.num_warmup_steps: 10000
-          utility_pred: false
-
-        # 4. InfoNCE + KL with higher KL lambda (kl_weight=5.0, sampled_inbatch_negs=7)
-        - recipe:
-              name: infoNCE_LateOn
-              negatives_per_query: 7
-              temperature: 1.0
-              sampled_inbatch_negs: 7
-              kl_weight: 5.0
-              kl_student_temperature: 1.0
-              kl_teacher_temperature: 1.0
-          learner.optimization.lr: 5.0e-6
-          learner.optimization.max_epochs: 3000
-          learner.optimization.num_warmup_steps: 10000
-          utility_pred: false
-
-        # 5. InfoNCE + KL with higher KL lambda & no in-batch negs (kl_weight=5.0, sampled_inbatch_negs=0)
-        - recipe:
-              name: infoNCE_LateOn
-              negatives_per_query: 7
-              temperature: 1.0
-              sampled_inbatch_negs: 0
-              kl_weight: 5.0
-              kl_student_temperature: 1.0
-              kl_teacher_temperature: 1.0
-          learner.optimization.lr: 5.0e-6
-          learner.optimization.max_epochs: 3000
-          learner.optimization.num_warmup_steps: 10000
-          utility_pred: false
+    recipe.kl_weight: [1.0, 5.0]
+    recipe.sampled_inbatch_negs: [7, 0]
