@@ -922,7 +922,31 @@ def TrainEvaluateMiceV2(
             )
             # this links the tensorboard run dir to in the xp/results/run folder, so that we can access it easily.
             if helper.xp.run_mode == RunMode.NORMAL:
-                helper.tensorboard_service.add(learner, learner.logpath)
+                try:
+                    helper.tensorboard_service.add(learner, learner.logpath)
+                except OSError as exc:
+                    import errno as _errno
+                    from experimaestro import tagspath as _tagspath
+
+                    if exc.errno != _errno.ENAMETOOLONG:
+                        raise
+                    raw_tag = _tagspath(learner) or "run"
+                    job_hex = learner.__xpm__.identifier.all.hex()[:12]
+                    short_name = f"{raw_tag[:200]}_{job_hex}"
+                    tb_dir = helper.tensorboard_service.path
+                    tb_dir.mkdir(parents=True, exist_ok=True)
+                    fallback_link = tb_dir / short_name
+                    if not learner.logpath.exists():
+                        learner.logpath.mkdir(parents=True, exist_ok=True)
+                    if not fallback_link.is_symlink():
+                        fallback_link.symlink_to(learner.logpath)
+                    logging.warning(
+                        "[MICE V2] TensorBoard tag path exceeded NAME_MAX (%d bytes); "
+                        "created shortened symlink %s -> %s",
+                        len(raw_tag),
+                        fallback_link.name,
+                        learner.logpath,
+                    )
 
             if cfg.phase2_training:
                 # Phase 2: (Optional) Hard Pruning Fine-Tuning
