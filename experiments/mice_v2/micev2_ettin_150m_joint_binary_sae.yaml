@@ -62,15 +62,18 @@ sae:
 
 grid_search:
     config_dicts:
-        # Reused baselines from train_micev2_ettin150m_l0_binary_sae (R5-6 k=4: frozen SAE & decoder-only)
-        - {freeze_bottom_layers: true, freeze_sae: true, freeze_sae_enc: null, add_sae_aux_loss: false, sae_lr: null}
-        - {freeze_bottom_layers: true, freeze_sae: false, freeze_sae_enc: null, add_sae_aux_loss: false, sae_lr: null}
-        # Joint SAE (enc+dec) + top layers, bottom layers frozen
-        - {freeze_bottom_layers: true, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 1.0e-4}
-        - {freeze_bottom_layers: true, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 3.0e-4}
-        # Full end-to-end: bottom layers + SAE (enc+dec) + top layers
-        - {freeze_bottom_layers: false, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 1.0e-4}
-        - {freeze_bottom_layers: false, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 3.0e-4}
+        # Reused baselines from train_micev2_ettin150m_l0_binary_sae (R5-6 k=4 & k=8)
+        - {sae.k: 4, sae.recipe.k_schedule: "0.0:8, 0.25:4", freeze_bottom_layers: true, freeze_sae: true, freeze_sae_enc: null, add_sae_aux_loss: false, sae_lr: null}
+        - {sae.k: 4, sae.recipe.k_schedule: "0.0:8, 0.25:4", freeze_bottom_layers: true, freeze_sae: false, freeze_sae_enc: null, add_sae_aux_loss: false, sae_lr: null}
+        - {sae.k: 8, sae.recipe.k_schedule: "0.0:16, 0.25:8", freeze_bottom_layers: true, freeze_sae: false, freeze_sae_enc: null, add_sae_aux_loss: false, sae_lr: null}
+        # Joint SAE k=4 (enc+dec) + top layers, bottom layers frozen
+        - {sae.k: 4, sae.recipe.k_schedule: "0.0:8, 0.25:4", freeze_bottom_layers: true, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 1.0e-4}
+        - {sae.k: 4, sae.recipe.k_schedule: "0.0:8, 0.25:4", freeze_bottom_layers: true, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 3.0e-4}
+        # Full end-to-end k=4: bottom layers + SAE (enc+dec) + top layers
+        - {sae.k: 4, sae.recipe.k_schedule: "0.0:8, 0.25:4", freeze_bottom_layers: false, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 1.0e-4}
+        - {sae.k: 4, sae.recipe.k_schedule: "0.0:8, 0.25:4", freeze_bottom_layers: false, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 3.0e-4}
+        # Full end-to-end k=8: bottom layers + SAE (enc+dec) + top layers
+        - {sae.k: 8, sae.recipe.k_schedule: "0.0:16, 0.25:8", freeze_bottom_layers: false, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 1.0e-4}
 
 learner:
     optimization:
