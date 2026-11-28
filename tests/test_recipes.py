@@ -486,3 +486,82 @@ def test_build_trainer_infonce_kl_all_three_modes(tmp_path):
         assert isinstance(t_zero_lw, DistillationListwiseTrainer)
         assert isinstance(t_zero_lw.lossfn, ListwiseSoftmaxCrossEntropy)
         assert t_zero_lw.sampler.use_teacher_scores is False
+
+
+class TestTagNormalization:
+    """Verify compact dict-tag normalization and length-capped tagspath in xp_utils."""
+
+    def test_simplify_grid_tags_compacts_recipe_and_places_last(self):
+        from xp_utils import build_tagspath, simplify_grid_tags
+
+        all_tags = [
+            {
+                "recipe": {"name": "MSE_mixedbread_large"},
+                "learner.optimization.lr": 5e-5,
+                "learner.optimization.max_epochs": 5000,
+                "utility_pred": True,
+            },
+            {
+                "recipe": {
+                    "name": "infoNCE_LateOn",
+                    "negatives_per_query": 7,
+                    "temperature": 1.0,
+                    "sampled_inbatch_negs": 7,
+                    "kl_weight": 1.0,
+                    "kl_student_temperature": 1.0,
+                    "kl_teacher_temperature": 1.0,
+                },
+                "learner.optimization.lr": 5e-6,
+                "learner.optimization.max_epochs": 3000,
+                "utility_pred": False,
+            },
+            {
+                "recipe": {
+                    "name": "infoNCE_LateOn",
+                    "negatives_per_query": 7,
+                    "temperature": 1.0,
+                    "sampled_inbatch_negs": 0,
+                    "kl_weight": 5.0,
+                    "kl_student_temperature": 1.0,
+                    "kl_teacher_temperature": 1.0,
+                },
+                "learner.optimization.lr": 5e-6,
+                "learner.optimization.max_epochs": 3000,
+                "utility_pred": False,
+            },
+        ]
+
+        simplified = simplify_grid_tags(all_tags)
+        assert list(simplified[0].keys())[-1] == "recipe"
+        assert list(simplified[1].keys())[-1] == "recipe"
+        assert simplified[0]["recipe"] == "MSE_mixedbread_large"
+        # Constant sub-keys (negatives_per_query, temperatures) are omitted; only varying sub-keys remain
+        assert simplified[1]["recipe"] == "infoNCE_LateOn-sampled_inbatch_negs=7-kl_weight=1.0"
+        assert simplified[2]["recipe"] == "infoNCE_LateOn-sampled_inbatch_negs=0-kl_weight=5.0"
+
+        for tags in simplified:
+            tp = build_tagspath(tags)
+            assert "{" not in tp and "'" not in tp and " " not in tp
+            assert len(tp.encode("utf-8")) <= 200
+            assert tp.endswith(f"recipe={tags['recipe']}")
+
+    def test_build_tagspath_truncates_with_deterministic_hash(self):
+        from xp_utils import build_tagspath
+
+        huge_tags = {f"param_{i}": f"very_long_value_{i}_" * 3 for i in range(10)}
+        tp1 = build_tagspath(huge_tags, max_len=120)
+        tp2 = build_tagspath(huge_tags, max_len=120)
+        assert tp1 == tp2
+        assert len(tp1.encode("utf-8")) <= 120
+        assert len(tp1.rsplit("_", 1)[-1]) == 8
+
+        # Different values produce different hash suffixes even after truncation
+        huge_tags_b = dict(huge_tags, param_9="different_tail")
+        assert build_tagspath(huge_tags_b, max_len=120) != tp1
+
+    def test_build_tagspath_scalar_backwards_compatible(self):
+        from xp_utils import build_tagspath
+
+        tags = {"lr": "5e-06", "kl_weight": "1.0", "base": "cross-encoder/ettin-reranker-150m-v1"}
+        assert build_tagspath(tags) == "lr=5e-06_kl_weight=1.0_base=cross-encoder-ettin-reranker-150m-v1"
+

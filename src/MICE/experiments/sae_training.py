@@ -84,7 +84,7 @@ from MICE.sae.tasks import (
     TrainSAE,
 )
 from training_utils import resolve_trained_model_loader
-from xp_utils import setup_logging
+from xp_utils import setup_logging, build_tagspath
 
 logger = logging.getLogger("mice.sae.experiment")
 setup_logging(level=logging.INFO)
@@ -436,7 +436,7 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
     eval_tasks = []
     eval_tasks_with_tags = []
     for sub_cfg, cfg_tags in zip(all_configs, all_tags):
-        tagspath = "_".join(f"{k}={v}" for k, v in cfg_tags.items()) if cfg_tags else ""
+        tagspath = build_tagspath(cfg_tags)
         learning_launcher = find_launcher(sub_cfg.get_learning_requirements())
         train_task = run_one_config(
             helper=helper,

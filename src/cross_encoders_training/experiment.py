@@ -54,7 +54,7 @@ from sentence_transformers.cross_encoder import CrossEncoderModelCardData
 from sentence_transformers.models import Transformer, Pooling, Dense, LayerNorm
 from torch import nn
 
-from xp_utils import setup_logging
+from xp_utils import setup_logging, simplify_grid_tags, build_tagspath
 
 setup_logging(level=logging.INFO)
 
@@ -553,18 +553,8 @@ def run(helper: LearningExperimentHelper, cfg: CE_FineTuning) -> PaperResults:
 
     all_configs, all_tags = generate_grid(cfg)
 
-    # Simplify tags keys
-    new_all_tags = []
-    for cfg_tags in all_tags:
-        simple_tags = {}
-        for k, v in cfg_tags.items():
-            simple_key = k.split(".")[-1]
-            if simple_key in simple_tags:
-                simple_tags[k] = v
-            else:
-                simple_tags[simple_key] = v
-        new_all_tags.append(simple_tags)
-    all_tags = new_all_tags
+    # Simplify tags keys (normalizes dict tags and places recipe last)
+    all_tags = simplify_grid_tags(all_tags)
 
     config_map = {}
 
@@ -574,7 +564,7 @@ def run(helper: LearningExperimentHelper, cfg: CE_FineTuning) -> PaperResults:
             cfg_tags["base"] = config.base
 
         # just run the config
-        tagspath = "_".join(f"{k}={v}" for k, v in cfg_tags.items())
+        tagspath = build_tagspath(cfg_tags)
         config_map[frozenset(cfg_tags.items())] = config
         logging.info(
             f"Running config with tags:\n- {'\n- '.join(f'{k}: {v}' for k, v in cfg_tags.items())}"
