@@ -23,7 +23,7 @@ from MICE.modeling.mice_v2.modernbert_hf import (
     SparsifyTritonSAEDecoder,
     _SAEBottleneckOutputs,
 )
-from MICE.sae.model import (
+from MICE.modeling.mice_v2.sae_math import (
     clamp_binary_sae_params_,
     compute_binary_sae_auxk_loss,
     compute_binary_sae_scale_loss,
@@ -150,16 +150,30 @@ class BinarySAERegularizer(TrainingHook):
             p.requires_grad for p in bottleneck.compress.parameters()
         )
 
-        # 1. Spherical Tangent-Space AuxK loss (only when encoder is trainable)
+        # 1. Spherical Tangent-Space AuxK loss (only when encoder is trainable & dead latents exist)
+        # Recompute logits on detached x_norm_active so AuxK revives dead SAE latents without
+        # pulling bottom contextualization layers (and avoids retaining (N_tok, M) pre_acts in forward).
         aux_loss_val = 0.0
+        dead = bottleneck.steps_since_fired > self.dead_steps
         if (
             self.aux_coef > 0.0
             and self.aux_k > 0
             and encoder_trainable
-            and pre_acts is not None
+            and dead.any()
         ):
-            logits_active = pre_acts.reshape(-1, pre_acts.shape[-1])[flat_mask]
-            x_norm_active = F.normalize(x_in_active.detach().float(), p=2, dim=-1, eps=1e-8)
+            x_norm_active = F.normalize(
+                x_in_active.detach().float(), p=2, dim=-1, eps=1e-8
+            )
+            w_enc_norm = F.normalize(
+                bottleneck.compress.W_enc.weight.float(), p=2, dim=-1, eps=1e-8
+            )
+            tau = bottleneck.compress.log_tau.exp().clamp(
+                max=bottleneck.compress.tau_max
+            )
+            logits_active = tau * (
+                F.linear(x_norm_active, w_enc_norm)
+                + bottleneck.compress.W_enc.bias.float()
+            )
             aux_loss = compute_binary_sae_auxk_loss(
                 x_norm=x_norm_active,
                 recon=x_out_active,

@@ -1261,14 +1261,15 @@ def test_parse_k_schedule():
 
 
 def test_binary_sae_bottleneck_pack_unpack_and_mice_grafting(tmp_path):
-    """Verify SparseTopKSAEDocumentBottleneck with binary=True and MICE V2 grafting."""
+    """Verify BinaryTopKSAEDocumentBottleneck and MICE V2 grafting."""
+    from MICE.modeling.mice_v2.modernbert_hf import BinaryTopKSAEDocumentBottleneck
+
     d_model, features, k = 16, 32, 4
-    bottleneck = SparseTopKSAEDocumentBottleneck(
+    bottleneck = BinaryTopKSAEDocumentBottleneck(
         in_features=d_model,
         num_features=features,
         k=k,
         out_features=d_model,
-        binary=True,
     )
     assert bottleneck.storage_dim == k, (
         f"Expected storage_dim={k}, got {bottleneck.storage_dim}"
@@ -1588,9 +1589,9 @@ def test_binary_topk_sae_weighted_hierarchical_loss():
 
 
 def test_binary_topk_sae_save_and_bottleneck_parity(tmp_path):
-    """Verify BinaryTopKSAE saved weights match SparseTopKSAEDocumentBottleneck(binary=True) even with drifted W_enc norms and negative logits."""
+    """Verify BinaryTopKSAE saved weights match BinaryTopKSAEDocumentBottleneck even with drifted W_enc norms and negative logits."""
     import safetensors.torch
-    from MICE.modeling.mice_v2.modernbert_hf import SparseTopKSAEDocumentBottleneck
+    from MICE.modeling.mice_v2.modernbert_hf import BinaryTopKSAEDocumentBottleneck
     from MICE.sae.model import BinaryTopKSAE
 
     B, D, M, K = 12, 32, 64, 4
@@ -1606,15 +1607,12 @@ def test_binary_topk_sae_save_and_bottleneck_parity(tmp_path):
     weights_path = tmp_path / "binary_sae.safetensors"
     sae.save_bottleneck_state(weights_path)
 
-    bottleneck = SparseTopKSAEDocumentBottleneck(
+    bottleneck = BinaryTopKSAEDocumentBottleneck(
         in_features=D,
         num_features=M,
         k=K,
         out_features=D,
-        use_pre_bias=False,
         backend="native",
-        normalize_reconstruction=True,
-        binary=True,
     )
     with safetensors.torch.safe_open(str(weights_path), framework="pt") as f:
         bottleneck.compress.W_enc.weight.data.copy_(f.get_tensor("head.W_enc").t())

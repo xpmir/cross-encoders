@@ -18,6 +18,8 @@ from MICE.experiments.micev2_training import MiceV2_FineTuning
 from MICE.experiments.sae_training import SAETrainingConfig
 from MICE.modeling.mice import MICEQueryDocTokenizer
 from MICE.modeling.mice_v2.modernbert_hf import (
+    BaseSAEDocumentBottleneck,
+    BinaryTopKSAEDocumentBottleneck,
     ModernBertMiceConfig,
     ModernBertMiceForSequenceClassification,
     SparseTopKSAEDocumentBottleneck,
@@ -95,6 +97,7 @@ def _run_init_task(
     *,
     freeze_bottom_layers: bool = True,
     freeze_sae: bool = True,
+    freeze_sae_enc: bool | None = None,
     freeze_top_layers: bool = False,
     freeze_utility: bool = True,
 ) -> None:
@@ -104,6 +107,7 @@ def _run_init_task(
     task.sae_source = sae_source
     task.freeze_bottom_layers = freeze_bottom_layers
     task.freeze_sae = freeze_sae
+    task.freeze_sae_enc = freeze_sae_enc
     task.freeze_top_layers = freeze_top_layers
     task.freeze_utility = freeze_utility
     task.execute()
@@ -111,14 +115,13 @@ def _run_init_task(
 
 def test_sparse_topk_sae_bottleneck_binary_omits_biases():
     """Binary bottleneck must omit both encoder b_pre and decoder b_dec."""
-    bin_bot = SparseTopKSAEDocumentBottleneck(
+    bin_bot = BinaryTopKSAEDocumentBottleneck(
         in_features=32,
         num_features=64,
         k=4,
         out_features=32,
-        use_pre_bias=True,
-        binary=True,
     )
+    assert isinstance(bin_bot, BaseSAEDocumentBottleneck)
     assert bin_bot.binary is True
     assert bin_bot.normalize_reconstruction is True
     assert bin_bot.compress.b_pre is None
@@ -130,8 +133,8 @@ def test_sparse_topk_sae_bottleneck_binary_omits_biases():
         k=4,
         out_features=32,
         use_pre_bias=True,
-        binary=False,
     )
+    assert isinstance(cont_bot, BaseSAEDocumentBottleneck)
     assert cont_bot.binary is False
     assert cont_bot.compress.b_pre is not None
     assert cont_bot.decompress.b_dec is not None
@@ -165,7 +168,7 @@ def test_init_mice_with_sae_grafts_onto_no_bottleneck_checkpoint(tmp_path):
     )
     _run_init_task(scorer1, mice_dir, sae_dir)
     m1 = scorer1.hf_model
-    assert isinstance(m1.bottleneck, SparseTopKSAEDocumentBottleneck)
+    assert isinstance(m1.bottleneck, BinaryTopKSAEDocumentBottleneck)
     assert m1.bottleneck.binary is True
     assert m1.bottleneck.compress.b_pre is None
     assert m1.bottleneck.decompress.b_dec is None
@@ -186,7 +189,7 @@ def test_init_mice_with_sae_grafts_onto_no_bottleneck_checkpoint(tmp_path):
     scorer2 = _make_uninitialized_scorer(sae_config=None)
     _run_init_task(scorer2, mice_dir, sae_dir)
     m2 = scorer2.hf_model
-    assert isinstance(m2.bottleneck, SparseTopKSAEDocumentBottleneck)
+    assert isinstance(m2.bottleneck, BinaryTopKSAEDocumentBottleneck)
     assert m2.bottleneck.binary is True
     assert m2.bottleneck.compress.b_pre is None
     assert m2.bottleneck.decompress.b_dec is None
@@ -201,7 +204,7 @@ def test_init_mice_with_sae_grafts_onto_no_bottleneck_checkpoint(tmp_path):
     )
     _run_init_task(scorer3, mice_dir, sae_dir / "sae.safetensors")
     m3 = scorer3.hf_model
-    assert isinstance(m3.bottleneck, SparseTopKSAEDocumentBottleneck)
+    assert isinstance(m3.bottleneck, BinaryTopKSAEDocumentBottleneck)
     assert m3.bottleneck.binary is True
     assert m3.bottleneck.compress.b_pre is None
     assert m3.bottleneck.decompress.b_dec is None

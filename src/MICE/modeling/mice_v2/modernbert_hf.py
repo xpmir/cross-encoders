@@ -2823,7 +2823,6 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
 
         sae_x_in = None
         sae_top_indices = None
-        sae_pre_acts = None
         if self.bottleneck is not None:
             if (
                 self.training
@@ -2831,17 +2830,9 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
                 and isinstance(self.bottleneck, BinaryTopKSAEDocumentBottleneck)
             ):
                 sae_x_in = d_hidden
-                need_logits = bool(
-                    (self.bottleneck.steps_since_fired > self._sae_dead_steps).any()
+                top_indices, top_mags = self.bottleneck.encode(
+                    d_hidden, return_logits=False
                 )
-                if need_logits:
-                    top_indices, top_mags, sae_pre_acts = self.bottleneck.encode(
-                        d_hidden, return_logits=True
-                    )
-                else:
-                    top_indices, top_mags = self.bottleneck.encode(
-                        d_hidden, return_logits=False
-                    )
                 sae_top_indices = top_indices
                 d_hidden = (top_indices, top_mags)
             else:
@@ -2861,7 +2852,6 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
             pruned_utilities=pruned_utilities,
             sae_x_in=sae_x_in,
             sae_top_indices=sae_top_indices,
-            sae_pre_acts=sae_pre_acts,
         )
 
     def encode_documents(
