@@ -48,11 +48,17 @@ from training_utils import get_rank, is_rank_zero
 from MICE.modeling.mice import MICEQueryDocTokenizer, MICETokenizedTexts, QueryDocInput
 from MICE.modeling.mice_v2.compress_init import initialize_compressed_top_layers
 from MICE.modeling.mice_v2.modernbert_hf import (
+    BaseSAEDocumentBottleneck,
+    BinaryTopKSAEDocumentBottleneck,
     ModernBertMiceConfig,
     ModernBertMiceForSequenceClassification,
     NativeSparseSAEDecoder,
     SparseTopKSAEDocumentBottleneck,
     SparsifyTritonSAEDecoder,
+)
+from .sae_xpm import (
+    BinarySAERegularizer,
+    BinarySAEStepHook,
 )
 from .scheduling import (
     compute_cosine_schedule,
@@ -100,6 +106,8 @@ __all__ = [
     "compute_token_split_metrics",
     "UtilityRegularizer",
     "GatedValueRegularizer",
+    "BinarySAERegularizer",
+    "BinarySAEStepHook",
     # MICE V2 tasks and models
     "SaeConfig",
     "InitMICEV2ModernBERTFromHFID",
@@ -537,6 +545,7 @@ class InitMiceWithSAE(LightweightTask):
 
     freeze_bottom_layers: Param[bool] = field(default=True, ignore_default=True)
     freeze_sae: Param[bool] = field(default=True, ignore_default=True)
+    freeze_sae_enc: Param[Optional[bool]] = field(default=None, ignore_default=True)
     freeze_top_layers: Param[bool] = field(default=False, ignore_default=True)
     freeze_utility: Param[bool] = field(default=False, ignore_default=True)
 
@@ -632,10 +641,11 @@ class InitMiceWithSAE(LightweightTask):
             b_enc = get_t("b_enc")
             b_dec = get_t("b_dec")
             w_dec = get_t("W_dec")
+            log_tau = get_t("log_tau")
 
-            # Attach (or rebuild if binary mode mismatches) SparseTopKSAEDocumentBottleneck
+            # Attach (or rebuild if binary mode mismatches) SAE document bottleneck
             needs_attach = model.bottleneck is None or (
-                isinstance(model.bottleneck, SparseTopKSAEDocumentBottleneck)
+                isinstance(model.bottleneck, BaseSAEDocumentBottleneck)
                 and model.bottleneck.binary != is_binary
             )
             if needs_attach:
@@ -686,21 +696,37 @@ class InitMiceWithSAE(LightweightTask):
                     else (model.config.doc_sae_normalize_reconstruction is True)
                 ) or is_binary
 
-                logger.info(
-                    f"[InitMiceWithSAE] Attaching SparseTopKSAEDocumentBottleneck "
-                    f"(d_in={d_in}, d_out={d_out}, features={features}, k={k}, "
-                    f"backend={backend!r}, binary={is_binary}, normalize_reconstruction={norm_recon})"
-                )
-                bottleneck = SparseTopKSAEDocumentBottleneck(
-                    in_features=d_in,
-                    num_features=features,
-                    k=k,
-                    out_features=d_out,
-                    use_pre_bias=use_pre_bias,
-                    backend=backend,
-                    normalize_reconstruction=norm_recon,
-                    binary=is_binary,
-                )
+                if is_binary:
+                    logger.info(
+                        f"[InitMiceWithSAE] Attaching BinaryTopKSAEDocumentBottleneck "
+                        f"(d_in={d_in}, d_out={d_out}, features={features}, k={k}, backend={backend!r})"
+                    )
+                    bottleneck: BaseSAEDocumentBottleneck = (
+                        BinaryTopKSAEDocumentBottleneck(
+                            in_features=d_in,
+                            num_features=features,
+                            k=k,
+                            out_features=d_out,
+                            backend=backend,
+                            tau_init=getattr(model.config, "doc_sae_tau_init", 3.0),
+                            tau_max=getattr(model.config, "doc_sae_tau_max", 5.0),
+                        )
+                    )
+                else:
+                    logger.info(
+                        f"[InitMiceWithSAE] Attaching SparseTopKSAEDocumentBottleneck "
+                        f"(d_in={d_in}, d_out={d_out}, features={features}, k={k}, "
+                        f"backend={backend!r}, normalize_reconstruction={norm_recon})"
+                    )
+                    bottleneck = SparseTopKSAEDocumentBottleneck(
+                        in_features=d_in,
+                        num_features=features,
+                        k=k,
+                        out_features=d_out,
+                        use_pre_bias=use_pre_bias,
+                        backend=backend,
+                        normalize_reconstruction=norm_recon,
+                    )
                 try:
                     ref_param = next(model.parameters())
                     bottleneck = bottleneck.to(
@@ -753,6 +779,16 @@ class InitMiceWithSAE(LightweightTask):
             if b_enc is not None:
                 model.bottleneck.compress.W_enc.bias.data.copy_(b_enc)
 
+            if log_tau is not None and isinstance(
+                model.bottleneck, BinaryTopKSAEDocumentBottleneck
+            ):
+                model.bottleneck.compress.log_tau.data.copy_(log_tau.reshape(()))
+                logger.info(
+                    "[InitMiceWithSAE] Loaded log_tau=%.4f (tau=%.4f) into BinaryTopKSAEEncoder.",
+                    float(model.bottleneck.compress.log_tau.item()),
+                    float(model.bottleneck.compress.log_tau.exp().item()),
+                )
+
             if b_dec is not None:
                 if is_binary:
                     logger.debug(
@@ -788,13 +824,20 @@ class InitMiceWithSAE(LightweightTask):
             for p in model.bottleneck.parameters():
                 p.requires_grad = False
         elif is_binary and not self.freeze_sae and model.bottleneck is not None:
-            for p in model.bottleneck.compress.parameters():
-                p.requires_grad = False
-            logger.warning(
-                "[InitMiceWithSAE] Binary SAE with freeze_sae=False: freezing encoder "
-                "`bottleneck.compress` (W_enc/b_enc receive no gradients without STE) "
-                "and leaving only decoder `bottleneck.decompress` (W_dec) trainable."
-            )
+            freeze_enc = True if self.freeze_sae_enc is None else self.freeze_sae_enc
+            if freeze_enc:
+                for p in model.bottleneck.compress.parameters():
+                    p.requires_grad = False
+                logger.warning(
+                    "[InitMiceWithSAE] Binary SAE with freeze_sae=False (freeze_sae_enc=%s): freezing encoder "
+                    "`bottleneck.compress` and leaving only decoder `bottleneck.decompress` (W_dec) trainable.",
+                    self.freeze_sae_enc,
+                )
+            else:
+                logger.info(
+                    "[InitMiceWithSAE] Binary SAE joint training enabled (freeze_sae=False, freeze_sae_enc=False): "
+                    "encoder (`bottleneck.compress` with STE) and decoder (`bottleneck.decompress`) are both trainable."
+                )
 
         trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
         frozen_params = sum(
@@ -804,6 +847,7 @@ class InitMiceWithSAE(LightweightTask):
         logger.info(
             f"[InitMiceWithSAE] Completed initialization (is_binary={is_binary}): "
             f"freeze_bottom={self.freeze_bottom_layers}, freeze_sae={self.freeze_sae}, "
+            f"freeze_sae_enc={self.freeze_sae_enc}, "
             f"freeze_top={self.freeze_top_layers}, freeze_utility={self.freeze_utility} | "
             f"trainable={trainable_params:,} ({100.0 * trainable_params / max(total_params, 1):.2f}%), "
             f"frozen={frozen_params:,} ({100.0 * frozen_params / max(total_params, 1):.2f}%), "
@@ -1935,6 +1979,16 @@ class ModernBertMiceScorer(AbstractModuleScorer):
                         getattr(out, "doc_hidden", None),
                         doc_mask=target_doc_mask,
                     )
+
+            if getattr(out, "sae_aux", None) is not None:
+                for hook in info.hooks(BinarySAERegularizer):
+                    hook(
+                        info,
+                        out.sae_aux,
+                        doc_mask=target_doc_mask,
+                        utilities=getattr(out, "utilities", None),
+                        hf_model=self.hf_model,
+                    )
         elif self.training and getattr(out, "utilities", None) is not None:
             if not getattr(self, "_warned_missing_context", False):
                 logger.warning(
@@ -2266,6 +2320,15 @@ class ModernBertMiceScorer(AbstractModuleScorer):
         self.hf_model.config.sentence_transformers = {
             "activation_fn": "torch.nn.modules.linear.Identity"
         }
+
+        # Normalize binary SAE encoder rows before saving so exported checkpoints match inference
+        if isinstance(
+            getattr(self.hf_model, "bottleneck", None), BinaryTopKSAEDocumentBottleneck
+        ):
+            self.hf_model.bottleneck.normalize_encoder_weights_()
+            logger.info(
+                "[ModernBertMiceScorer] Row-normalized BinaryTopKSAEEncoder W_enc before saving."
+            )
 
         # 1. Save HF model (config.json + model.safetensors file)
         self.hf_model.save_pretrained(path, safe_serialization=True)
