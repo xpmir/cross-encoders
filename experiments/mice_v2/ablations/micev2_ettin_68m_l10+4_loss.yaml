@@ -6,8 +6,8 @@ description:
 module: MICE.experiments.micev2_training
 parent: ../_ettin68m.yaml
 nb_repetitions: 2
+pre_experiment: ""
 #export_trained_models: false
-#pre_experiment: ""
 
 base: cross-encoder/ettin-reranker-68m-v1
 query_prompt: "[Q] "

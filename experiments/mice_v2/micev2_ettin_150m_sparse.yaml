@@ -1,7 +1,9 @@
 id: train_micev2_ettin150m_l0
 title: "Mice-130m-sparse training"
 description:
-    Pretrains a Mice model with L0 norm from start
+    Main Experiment for training MICE-130m-sparse with L0 regularization.
+    We keep here the best hyperparameters found in the ablations at abl_ettin_150_*
+
 
 module: MICE.experiments.micev2_training
 parent: _common_mice_v3.yaml

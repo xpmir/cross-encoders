@@ -1,5 +1,6 @@
 from functools import lru_cache
 import logging
+import math
 from pathlib import Path
 import random
 from typing import Iterator, Optional, Union
@@ -88,6 +89,7 @@ class PreShuffledLateOnDataset(ShardedIterableDataset[ListwiseDistillationSample
         seed: int = 0,
         global_batch_size: int = 1,
         context: Optional[TrainerContext] = None,
+        use_teacher_scores: bool = False,
     ):
         if not (1 <= negatives_per_query <= total_negatives):
             raise ValueError(
@@ -98,6 +100,7 @@ class PreShuffledLateOnDataset(ShardedIterableDataset[ListwiseDistillationSample
         self.negatives_per_query = negatives_per_query
         self.total_negatives = total_negatives
         self.seed = seed
+        self.use_teacher_scores = use_teacher_scores
         super().__init__(
             source=hf_data,
             sample_builder=None,
@@ -117,14 +120,42 @@ class PreShuffledLateOnDataset(ShardedIterableDataset[ListwiseDistillationSample
                 range(self.total_negatives), self.negatives_per_query
             )
 
+        if self.use_teacher_scores:
+            if "teacher_scores" not in row:
+                raise KeyError(
+                    "[PreShuffledLateOnDataset] use_teacher_scores=True requires a "
+                    "'teacher_scores' column in the dataset row."
+                )
+            raw_scores = row["teacher_scores"]
+            required_len = 1 + max(neg_indices)
+            if raw_scores is None or len(raw_scores) <= required_len - 1:
+                raise ValueError(
+                    f"[PreShuffledLateOnDataset] 'teacher_scores' has invalid length "
+                    f"{None if raw_scores is None else len(raw_scores)}, expected > {required_len - 1}."
+                )
+            pos_score = float(raw_scores[0])
+            neg_scores = [float(raw_scores[1 + neg_idx]) for neg_idx in neg_indices]
+            if not math.isfinite(pos_score) or not all(
+                math.isfinite(s) for s in neg_scores
+            ):
+                raise ValueError(
+                    f"[PreShuffledLateOnDataset] Non-finite teacher score detected at "
+                    f"offset={global_sample_offset}: pos={pos_score}, negs={neg_scores}."
+                )
+        else:
+            pos_score = 1.0
+            neg_scores = [0.0] * len(neg_indices)
+
         documents = [
-            ScoredDocument(TextRecord(text_item=SimpleTextItem(row["positive"])), 1.0)
+            ScoredDocument(
+                TextRecord(text_item=SimpleTextItem(row["positive"])), pos_score
+            )
         ]
-        for neg_idx in neg_indices:
+        for neg_idx, neg_score in zip(neg_indices, neg_scores):
             documents.append(
                 ScoredDocument(
                     TextRecord(text_item=SimpleTextItem(row[f"negative_{neg_idx}"])),
-                    0.0,
+                    neg_score,
                 )
             )
         return ListwiseDistillationSample(
@@ -172,6 +203,9 @@ class LateOnFineTuningSampler(Sampler):
     seed: Param[int] = field(default=0, ignore_default=True)
     """Seed for deterministic per-step negative sampling."""
 
+    use_teacher_scores: Param[bool] = field(default=False, ignore_default=True)
+    """If True, attach teacher scores from row['teacher_scores'] instead of binary 1.0/0.0 labels."""
+
     def __validate__(self):
         if not (1 <= self.negatives_per_query <= self.dataset.num_negatives):
             raise ValueError(
@@ -203,5 +237,6 @@ class LateOnFineTuningSampler(Sampler):
                 seed=self.seed,
                 global_batch_size=global_batch_size or 1,
                 context=context,
+                use_teacher_scores=self.use_teacher_scores,
             )
         )
