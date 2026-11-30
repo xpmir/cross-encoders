@@ -1,0 +1,49 @@
+id: ablation_micev2_ettin150m_l12+4_mse_vs_kl_3k
+title: "Mice-Ettin-150m InfoNCE+KL (from_experiment, 3K epochs, bs=192)"
+description:
+    3K-epoch InfoNCE+KL ablation starting from already-adapted MICE V2 (train_micev2_ettin150m_l12+4_v3) with bs=192, sweeping kl_weight (1.0 vs 5.0) and sampled_inbatch_negs (7 vs 0) to compare against cached best MSE ref 00bc95da in results_db.
+
+module: MICE.experiments.micev2_training
+parent: ../_common_mice_v3.yaml
+export_trained_models: false
+nb_repetitions: 1
+
+# Start from already-adapted MICE V2 model
+from_experiment: train_micev2_ettin150m_l12+4_v3
+base: cross-encoder/ettin-reranker-150m-v1
+n_contextualization_layers: 12
+n_interaction_layers: 4
+freeze_bottom_layers: false
+freeze_top_layers: false
+utility_pred: false
+
+### Compute requirements for preprocessing
+preprocessing:
+    requirements: duration=2h & cpu(cores=16, mem=10G) & cuda(mem=16G)
+
+recipe:
+    name: infoNCE_LateOn
+    negatives_per_query: 7
+    temperature: 1.0
+    kl_student_temperature: 1.0
+    kl_teacher_temperature: 1.0
+
+learner:
+    optimization:
+        max_epochs: 3000
+        num_warmup_steps: 10000
+        lr: 5.0e-6
+        batch_size: 192
+        re_no_l2_regularization: ['\.bias$', '(?i)norm']
+    requirements: duration=12h & cpu(cores=16) & cuda(mem=80G) * 2 # H100
+
+evaluation:
+    eval_checkpoint: "last"
+    all_datasets: false
+    in_domain: false
+    beir13: false
+    beir13_decontaminated: true
+
+grid_search:
+    recipe.kl_weight: [1.0, 5.0]
+    recipe.sampled_inbatch_negs: [7, 0]

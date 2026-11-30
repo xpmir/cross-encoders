@@ -12,6 +12,7 @@ from xpm_torch.experiments.configuration import TransformerOptimization, Fabric
 from xpmir.papers import configuration
 from xpmir.experiments.helpers import LauncherSpecification
 from xpmir.datasets.msmarco import RerankerMSMarcoV1Configuration
+from recipes import RecipeUnion
 import logging
 
 logger = logging.getLogger(__name__)
@@ -444,8 +445,12 @@ class CE_FineTuning(RerankerMSMarcoV1Configuration):
     similarity_fn_name: Optional[str] = field(default=None)
     """Similarity function for multi-vector scorer ('maxsim' or 'meanmaxsim'). When None, defaults to 'meanmaxsim' for MSE_mixedbread_large / pearson_mixedbread_large and 'maxsim' otherwise."""
 
+    recipe: Optional[RecipeUnion] = None
+    """Typed training recipe configuration (e.g. ``recipe: {name: infoNCE_LateOn, kl_weight: 0.5}``).
+    Preferred over legacy ``learner.loss`` and top-level loss fields; enforces per-recipe schema validation."""
+
     pearson_eps: float = field(default=1e-6)
-    """Numerical stability epsilon for Pearson correlation loss to prevent zero-variance collapse."""
+    """[Legacy] Numerical stability epsilon for Pearson correlation loss (prefer ``recipe: {name: pearson_mixedbread_large, pearson_eps: ...}``)."""
 
     freeze_LN: GridSearch[bool] = False
     """Whether to freeze LayerNorm / normalization parameters during training."""

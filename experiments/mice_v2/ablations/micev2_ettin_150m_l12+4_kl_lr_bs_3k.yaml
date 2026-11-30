@@ -1,0 +1,74 @@
+id: ablation_micev2_ettin150m_l12+4_kl_lr_bs_3k
+title: "Mice-Ettin-150m InfoNCE+KL Stage-2 LR / Batch Size / In-Batch Negs (3K)"
+description:
+    Controlled 3K-epoch stage-2 ablation around best InfoNCE+KL config 30941655 (kl_weight=1.0, sampled_inbatch_negs=0, bs=192, lr=5e-6 from train_micev2_ettin150m_l12+4_v3), testing lr=[2e-6, 1e-5], batch_size=256, and sampled_inbatch_negs=2.
+
+module: MICE.experiments.micev2_training
+parent: ../_common_mice_v3.yaml
+export_trained_models: false
+nb_repetitions: 1
+
+# Start from already-adapted MICE V2 model
+from_experiment: train_micev2_ettin150m_l12+4_v3
+base: cross-encoder/ettin-reranker-150m-v1
+n_contextualization_layers: 12
+n_interaction_layers: 4
+freeze_bottom_layers: false
+freeze_top_layers: false
+utility_pred: false
+
+### Compute requirements for preprocessing
+preprocessing:
+    requirements: duration=2h & cpu(cores=16, mem=10G) & cuda(mem=16G)
+
+recipe:
+    name: infoNCE_LateOn
+    negatives_per_query: 7
+    temperature: 1.0
+    sampled_inbatch_negs: 0
+    kl_weight: 1.0
+    kl_student_temperature: 1.0
+    kl_teacher_temperature: 1.0
+
+learner:
+    optimization:
+        max_epochs: 3000
+        num_warmup_steps: 10000
+        lr: 5.0e-6
+        batch_size: 192
+        re_no_l2_regularization: ['\.bias$', '(?i)norm']
+    requirements: duration=12h & cpu(cores=16) & cuda(mem=80G) * 2 # H100
+
+evaluation:
+    eval_checkpoint: "last"
+    all_datasets: false
+    in_domain: false
+    beir13: false
+    beir13_decontaminated: true
+
+grid_search:
+    config_dicts:
+        # 1. Anchor ref (exact match to 30941655 -> cached, 0 GPU hours)
+        - learner.optimization.lr: 5.0e-6
+          learner.optimization.batch_size: 192
+          recipe.sampled_inbatch_negs: 0
+
+        # 2. Lower LR (check if arguana recovers further)
+        - learner.optimization.lr: 2.0e-6
+          learner.optimization.batch_size: 192
+          recipe.sampled_inbatch_negs: 0
+
+        # 3. Higher LR (1e-5 beat 5e-6 on ettin-68m)
+        - learner.optimization.lr: 1.0e-5
+          learner.optimization.batch_size: 192
+          recipe.sampled_inbatch_negs: 0
+
+        # 4. Larger batch size (256)
+        - learner.optimization.lr: 5.0e-6
+          learner.optimization.batch_size: 256
+          recipe.sampled_inbatch_negs: 0
+
+        # 5. Small in-batch random negatives (2)
+        - learner.optimization.lr: 5.0e-6
+          learner.optimization.batch_size: 192
+          recipe.sampled_inbatch_negs: 2

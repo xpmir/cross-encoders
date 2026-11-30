@@ -9,6 +9,7 @@ Provides:
 """
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -471,6 +472,128 @@ def main() -> None:
         )
     elif args.command == "anonymize":
         anonymize_experimaestro_json(args.path, output_path=args.out)
+
+
+# ==============================================================================
+# 2. Tag & Grid Path Normalization
+# ==============================================================================
+
+DEFAULT_MAX_TAGSPATH_LEN = 200
+
+
+def _sanitize_tag_component(value: Any) -> str:
+    """Convert a scalar tag value to a compact, filesystem-safe string."""
+    s = str(value).strip()
+    s = s.replace("/", "-")
+    s = re.sub(r"\s+", "-", s)
+    return s
+
+
+def normalize_dict_tag(
+    d: Dict[str, Any], varying_keys: Optional[Set[str]] = None
+) -> str:
+    """Format a dict-valued grid tag (e.g. ``recipe``) into a compact path-safe string.
+
+    Places ``name`` first when present and omits braces/quotes/spaces. When
+    ``varying_keys`` is provided, only non-``name`` keys in ``varying_keys``
+    are included so constant sub-parameters do not bloat path names.
+    """
+    parts: List[str] = []
+    if "name" in d and d["name"] is not None:
+        parts.append(_sanitize_tag_component(d["name"]))
+
+    for k, v in d.items():
+        if k == "name":
+            continue
+        if varying_keys is not None and k not in varying_keys:
+            continue
+        val_str = normalize_dict_tag(v) if isinstance(v, dict) else _sanitize_tag_component(v)
+        parts.append(f"{k}={val_str}")
+
+    return "-".join(parts) if parts else "empty"
+
+
+def simplify_grid_tags(
+    all_tags: List[Dict[str, Any]],
+    trailing_keys: Tuple[str, ...] = ("recipe",),
+) -> List[Dict[str, Any]]:
+    """Simplify dotted grid tag keys, compact dict-valued tags, and place ``trailing_keys`` last.
+
+    For dict-valued tags (such as ``recipe``), sub-keys are compared among dicts
+    sharing the same ``name`` so constant parameters (e.g. default temperatures)
+    are omitted from the compact tag string while varying parameters are kept.
+    """
+    # 1. Simplify dotted keys (keeping full key on collision within a config)
+    simplified: List[Dict[str, Any]] = []
+    for cfg_tags in all_tags:
+        simple_tags: Dict[str, Any] = {}
+        for k, v in cfg_tags.items():
+            simple_key = k.split(".")[-1]
+            if simple_key in simple_tags:
+                simple_tags[k] = v
+            else:
+                simple_tags[simple_key] = v
+        simplified.append(simple_tags)
+
+    # 2. Identify varying sub-keys for dict-valued tags, grouped by (tag_key, dict.get("name"))
+    dict_groups: Dict[Tuple[str, Any], List[Dict[str, Any]]] = {}
+    for simple_tags in simplified:
+        for k, v in simple_tags.items():
+            if isinstance(v, dict):
+                dict_groups.setdefault((k, v.get("name")), []).append(v)
+
+    varying_by_group: Dict[Tuple[str, Any], Set[str]] = {}
+    sentinel = object()
+    for group_key, dicts in dict_groups.items():
+        all_subkeys: Set[str] = set()
+        for d in dicts:
+            all_subkeys.update(sk for sk in d.keys() if sk != "name")
+        varying: Set[str] = set()
+        for sk in all_subkeys:
+            vals = {repr(d.get(sk, sentinel)) for d in dicts}
+            if len(vals) > 1:
+                varying.add(sk)
+        varying_by_group[group_key] = varying
+
+    # 3. Normalize dict values and move trailing_keys to the end
+    result: List[Dict[str, Any]] = []
+    trailing_set = set(trailing_keys)
+    for simple_tags in simplified:
+        normalized: Dict[str, Any] = {}
+        trailing: List[Tuple[str, Any]] = []
+        for k, v in simple_tags.items():
+            if isinstance(v, dict):
+                v = normalize_dict_tag(v, varying_by_group.get((k, v.get("name"))))
+            if k in trailing_set:
+                trailing.append((k, v))
+            else:
+                normalized[k] = v
+        for tk in trailing_keys:
+            for k, v in trailing:
+                if k == tk:
+                    normalized[k] = v
+        result.append(normalized)
+
+    return result
+
+
+def build_tagspath(
+    cfg_tags: Dict[str, Any], max_len: int = DEFAULT_MAX_TAGSPATH_LEN
+) -> str:
+    """Join ``cfg_tags`` into a filesystem-safe path component capped at ``max_len`` bytes."""
+    if not cfg_tags:
+        return ""
+    raw = "_".join(
+        f"{k}={normalize_dict_tag(v) if isinstance(v, dict) else _sanitize_tag_component(v)}"
+        for k, v in cfg_tags.items()
+    )
+    encoded = raw.encode("utf-8")
+    if len(encoded) <= max_len:
+        return raw
+    digest = hashlib.sha1(encoded).hexdigest()[:8]
+    prefix_budget = max(1, max_len - 9)
+    prefix = encoded[:prefix_budget].decode("utf-8", errors="ignore").rstrip("_-=")
+    return f"{prefix}_{digest}"
 
 
 if __name__ == "__main__":

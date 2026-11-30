@@ -67,6 +67,7 @@ from samplers import (
     prepare_collection,
 )
 from configuration import Losses, CE_FineTuning, ScorerType
+from recipes import resolve_recipe, resolve_recipe_name
 from format import (
     aggregations,
     aggregation_hf,
@@ -189,352 +190,12 @@ class PearsonLoss(DistillationPointwiseLoss):
 
 def build_trainer(cfg: CE_FineTuning) -> LossTrainer:
     """
-    Builds a trainer based on the configuration's loss function.
+    Builds a trainer by resolving ``cfg.recipe`` (or legacy ``cfg.learner.loss`` + top-level fields)
+    into a concrete, validated :class:`recipes.BaseRecipe` subclass and delegating to it.
     """
-    try:
-        loss_member = Losses(cfg.learner.loss)
-    except ValueError:
-        raise ValueError(
-            f"Unknown loss function: {cfg.learner.loss}. Accepted values are: {[e.value for e in Losses]}"
-        )
-    ### Pointwise losses
-    if loss_member is Losses.BCE:
-        launcher_preprocessing = find_launcher(cfg.preprocessing.requirements)
-        return PairwiseTrainer.C(
-            lossfn=PointwiseCrossEntropyLoss.C(),
-            sampler=msmarco_v1_docpairs_efficient_sampler(
-                sample_rate=cfg.learner.sample_rate,
-                sample_max=cfg.learner.sample_max,
-                launcher=launcher_preprocessing,
-            ),
-            batch_size=cfg.learner.optimization.batch_size,
-        )
-
-    ### Pairwise losses ###
-    elif loss_member is Losses.hingeLoss:
-        launcher_preprocessing = find_launcher(cfg.preprocessing.requirements)
-        return PairwiseTrainer.C(
-            lossfn=HingeLoss.C(),
-            sampler=msmarco_v1_docpairs_efficient_sampler(
-                sample_rate=cfg.learner.sample_rate,
-                sample_max=cfg.learner.sample_max,
-                launcher=launcher_preprocessing,
-            ),
-            batch_size=cfg.learner.optimization.batch_size,
-        )
-
-    ### Pairwise distillation losses ###
-    elif loss_member is Losses.marginMSE:
-        return DistillationPairwiseTrainer.C(
-            batch_size=cfg.learner.optimization.batch_size,
-            sampler=msmarco_hofstaetter_ensemble_hard_negatives(),
-            lossfn=MSEDifferenceLoss.C(),
-        )
-
-    ### Listwise losses with ColBERT negatives ###
-    elif loss_member in (
-        Losses.BCE_Colbertv2Neg,
-        Losses.hingeLoss_Colbertv2Neg,
-        Losses.infoNCE_Colbertv2Neg,
-        Losses.infoNCE_RankDistiLLM,
-    ):
-        passages_per_query = 8
-        batch_size = cfg.learner.optimization.batch_size
-
-        if cfg.normalize_docs_per_batch:
-            batch_size = batch_size // passages_per_query
-            logger.warning(
-                f"normalized batch size to {batch_size} to get {batch_size * passages_per_query} docs per batch"
-            )
-        else:
-            logger.warning(
-                f"Not normalizing docs per batch, {passages_per_query} docs x {batch_size} = {batch_size * passages_per_query} docs per batch"
-            )
-
-        if loss_member in (Losses.infoNCE_Colbertv2Neg, Losses.infoNCE_RankDistiLLM):
-            loss_fn = ListwiseSoftmaxCrossEntropy.C()
-        elif loss_member is Losses.hingeLoss_Colbertv2Neg:
-            loss_fn = ListwiseHingeLoss.C()
-        else:
-            loss_fn = ListwiseBCE.C()
-
-        if loss_member is Losses.infoNCE_RankDistiLLM:
-            sampler = msmarco_rankdistillm_sampled_colbert50(
-                passages_per_query=passages_per_query
-            )
-        else:
-            sampler = msmarco_colbertv2_annotated(passages_per_query=passages_per_query)
-
-        return DistillationListwiseTrainer.C(
-            sampler=sampler,
-            lossfn=loss_fn,
-            batch_size=batch_size,
-        )
-
-    ### Listwise distillation losses ###
-    elif loss_member is Losses.distillRankNET:
-        logger.warning(
-            "Using loss function DistillRankNET, switching to batch size = 1 (i.e. 50 passages per batch)."
-        )
-        return DistillationListwiseTrainer.C(
-            batch_size=1,
-            sampler=msmarco_rankdistillm_colbert_top50(),
-            lossfn=DistillRankNetLoss.C(),
-        )
-
-    elif loss_member is Losses.ADR_MSE:
-        logger.warning(
-            "Using loss function ADR_MSE, switching to batch size = 1 (i.e. 50 passages per batch)."
-        )
-        return DistillationListwiseTrainer.C(
-            batch_size=1,
-            sampler=msmarco_rankdistillm_colbert_top50(),
-            lossfn=ADR_MSE.C(),
-        )
-    ## Not using this one
-    elif loss_member is Losses.infoNCE:
-        passages_per_query = 2  # PairwiseItem has 1 positive + 1 hard negative
-        batch_size = cfg.learner.optimization.batch_size
-
-        if cfg.normalize_docs_per_batch:
-            # PairwiseInBatchNegativesSampler forms a (B, 2B) Cartesian product matrix:
-            # Total pairs = 2 * B^2. To normalize pairs to batch_size budget: B = isqrt(batch_size // 2)
-            queries_squared = max(1, batch_size // passages_per_query)
-            batch_size = max(1, math.isqrt(queries_squared))
-            docs_per_batch = batch_size * passages_per_query
-            pairs_per_batch = batch_size * docs_per_batch
-            logger.info(
-                f"[infoNCE] Normalized batch size to {batch_size} queries with in-batch negatives "
-                f"to get {pairs_per_batch} pairs scored per batch ({docs_per_batch} unique docs: "
-                f"{batch_size} positives + {batch_size} hard negatives, "
-                f"Cartesian matrix shape: ({batch_size}, {docs_per_batch}))"
-            )
-        else:
-            docs_per_batch = batch_size * passages_per_query
-            pairs_per_batch = batch_size * docs_per_batch
-            logger.warning(
-                f"[infoNCE] Not normalizing per batch: {batch_size} queries x {passages_per_query} docs = "
-                f"{docs_per_batch} docs per batch ({pairs_per_batch} pairs scored)"
-            )
-
-        return BatchwiseTrainer.C(
-            sampler=PairwiseInBatchNegativesSampler.C(
-                sampler=msmarco_v1_docpairs_efficient_sampler(),
-            ),
-            lossfn=SoftmaxCrossEntropy.C(),
-            batch_size=batch_size,
-            hooks=[],
-        )
-
-    elif loss_member in (Losses.MSE_mixedbread_large, Losses.pearson_mixedbread_large):
-        # Load the Ettin v1 training configurations
-        from datamaestro_ir.config.cross_encoder.ettin_reranker_v1_data import CONFIGS
-
-        # Filter out excluded subsets
-        excluded = set(cfg.subset_exclude)
-        selected_configs = [name for name in CONFIGS if name not in excluded]
-
-        if not selected_configs:
-            raise ValueError("All Ettin subsets are excluded. Nothing to train on!")
-
-        shuffled_dataset_config = build_ettin_reranker_v1_data(
-            tuple(selected_configs),
-            seed=cfg.seed,
-            requirements=cfg.preprocessing.requirements,
-            download=True,
-        )
-
-        scorer_type = cfg.scorer_type
-        if isinstance(scorer_type, ScorerType):
-            scorer_type = scorer_type.value
-
-        if loss_member is Losses.pearson_mixedbread_large:
-            eps = cfg.pearson_eps
-            logger.info(
-                f"Using PearsonLoss (1 - r) with eps={eps} for {scorer_type} distillation on Ettin dataset."
-            )
-            lossfn = PearsonLoss.C(eps=eps)
-        elif scorer_type == ScorerType.stMultiVectorEncoder.value:
-            teacher_scale = 0.02
-            teacher_bias = 0.70
-            logger.info(
-                f"STMultiVectorEncoder detected: scaling teacher scores with scale={teacher_scale}, bias={teacher_bias} to align with MeanMaxSim range."
-            )
-            lossfn = PointwiseMSELoss.C(
-                teacher_scale=teacher_scale, teacher_bias=teacher_bias
-            )
-        else:
-            lossfn = PointwiseMSELoss.C()
-
-        return PointwiseDistillationTrainer.C(
-            sampler=PointwiseDistillationSampler.C(dataset=shuffled_dataset_config),
-            lossfn=lossfn,
-            batch_size=cfg.learner.optimization.batch_size,
-        )
-
-    elif loss_member is Losses.infoNCE_LateOn:
-        from datamaestro_ir.config.ai.lighton.embeddings_fine_tuning import CONFIGS
-
-        excluded = set(cfg.subset_exclude)
-        selected_configs = [name for name in CONFIGS if name not in excluded]
-
-        if not selected_configs:
-            raise ValueError(
-                "All LightOn fine-tuning subsets are excluded. Nothing to train on!"
-            )
-
-        if not (1 <= cfg.negatives_per_query <= 10):
-            raise ValueError(
-                f"negatives_per_query must be between 1 and 10 for ai.lighton.embeddings_fine_tuning "
-                f"(which has 10 mined negatives per query), got {cfg.negatives_per_query}"
-            )
-        if cfg.infonce_temperature <= 0:
-            raise ValueError(
-                f"infonce_temperature must be > 0, got {cfg.infonce_temperature}"
-            )
-
-        if cfg.sampled_inbatch_negs is not None and cfg.sampled_inbatch_negs < 0:
-            raise ValueError(
-                f"sampled_inbatch_negs must be >= 0 or None, got {cfg.sampled_inbatch_negs}"
-            )
-
-        in_batch_negatives = cfg.in_batch_negatives
-        if cfg.sampled_inbatch_negs is not None and in_batch_negatives:
-            logger.warning(
-                f"[infoNCE_LateOn] in_batch_negatives is True but sampled_inbatch_negs is set to {cfg.sampled_inbatch_negs}. "
-                "Overriding in_batch_negatives to False (using listwise trainer instead of Cartesian product)."
-            )
-            in_batch_negatives = False
-            cfg.in_batch_negatives = False
-
-        effective_sampled_negs = (
-            cfg.sampled_inbatch_negs if cfg.sampled_inbatch_negs is not None else 0
-        )
-        passages_per_query = 1 + cfg.negatives_per_query + effective_sampled_negs
-        batch_size = cfg.learner.optimization.batch_size
-
-        if cfg.normalize_docs_per_batch:
-            if effective_sampled_negs > 0:
-                batch_size = max(1, batch_size // passages_per_query)
-                docs_per_batch = batch_size * passages_per_query
-                pairs_per_batch = docs_per_batch
-                logger.info(
-                    f"[infoNCE_LateOn] Normalized batch size to {batch_size} queries (listwise with {effective_sampled_negs} sampled in-batch negs) "
-                    f"to get {pairs_per_batch} pairs scored per batch ({passages_per_query} docs/query: "
-                    f"1 pos + {cfg.negatives_per_query} hard + {effective_sampled_negs} in-batch)"
-                )
-            elif in_batch_negatives:
-                # With in-batch negatives, each query is scored against all B * (1 + cfg.negatives_per_query) docs:
-                # Total pairs = B^2 * (1 + cfg.negatives_per_query).
-                # To normalize pairs to batch_size budget: B = isqrt(batch_size // (1 + cfg.negatives_per_query))
-                cartesian_passages = 1 + cfg.negatives_per_query
-                queries_squared = max(1, batch_size // cartesian_passages)
-                batch_size = max(1, math.isqrt(queries_squared))
-                docs_per_batch = batch_size * cartesian_passages
-                pairs_per_batch = batch_size * docs_per_batch
-                logger.info(
-                    f"[infoNCE_LateOn] Normalized batch size to {batch_size} queries with Cartesian in-batch negatives "
-                    f"to get {pairs_per_batch} pairs scored per batch ({docs_per_batch} unique docs: "
-                    f"{batch_size} positives + {batch_size * cfg.negatives_per_query} hard negatives, "
-                    f"Cartesian matrix shape: ({batch_size}, {docs_per_batch}))"
-                )
-            else:
-                batch_size = max(1, batch_size // passages_per_query)
-                docs_per_batch = batch_size * passages_per_query
-                pairs_per_batch = docs_per_batch
-                logger.info(
-                    f"[infoNCE_LateOn] Normalized batch size to {batch_size} queries (no in-batch negatives) "
-                    f"to get {pairs_per_batch} pairs/docs per batch"
-                )
-        else:
-            cartesian_passages = 1 + cfg.negatives_per_query
-            docs_per_batch = (
-                batch_size * cartesian_passages
-                if in_batch_negatives
-                else batch_size * passages_per_query
-            )
-            pairs_per_batch = (
-                batch_size * docs_per_batch if in_batch_negatives else docs_per_batch
-            )
-            logger.warning(
-                f"[infoNCE_LateOn] Not normalizing per batch: {batch_size} queries -> {pairs_per_batch} pairs scored"
-            )
-
-        shuffled_dataset_config = build_lateon_fine_tuning_data(
-            tuple(selected_configs),
-            seed=cfg.seed,
-            requirements=cfg.preprocessing.requirements,
-            download=True,
-        )
-
-        sampler = LateOnFineTuningSampler.C(
-            dataset=shuffled_dataset_config,
-            negatives_per_query=cfg.negatives_per_query,
-            seed=cfg.seed,
-        )
-
-        scorer_type = cfg.scorer_type
-        if isinstance(scorer_type, ScorerType):
-            scorer_type = scorer_type.value
-
-        if effective_sampled_negs > 0:
-            logger.info(
-                f"Using infoNCE_LateOn with listwise trainer + sampled in-batch negatives: "
-                f"batch_size={batch_size}, negatives_per_query={cfg.negatives_per_query}, "
-                f"sampled_inbatch_negs={effective_sampled_negs}, "
-                f"passages_per_query={passages_per_query}, "
-                f"temperature={cfg.infonce_temperature}"
-            )
-            return DistillationListwiseTrainer.C(
-                sampler=sampler,
-                lossfn=ListwiseSoftmaxCrossEntropy.C(
-                    temperature=cfg.infonce_temperature
-                ),
-                batch_size=batch_size,
-                sampled_inbatch_negs=effective_sampled_negs,
-                hooks=[],
-            )
-        elif in_batch_negatives:
-            if scorer_type in (
-                ScorerType.stCrossEncoder.value,
-                ScorerType.hfCrossScorer.value,
-            ):
-                logger.warning(
-                    f"[infoNCE_LateOn] scorer_type='{scorer_type}' with in_batch_negatives=True (Cartesian) "
-                    f"will score a ({batch_size}, {batch_size * (1 + cfg.negatives_per_query)}) Cartesian product matrix "
-                    "of query-document pairs. Consider setting sampled_inbatch_negs > 0 or in_batch_negatives=False for Cross-Encoders."
-                )
-            logger.info(
-                f"Using infoNCE_LateOn with Cartesian in-batch + hard negatives: batch_size={batch_size}, "
-                f"negatives_per_query={cfg.negatives_per_query}, "
-                f"matrix_shape=({batch_size}, {batch_size * (1 + cfg.negatives_per_query)}), "
-                f"temperature={cfg.infonce_temperature}"
-            )
-            return BatchwiseTrainer.C(
-                sampler=sampler,
-                lossfn=SoftmaxCrossEntropy.C(temperature=cfg.infonce_temperature),
-                batch_size=batch_size,
-                hooks=[],
-            )
-        else:
-            logger.info(
-                f"Using infoNCE_LateOn without in-batch negatives (pure listwise): batch_size={batch_size}, "
-                f"negatives_per_query={cfg.negatives_per_query}, "
-                f"passages_per_query={passages_per_query}, "
-                f"temperature={cfg.infonce_temperature}"
-            )
-            return DistillationListwiseTrainer.C(
-                sampler=sampler,
-                lossfn=ListwiseSoftmaxCrossEntropy.C(
-                    temperature=cfg.infonce_temperature
-                ),
-                batch_size=batch_size,
-            )
-
-    else:
-        raise NotImplementedError(
-            f"Loss function {cfg.learner.loss} is not implemented yet."
-        )
+    recipe = resolve_recipe(cfg)
+    recipe.validate()
+    return recipe.build_trainer(cfg)
 
 
 @lru_cache(maxsize=None)
@@ -803,10 +464,18 @@ def export_model(
                 or (best_cfg.retrieval.k if best_cfg else "N/A")
             )
 
+            recipe_tag = best_tags.get("recipe")
+            recipe_tag_name = (
+                recipe_tag.get("name")
+                if isinstance(recipe_tag, dict)
+                else getattr(recipe_tag, "name", None)
+            )
             raw_loss = (
-                best_tags.get("loss")
+                best_tags.get("recipe.name")
+                or recipe_tag_name
+                or best_tags.get("loss")
                 or best_tags.get("learner.loss")
-                or (best_cfg.learner.loss if best_cfg else "N/A")
+                or (resolve_recipe_name(best_cfg) if best_cfg else "N/A")
             )
             loss_name = loss_names.get(str(raw_loss), str(raw_loss))
 
