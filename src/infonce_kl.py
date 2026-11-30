@@ -29,6 +29,7 @@ from xpm_torch.losses import Loss, ModuleOutputType
 from xpm_torch.trainers import LossTrainer, TrainerContext
 from xpmir.letor.distillation.listwise import DistillationListwiseLoss
 from xpmir.letor.records import ProductItems
+from xpmir.letor.trainers.batchwise import batchwise_collate
 from xpmir.letor.trainers.utils import wrap_collate_with_tokenizer
 from xpmir.rankers import AbstractModuleScorer
 from xpmir.text import TokenizedTexts
@@ -166,61 +167,26 @@ def distillation_batchwise_collate(
 ) -> DistillationBatchwiseInputs:
     """Collate ListwiseDistillationSample records into a Cartesian ProductItems batch + (B, 1+K) teacher_scores.
 
+    Delegates Cartesian ProductItems construction to ``xpmir.letor.trainers.batchwise.batchwise_collate``.
     Document column layout in the resulting (B, B * (1 + K)) score matrix:
       - Columns ``0 .. B - 1``: positives ``[pos_0, pos_1, ..., pos_{B-1}]`` (query ``i``'s positive is at ``(i, i)``).
       - Columns ``B .. B + B*K - 1``: mined hard negatives grouped by query
         (query ``i``'s ``K`` hard negatives are at columns ``B + i*K .. B + (i+1)*K - 1``).
     """
-    if not records:
-        raise ValueError("distillation_batchwise_collate received an empty records list.")
-
-    first = records[0]
-    if not isinstance(first, ListwiseDistillationSample):
+    if records and not isinstance(records[0], ListwiseDistillationSample):
         raise TypeError(
             f"distillation_batchwise_collate requires ListwiseDistillationSample, "
-            f"got {type(first).__name__}."
+            f"got {type(records[0]).__name__}."
         )
-
-    batch_size = len(records)
-    docs_per_query = len(first.documents)
-    if docs_per_query < 2:
-        raise ValueError(
-            f"ListwiseDistillationSample must contain at least 2 documents "
-            f"(1 positive + >=1 negative), got {docs_per_query}."
-        )
-
-    num_negatives = docs_per_query - 1
-    batch = ProductItems()
-    positives = []
-    negatives = []
-    teacher_scores = torch.empty(batch_size, docs_per_query, dtype=torch.float32)
-
-    for ix, record in enumerate(records):
-        if len(record.documents) != docs_per_query:
-            raise ValueError(
-                f"Inconsistent document count in distillation_batchwise_collate: "
-                f"expected {docs_per_query}, got {len(record.documents)}."
-            )
-        batch.add_topics(record.query)
-        positives.append(record.documents[0].document)
-        for neg_doc in record.documents[1:]:
-            negatives.append(neg_doc.document)
-        teacher_scores[ix] = torch.tensor(
-            [doc.score for doc in record.documents], dtype=torch.float32
-        )
-
-    relevances = torch.cat(
-        (
-            torch.eye(batch_size),
-            torch.zeros(batch_size, batch_size * num_negatives),
-        ),
-        dim=1,
+    base = batchwise_collate(records)
+    teacher_scores = torch.tensor(
+        [[doc.score for doc in record.documents] for record in records],
+        dtype=torch.float32,
     )
-    batch.add_documents(*positives)
-    batch.add_documents(*negatives)
-    batch.set_relevances(relevances)
     return DistillationBatchwiseInputs(
-        records=batch, tokenized_records=None, teacher_scores=teacher_scores
+        records=base["records"],
+        tokenized_records=base["tokenized_records"],
+        teacher_scores=teacher_scores,
     )
 
 
