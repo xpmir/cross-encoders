@@ -154,6 +154,8 @@ INDEX_HTML = """<!doctype html>
         <input id="input-b" class="cmp-input" list="config-options" placeholder="Run B (click row or search...)">
       </div>
       <button id="btn-clear" class="cmp-btn" title="Clear comparison">Clear</button>
+      <button id="btn-save-view" class="cmp-btn" title="Save current Perspective view to views/">Save View</button>
+      <select id="view-select" class="cmp-btn" title="Load a saved Perspective view"><option value="">Load view…</option></select>
       <span id="cmp-status" class="cmp-status"></span>
       <span class="cmp-hint">Tip: Shift+Click any two rows or scatter dots to diff</span>
       <datalist id="config-options"></datalist>
@@ -243,7 +245,8 @@ function formatSlotLabel(slot) {
   if (!slot) return "";
   const exp = slot.experiment_id || "";
   const ck = shortKey(slot.config_key);
-  return exp ? `${exp} (${ck})` : ck;
+  const base = exp ? `${exp} (${ck})` : ck;
+  return slot.row_id != null ? `#${slot.row_id} · ${base}` : base;
 }
 
 function fmtNum(v) {
@@ -354,7 +357,7 @@ function assignSlot(slotName, item) {
   if (cmp.slotA && cmp.slotB) fetchDiff();
 }
 
-function handlePerspectiveRowClick(row) {
+async function handlePerspectiveRowClick(row) {
   if (!row || typeof row !== "object") return;
   let targetSlot = cmp.armed;
   if (!targetSlot && cmp.lastShiftKey) {
@@ -362,20 +365,56 @@ function handlePerspectiveRowClick(row) {
   }
   if (!targetSlot) return;
 
-  const ck = row.config_key;
+  let ck = row.config_key;
+  let resolved = row;
   if (!ck) {
-    setStatus("Clicked row has no config_key (un-pivot or include config_key column, or use the search box).");
+    const activeItem = document.querySelector(
+      '#tables .active, #tables .selected, #tables [aria-selected="true"]'
+    );
+    const tableName = activeItem ? activeItem.textContent.trim() : "results_compact";
+    try {
+      const resp = await fetch("api/resolve_row", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ table: tableName, row }),
+      });
+      const data = await resp.json();
+      if (resp.ok) {
+        resolved = data;
+        ck = resolved.config_key;
+      } else {
+        setStatus(`Could not resolve dot (${tableName}): ${data.detail || resp.status}`);
+        return;
+      }
+    } catch (err) {
+      console.warn("Failed to resolve clicked row", err);
+    }
+  }
+  if (!ck) {
+    setStatus("Could not resolve clicked dot/row (un-pivot or include row_id/config_key, or use the search box).");
     return;
   }
 
   const item = {
+    row_id: resolved.row_id ?? row.row_id ?? null,
     config_key: String(ck),
-    eval_key: row.eval_key ? String(row.eval_key) : null,
-    experiment_id: row.experiment_id ? String(row.experiment_id) : "",
+    eval_key: resolved.eval_key ? String(resolved.eval_key) : null,
+    experiment_id: resolved.experiment_id ? String(resolved.experiment_id) : "",
     ndcg: row["nDCG@10"] ?? row["BEIR13_Decontaminated__nDCG@10"] ?? null,
     sparsity: row["sparsity"] ?? row["BEIR13_Decontaminated__sparsity"] ?? null,
-    dataset: row.dataset ? String(row.dataset) : null,
+    dataset: resolved.dataset ? String(resolved.dataset) : null,
   };
+
+  // Guard against double-fired perspective-click events overwriting B with A
+  if (
+    !cmp.armed &&
+    targetSlot === "b" &&
+    cmp.slotA &&
+    item.row_id != null &&
+    cmp.slotA.row_id === item.row_id
+  ) {
+    return;
+  }
 
   assignSlot(targetSlot, item);
   if (cmp.armed === "a" && !cmp.slotB) {
@@ -475,6 +514,120 @@ async function loadConfigs() {
   }
 }
 
+const elBtnSaveView = document.getElementById("btn-save-view");
+const elViewSelect = document.getElementById("view-select");
+
+async function loadSavedViews() {
+  if (!elViewSelect) return;
+  try {
+    const resp = await fetch("api/views");
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const views = data.views || [];
+    const prev = elViewSelect.value;
+    elViewSelect.replaceChildren(new Option("Load view…", ""));
+    for (const v of views) {
+      elViewSelect.appendChild(new Option(v, v));
+    }
+    if (views.includes(prev)) elViewSelect.value = prev;
+  } catch (e) {
+    console.warn("Could not load saved views", e);
+  }
+}
+
+if (elViewSelect) {
+  elViewSelect.onchange = async () => {
+    const name = elViewSelect.value;
+    if (!name) return;
+    const viewer = document.querySelector("#viewer perspective-viewer");
+    if (!viewer || typeof viewer.restore !== "function") {
+      setStatus("Select a table first before loading a view.");
+      return;
+    }
+    try {
+      const resp = await fetch(`api/views/${encodeURIComponent(name)}`);
+      const config = await resp.json();
+      if (!resp.ok) {
+        setStatus(config.detail || "Failed to load view");
+        return;
+      }
+      await viewer.restore(config);
+      setStatus(`Loaded view: ${name}`);
+    } catch (err) {
+      setStatus(`Load view error: ${err}`);
+    }
+  };
+}
+
+if (elBtnSaveView) {
+  elBtnSaveView.onclick = async () => {
+    const viewer = document.querySelector("#viewer perspective-viewer");
+    if (!viewer || typeof viewer.save !== "function") {
+      setStatus("No active Perspective viewer to save.");
+      return;
+    }
+    const activeItem = document.querySelector("#tables .active");
+    const defaultName = activeItem ? activeItem.textContent.trim() : "results_compact";
+    const name = window.prompt("Save view as (filename in views/):", defaultName);
+    if (!name) return;
+    try {
+      const config = await viewer.save();
+      const resp = await fetch("api/save_view", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, config }),
+      });
+      const payload = await resp.json();
+      if (!resp.ok) {
+        setStatus(payload.detail || "Save view failed");
+        return;
+      }
+      setStatus(`Saved view: ${payload.path}`);
+      await loadSavedViews();
+    } catch (err) {
+      setStatus(`Save view error: ${err}`);
+    }
+  };
+}
+
+function setupTableFolding() {
+  const tablesEl = document.getElementById("tables");
+  if (!tablesEl) return;
+  let folding = false;
+  const foldXp = () => {
+    if (folding) return;
+    const xpItems = Array.from(tablesEl.children).filter(
+      (el) => !el.classList.contains("xp-folder") && el.textContent.trim().startsWith("xp/")
+    );
+    if (xpItems.length === 0) return;
+    folding = true;
+    try {
+      let folder = tablesEl.querySelector("details.xp-folder");
+      const wasOpen = folder ? folder.open : false;
+      if (!folder) {
+        folder = document.createElement("details");
+        folder.className = "xp-folder";
+        folder.open = wasOpen;
+        const summary = document.createElement("summary");
+        summary.style.cssText = "cursor:pointer;padding:6px 8px;font-weight:600;color:var(--muted);user-select:none;";
+        folder.appendChild(summary);
+        tablesEl.appendChild(folder);
+      }
+      for (const item of xpItems) {
+        folder.appendChild(item);
+      }
+      const count = folder.querySelectorAll(":scope > :not(summary)").length;
+      folder.querySelector("summary").textContent = `xp/ (${count})`;
+    } finally {
+      folding = false;
+    }
+  };
+  foldXp();
+  new MutationObserver(foldXp).observe(tablesEl, { childList: true });
+}
+
+loadSavedViews();
+setupTableFolding();
 attachViewerListeners();
 loadConfigs();
 """
@@ -606,6 +759,129 @@ def create_results_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         return JSONResponse(result)
+
+    @app.post("/api/resolve_row")
+    async def api_resolve_row(payload: dict):
+        import json
+        import numpy as np
+        import pandas as pd
+
+        table_name = str(payload.get("table", "")).strip()
+        row = payload.get("row") or {}
+        if not table_name or not isinstance(row, dict):
+            raise HTTPException(status_code=400, detail="Missing 'table' or 'row'")
+
+        pq_path = None
+        entries_dir = tables_root / "entries"
+        if entries_dir.is_dir():
+            best_len = -1
+            for entry_file in entries_dir.glob("*.json"):
+                entry = json.loads(entry_file.read_text(encoding="utf-8"))
+                ename = str(entry.get("name", ""))
+                if ename and (table_name == ename or table_name.startswith(ename)):
+                    if len(ename) > best_len:
+                        best_len = len(ename)
+                        pq_path = Path(entry["path"])
+        if pq_path is None or not pq_path.is_file():
+            raise HTTPException(
+                status_code=404, detail=f"Table {table_name!r} not found"
+            )
+
+        df = pd.read_parquet(pq_path)
+        if "row_id" in row and row["row_id"] is not None and "row_id" in df.columns:
+            match = df[df["row_id"] == int(row["row_id"])]
+        else:
+            mask = pd.Series(True, index=df.index)
+            matched_cols = 0
+            for col, val in row.items():
+                if val is None:
+                    continue
+                target_col = col
+                if target_col not in df.columns and "|" in target_col:
+                    _, base_col = target_col.rsplit("|", 1)
+                    if base_col in df.columns:
+                        target_col = base_col
+                if target_col not in df.columns:
+                    continue
+                matched_cols += 1
+                if isinstance(val, (int, float)) and pd.api.types.is_numeric_dtype(
+                    df[target_col]
+                ):
+                    mask &= np.isclose(
+                        df[target_col].astype(float),
+                        float(val),
+                        rtol=1e-5,
+                        atol=1e-6,
+                        equal_nan=False,
+                    )
+                else:
+                    mask &= df[target_col].astype(str) == str(val)
+            if matched_cols == 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Clicked dot has no matchable columns (got {list(row.keys())})",
+                )
+            match = df[mask]
+
+        if match.empty:
+            raise HTTPException(status_code=404, detail="No matching row found")
+        rec = match.iloc[0]
+        return JSONResponse(
+            {
+                "row_id": int(rec["row_id"])
+                if "row_id" in rec and pd.notna(rec["row_id"])
+                else None,
+                "config_key": str(rec["config_key"])
+                if "config_key" in rec and pd.notna(rec["config_key"])
+                else None,
+                "eval_key": str(rec["eval_key"])
+                if "eval_key" in rec and pd.notna(rec["eval_key"])
+                else None,
+                "experiment_id": str(rec["experiment_id"])
+                if "experiment_id" in rec and pd.notna(rec["experiment_id"])
+                else "",
+                "dataset": str(rec["dataset"])
+                if "dataset" in rec and pd.notna(rec["dataset"])
+                else None,
+            }
+        )
+
+    @app.get("/api/views")
+    async def api_list_views():
+        views_dir = tables_root / "views"
+        if not views_dir.is_dir():
+            return JSONResponse({"views": []})
+        names = sorted(p.stem for p in views_dir.glob("*.json"))
+        return JSONResponse({"views": names})
+
+    @app.get("/api/views/{name}")
+    async def api_get_view(name: str):
+        import json
+        import re
+
+        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("._")
+        view_path = tables_root / "views" / f"{safe_name}.json"
+        if not view_path.is_file():
+            raise HTTPException(status_code=404, detail=f"View {name!r} not found")
+        return JSONResponse(json.loads(view_path.read_text(encoding="utf-8")))
+
+    @app.post("/api/save_view")
+    async def api_save_view(payload: dict):
+        import json
+        import re
+
+        raw_name = str(payload.get("name", "")).strip()
+        config = payload.get("config")
+        if not raw_name or config is None:
+            raise HTTPException(status_code=400, detail="Missing 'name' or 'config'")
+        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_name).strip("._")
+        if not safe_name:
+            raise HTTPException(status_code=400, detail="Invalid view name")
+        views_dir = tables_root / "views"
+        views_dir.mkdir(parents=True, exist_ok=True)
+        out_path = views_dir / f"{safe_name}.json"
+        out_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+        return JSONResponse({"ok": True, "path": str(out_path)})
 
     return app, tables_app
 

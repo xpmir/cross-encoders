@@ -818,6 +818,19 @@ def test_register_perspective_tables_and_per_xp_views(tmp_path: Path):
     assert "lr" in compact_mean.columns
     assert "n_contextualization_layers" not in compact_mean.columns
     assert "nDCG@10" in compact_mean.columns
+
+    # row_id is present as column 0 with contiguous 0..N-1 values, and experimental params precede metrics
+    for fname in (
+        "results_compact.parquet",
+        "results_wide_compact.parquet",
+        PARQUET_MEAN,
+        "results_wide.parquet",
+        "results_raw.parquet",
+    ):
+        tbl = pd.read_parquet(tables_root / "data" / fname)
+        assert tbl.columns[0] == "row_id"
+        assert list(tbl["row_id"]) == list(range(len(tbl)))
+    assert list(compact_mean.columns).index("nDCG@10") < list(compact_mean.columns).index("lr")
     assert "config_key" in compact_mean.columns
 
     # Verify per-experiment slice only contains that experiment's rows
