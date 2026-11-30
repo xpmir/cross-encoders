@@ -1994,6 +1994,33 @@ def register_perspective_tables(
         if df.empty:
             logger.warning("Table %s is empty; skipping registration", table_name)
             continue
+        df = df.reset_index(drop=True)
+        if "row_id" not in df.columns:
+            df.insert(0, "row_id", range(len(df)))
+        id_cols = [
+            c
+            for c in ("row_id", "experiment_id", "experiments_list")
+            if c in df.columns
+        ]
+        metric_cols = [
+            c
+            for c in df.columns
+            if c not in id_cols
+            and (
+                c in WIDE_PIVOT_METRICS
+                or any(
+                    c == f"{m}_std" or c.endswith(f"__{m}") for m in WIDE_PIVOT_METRICS
+                )
+            )
+        ]
+        param_cols = [
+            c
+            for c in CURATED_PARAM_COLUMNS
+            if c in df.columns and c not in id_cols and c not in metric_cols
+        ]
+        lead = set(id_cols) | set(metric_cols) | set(param_cols)
+        other_cols = [c for c in df.columns if c not in lead]
+        df = df[[*id_cols, *metric_cols, *param_cols, *other_cols]]
         out_pq = data_dir / fname
         _write_parquet_atomic(df, out_pq)
         write_entry(
