@@ -1997,6 +1997,11 @@ def register_perspective_tables(
         df = df.reset_index(drop=True)
         if "row_id" not in df.columns:
             df.insert(0, "row_id", range(len(df)))
+        if "learner_id" not in df.columns and "config_key" in df.columns:
+            ck_str = df["config_key"].astype(str)
+            df["learner_id"] = df["config_key"].where(
+                ~ck_str.str.startswith("first_stage::"), None
+            )
         id_cols = [
             c
             for c in ("row_id", "experiment_id", "experiments_list")

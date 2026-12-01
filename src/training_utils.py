@@ -4,7 +4,6 @@ import logging
 import os
 import shutil
 import json
-import math
 from typing import Callable, Optional, Any, Dict, Tuple, List
 from pathlib import Path
 import numpy as np
@@ -28,45 +27,17 @@ from xpm_torch.huggingface import TorchHFHub
 from xpm_torch.trainers import LossTrainer
 from xpm_torch.learner import LearnerOutput
 
-from xpmir.letor.trainers.batchwise import BatchwiseTrainer
-from xpmir.letor.trainers.pairwise import PairwiseTrainer
 from xpmir.evaluation import EvaluationsCollection
-from xpm_torch.losses.batchwise import SoftmaxCrossEntropy
-from xpm_torch.losses.pairwise import HingeLoss, PointwiseCrossEntropyLoss
 
-from xpmir.datasets.samplers import (
-    msmarco_colbertv2_annotated,
-    msmarco_rankdistillm_colbert_top50,
-    msmarco_hofstaetter_ensemble_hard_negatives,
-    msmarco_v1_docpairs_efficient_sampler,
-)
-from xpmir.letor.samplers import PairwiseInBatchNegativesSampler
-from xpmir.letor.distillation.listwise import (
-    ADR_MSE,
-    DistillRankNetLoss,
-    DistillationListwiseTrainer,
-    ListwiseSoftmaxCrossEntropy,
-    ListwiseHingeLoss,
-    ListwiseBCE,
-)
-from xpmir.letor.distillation.pairwise import (
-    DistillationPairwiseTrainer,
-    MSEDifferenceLoss,
-)
 from pointwise_distillation import (
     DistillationPointwiseLoss,
-    PointwiseDistillationSampler,
-    PointwiseDistillationTrainer,
-    PointwiseMSELoss,
     FlattenAndShuffleDataset,
 )
 
 from samplers import (
-    LateOnFineTuningSampler,
-    msmarco_rankdistillm_sampled_colbert50,
     prepare_collection,
 )
-from configuration import Losses, CE_FineTuning, ScorerType
+from configuration import CE_FineTuning
 from recipes import resolve_recipe, resolve_recipe_name
 from format import (
     aggregations,
@@ -763,6 +734,19 @@ def process_experiment_results(
     # Flatten MultiIndex columns and remove duplicates
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = [col[1] if col[1] else col[0] for col in df.columns]
+
+    # Attach Experimaestro learner_id when a matching Learner task exists
+    if learners and "learner_id" not in df.columns:
+        tag_keys = [k for k in all_tags if k in df.columns]
+        learner_by_tags = {}
+        for learner in learners:
+            l_tags = learner.__xpm__.tags()
+            key = tuple(l_tags.get(k) for k in tag_keys)
+            learner_by_tags[key] = str(learner.__xpm__.identifier.all)
+        df["learner_id"] = [
+            learner_by_tags.get(tuple(row[k] for k in tag_keys))
+            for _, row in df.iterrows()
+        ]
     df = df.loc[:, ~df.columns.duplicated()]
 
     # Drop useless columns
@@ -969,6 +953,29 @@ def process_experiment_results(
         f.write(latex_table)
 
     logging.info(f"Saved aggregated results to {helper.xp.resultspath / 'results.csv'}")
+
+    # Register per-experiment Perspective table viewer service
+    try:
+        from xpm_mlboard.tables import TableViewerService, write_entry
+
+        tables_dir = helper.xp.workdir / "tables"
+        data_dir = tables_dir / "data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        parquet_path = data_dir / "results.parquet"
+        df_grouped.reset_index(drop=True).to_parquet(parquet_path, index=False)
+        write_entry(
+            tables_dir,
+            {
+                "name": "results",
+                "path": str(parquet_path.resolve()),
+                "format": "parquet",
+                "run": None,
+                "tags": {},
+            },
+        )
+        helper.xp.add_service(TableViewerService(path=tables_dir))
+    except Exception as exc:
+        logging.warning("Could not register TableViewerService: %s", exc)
     logging.info("Experiment completed successfully.")
 
 
