@@ -69,7 +69,7 @@ from MICE.sae.config import SaeConfig
 from MICE.sae.data import precache_dataset
 from MICE.sae.tasks import PrepareSAETokens
 from MICE.experiments.sae_training import train_mice_sae
-from xp_utils import setup_logging, simplify_grid_tags, build_tagspath
+from xp_utils import setup_logging, simplify_grid_tags, build_tagspath, add_tensorboard_run
 
 setup_logging(level=logging.INFO)
 
@@ -421,7 +421,7 @@ def build_mice_v2(
 
 def get_name_from_tags(model_tags: dict, cfg: MiceV2_FineTuning) -> str:
     """Creates the HF id from tags using formatting conventions."""
-    base = model_tags.get("base", "")
+    base = model_tags.get("base", cfg.base)
     base = backbone_names_lower.get(base, base).replace("/", "-")
 
     n_ctx_layers = model_tags.get(
@@ -912,31 +912,7 @@ def TrainEvaluateMiceV2(
             )
             # this links the tensorboard run dir to in the xp/results/run folder, so that we can access it easily.
             if helper.xp.run_mode == RunMode.NORMAL:
-                try:
-                    helper.tensorboard_service.add(learner, learner.logpath)
-                except OSError as exc:
-                    import errno as _errno
-                    from experimaestro import tagspath as _tagspath
-
-                    if exc.errno != _errno.ENAMETOOLONG:
-                        raise
-                    raw_tag = _tagspath(learner) or "run"
-                    job_hex = learner.__xpm__.identifier.all.hex()[:12]
-                    short_name = f"{raw_tag[:200]}_{job_hex}"
-                    tb_dir = helper.tensorboard_service.path
-                    tb_dir.mkdir(parents=True, exist_ok=True)
-                    fallback_link = tb_dir / short_name
-                    if not learner.logpath.exists():
-                        learner.logpath.mkdir(parents=True, exist_ok=True)
-                    if not fallback_link.is_symlink():
-                        fallback_link.symlink_to(learner.logpath)
-                    logging.warning(
-                        "[MICE V2] TensorBoard tag path exceeded NAME_MAX (%d bytes); "
-                        "created shortened symlink %s -> %s",
-                        len(raw_tag),
-                        fallback_link.name,
-                        learner.logpath,
-                    )
+                add_tensorboard_run(helper, learner, learner.logpath)
 
             if cfg.phase2_training:
                 # Phase 2: (Optional) Hard Pruning Fine-Tuning
@@ -1010,7 +986,7 @@ def TrainEvaluateMiceV2(
                     init_tasks=[p2_init_task],
                 )
                 if helper.xp.run_mode == RunMode.NORMAL:
-                    helper.tensorboard_service.add(learner_p2, learner_p2.logpath)
+                    add_tensorboard_run(helper, learner_p2, learner_p2.logpath)
 
                 phases_to_evaluate.append(
                     (2, model_phase2, outputs_p2, tracked_validations_p2)
@@ -1262,9 +1238,6 @@ def TrainEvaluateMiceV2(
                         )
 
     for config, cfg_tags in zip(all_configs, all_tags):
-        # Update cfg_tags with base if not present
-        if "base" not in cfg_tags:
-            cfg_tags["base"] = config.base
         for k, v in cfg_tags.items():
             cfg_tags[k] = str(v)  # ensure cfg_tags has all keys from config
         # just run the config
