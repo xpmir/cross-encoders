@@ -2002,6 +2002,9 @@ def register_perspective_tables(
             df["learner_id"] = df["config_key"].where(
                 ~ck_str.str.startswith("first_stage::"), None
             )
+        for ts_col in ("first_seen_at", "ended_at"):
+            if ts_col in df.columns:
+                df[ts_col] = pd.to_datetime(df[ts_col], errors="coerce")
         id_cols = [
             c
             for c in ("row_id", "experiment_id", "experiments_list")
@@ -2342,26 +2345,31 @@ def diff_run_pair(
     full_b, cfg_b = _lookup(config_key_b)
 
     eval_diffs: list[dict[str, Any]] = []
+    eval_same: list[dict[str, Any]] = []
     if eval_key_a is not None or eval_key_b is not None:
         ea = _parse_eval_key(eval_key_a)
         eb = _parse_eval_key(eval_key_b)
         for k in sorted(set(ea) | set(eb)):
             va, vb = ea.get(k), eb.get(k)
+            entry = {"param": k, "a": va, "b": vb, "group": "eval"}
             if str(va) != str(vb):
-                eval_diffs.append({"param": k, "a": va, "b": vb, "group": "eval"})
+                eval_diffs.append(entry)
+            elif va is not None:
+                eval_same.append(entry)
 
     curated_diffs: list[dict[str, Any]] = []
+    curated_same: list[dict[str, Any]] = []
     extra_diffs: list[dict[str, Any]] = []
+    extra_same: list[dict[str, Any]] = []
     for k in sorted(set(cfg_a) | set(cfg_b)):
         va, vb = cfg_a.get(k), cfg_b.get(k)
+        entry = {"param": k, "a": va, "b": vb}
+        is_extra = k.startswith("extra.")
+        entry["group"] = "extra" if is_extra else "curated"
         if str(va) != str(vb):
-            entry = {"param": k, "a": va, "b": vb}
-            if k.startswith("extra."):
-                entry["group"] = "extra"
-                extra_diffs.append(entry)
-            else:
-                entry["group"] = "curated"
-                curated_diffs.append(entry)
+            (extra_diffs if is_extra else curated_diffs).append(entry)
+        elif va is not None:
+            (extra_same if is_extra else curated_same).append(entry)
 
     return {
         "config_key_a": full_a,
@@ -2371,6 +2379,9 @@ def diff_run_pair(
         "eval_diffs": eval_diffs,
         "curated_diffs": curated_diffs,
         "extra_diffs": extra_diffs,
+        "eval_same": eval_same,
+        "curated_same": curated_same,
+        "extra_same": extra_same,
     }
 
 

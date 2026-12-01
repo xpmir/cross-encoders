@@ -128,7 +128,9 @@ INDEX_HTML = """<!doctype html>
     }
     table.diff-table th { font-family: inherit; font-weight: 600; color: var(--muted); position: sticky; top: 0; background: var(--drawer-bg); }
     table.diff-table td.param-col { font-weight: 600; width: 28%; }
-    table.diff-table td.val-col { width: 36%; background: var(--diff-hl); word-break: break-word; }
+    table.diff-table td.val-col { width: 36%; word-break: break-word; color: var(--muted); }
+    table.diff-table tr.is-diff td.param-col { border-left: 3px solid #f97316; padding-left: 6px; }
+    table.diff-table tr.is-diff td.val-col { background: rgba(249, 115, 22, 0.18); color: var(--fg); font-weight: 500; }
     .tag-group {
       display: inline-block; font-size: 10px; font-family: inherit; font-weight: 600;
       padding: 1px 5px; border-radius: 4px; margin-right: 6px;
@@ -296,8 +298,11 @@ function escapeHtml(s) {
 
 function renderDiff() {
   if (!cmp.lastDiff || !cmp.slotA || !cmp.slotB) return;
+  cmp.lastInspect = null;
   const d = cmp.lastDiff;
   elPillA.textContent = `A: ${formatSlotLabel(cmp.slotA)}`;
+  elPillB.style.display = "";
+  elPillB.previousElementSibling.style.display = "";
   elPillB.textContent = `B: ${formatSlotLabel(cmp.slotB)}`;
 
   const metricParts = [];
@@ -314,20 +319,29 @@ function renderDiff() {
   const summaryCount = `${d.curated_diffs.length} param diff(s), ${d.eval_diffs.length} eval diff(s), ${d.extra_diffs.length} extra`;
   elMetrics.textContent = metricParts.length ? `${metricParts.join(" · ")} | ${summaryCount}` : summaryCount;
 
-  const rows = [
-    ...d.eval_diffs,
+  const diffRows = [
     ...d.curated_diffs,
+    ...d.eval_diffs,
     ...(elChkExtra.checked ? d.extra_diffs : []),
   ];
+  const sameRows = [
+    ...(d.curated_same || []),
+    ...(d.eval_same || []),
+    ...(elChkExtra.checked ? (d.extra_same || []) : []),
+  ];
+  const allRows = [
+    ...diffRows.map((r) => ({ ...r, isDiff: true })),
+    ...sameRows.map((r) => ({ ...r, isDiff: false })),
+  ];
 
-  if (rows.length === 0) {
+  if (allRows.length === 0) {
     const extraHint = !elChkExtra.checked && d.extra_diffs.length > 0
       ? ` (${d.extra_diffs.length} extra.* diff(s) hidden — check "Show extra.* fields")`
       : "";
     elDiffBody.innerHTML = `<div class="empty" style="padding:12px 4px">No parameter differences${extraHint}.</div>`;
   } else {
-    const trs = rows.map((r) => `
-      <tr>
+    const trs = allRows.map((r) => `
+      <tr class="${r.isDiff ? "is-diff" : ""}">
         <td class="param-col"><span class="tag-group">${escapeHtml(r.group)}</span>${escapeHtml(r.param)}</td>
         <td class="val-col">${escapeHtml(r.a)}</td>
         <td class="val-col">${escapeHtml(r.b)}</td>
@@ -350,6 +364,68 @@ function renderDiff() {
   elDrawer.classList.add("open");
 }
 
+function renderSingleInspect(data) {
+  if (!data) return;
+  cmp.lastInspect = data;
+  const item = {
+    row_id: data.row_id ?? null,
+    config_key: data.config_key ? String(data.config_key) : "",
+    eval_key: data.eval_key ? String(data.eval_key) : null,
+    experiment_id: data.experiment_id ? String(data.experiment_id) : "",
+    ndcg: data.metrics?.["nDCG@10"] ?? null,
+    sparsity: data.metrics?.["sparsity"] ?? null,
+    dataset: data.dataset ? String(data.dataset) : null,
+  };
+  elPillA.textContent = formatSlotLabel(item);
+  elPillB.style.display = "none";
+  elPillB.previousElementSibling.style.display = "none";
+
+  const metricParts = [];
+  if (item.ndcg != null) metricParts.push(`nDCG@10: ${fmtNum(item.ndcg)}`);
+  if (item.sparsity != null) metricParts.push(`sparsity: ${fmtNum(item.sparsity)}`);
+  elMetrics.innerHTML = "";
+  if (metricParts.length) {
+    const span = document.createElement("span");
+    span.textContent = metricParts.join(" · ") + " ";
+    elMetrics.appendChild(span);
+  }
+  const btnA = document.createElement("button");
+  btnA.className = "cmp-btn";
+  btnA.textContent = "Set as A";
+  btnA.onclick = () => assignSlot("a", item);
+  const btnB = document.createElement("button");
+  btnB.className = "cmp-btn";
+  btnB.textContent = "Set as B";
+  btnB.style.marginLeft = "4px";
+  btnB.onclick = () => assignSlot("b", item);
+  elMetrics.appendChild(btnA);
+  elMetrics.appendChild(btnB);
+
+  const rows = [
+    ...(data.params?.curated || []),
+    ...(data.params?.eval || []),
+    ...(data.params?.metrics || []),
+    ...(elChkExtra.checked ? (data.params?.extra || []) : []),
+  ];
+  if (rows.length === 0) {
+    elDiffBody.innerHTML = `<div class="empty" style="padding:12px 4px">No parameters available for this row.</div>`;
+  } else {
+    const trs = rows.map((r) => `
+      <tr>
+        <td class="param-col"><span class="tag-group">${escapeHtml(r.group)}</span>${escapeHtml(r.param)}</td>
+        <td class="val-col" style="color:var(--fg)">${escapeHtml(r.val)}</td>
+      </tr>
+    `).join("");
+    elDiffBody.innerHTML = `
+      <table class="diff-table">
+        <thead><tr><th>Parameter</th><th>Value</th></tr></thead>
+        <tbody>${trs}</tbody>
+      </table>
+    `;
+  }
+  elDrawer.classList.add("open");
+}
+
 function assignSlot(slotName, item) {
   if (slotName === "a") cmp.slotA = item;
   else cmp.slotB = item;
@@ -363,11 +439,10 @@ async function handlePerspectiveRowClick(row) {
   if (!targetSlot && cmp.lastShiftKey) {
     targetSlot = !cmp.slotA ? "a" : !cmp.slotB ? "b" : "b";
   }
-  if (!targetSlot) return;
 
   let ck = row.config_key;
   let resolved = row;
-  if (!ck) {
+  if (!ck || !targetSlot) {
     const activeItem = document.querySelector(
       '#tables .active, #tables .selected, #tables [aria-selected="true"]'
     );
@@ -383,13 +458,22 @@ async function handlePerspectiveRowClick(row) {
         resolved = data;
         ck = resolved.config_key;
       } else {
-        setStatus(`Could not resolve dot (${tableName}): ${data.detail || resp.status}`);
+        if (targetSlot) {
+          setStatus(`Could not resolve dot (${tableName}): ${data.detail || resp.status}`);
+        }
         return;
       }
     } catch (err) {
       console.warn("Failed to resolve clicked row", err);
+      return;
     }
   }
+
+  if (!targetSlot) {
+    renderSingleInspect(resolved);
+    return;
+  }
+
   if (!ck) {
     setStatus("Could not resolve clicked dot/row (un-pivot or include row_id/config_key, or use the search box).");
     return;
@@ -463,7 +547,10 @@ elClear.onclick = () => {
   elDrawer.classList.remove("open");
 };
 elCloseDrawer.onclick = () => elDrawer.classList.remove("open");
-elChkExtra.onchange = () => renderDiff();
+elChkExtra.onchange = () => {
+  if (cmp.lastInspect) renderSingleInspect(cmp.lastInspect);
+  else renderDiff();
+};
 
 elInputA.onchange = () => {
   const item = resolveManualInput(elInputA.value);
@@ -826,6 +913,62 @@ def create_results_app(
         if match.empty:
             raise HTTPException(status_code=404, detail="No matching row found")
         rec = match.iloc[0]
+        from results_db import CURATED_PARAM_COLUMNS, WIDE_PIVOT_METRICS
+
+        def _py_val(v):
+            if v is None:
+                return None
+            if pd.api.types.is_scalar(v) and pd.isna(v):
+                return None
+            if hasattr(v, "item"):
+                return v.item()
+            if isinstance(v, (pd.Timestamp,)):
+                return v.isoformat()
+            return v
+
+        metrics_dict = {}
+        metrics_list = []
+        eval_list = []
+        curated_list = []
+        extra_list = []
+        eval_keys = {
+            "dataset",
+            "eval_key",
+            "seed",
+            "n_seeds",
+            "first_stage",
+            "checkpoint",
+            "experiment_id",
+            "learner_id",
+        }
+        for col in rec.index:
+            val = _py_val(rec[col])
+            if val is None or col in ("row_id", "config_key", "extra_params_json"):
+                continue
+            if col in WIDE_PIVOT_METRICS or any(
+                col == f"{m}_std" or col.endswith(f"__{m}") for m in WIDE_PIVOT_METRICS
+            ):
+                metrics_dict[col] = val
+                metrics_list.append({"group": "metric", "param": col, "val": val})
+            elif col in eval_keys:
+                eval_list.append({"group": "eval", "param": col, "val": val})
+            elif col in CURATED_PARAM_COLUMNS:
+                curated_list.append({"group": "curated", "param": col, "val": val})
+            elif col.startswith("extra."):
+                extra_list.append({"group": "extra", "param": col, "val": val})
+
+        if "extra_params_json" in rec and pd.notna(rec["extra_params_json"]):
+            try:
+                ep = json.loads(str(rec["extra_params_json"]))
+                if isinstance(ep, dict):
+                    for k, v in sorted(ep.items()):
+                        if v is not None:
+                            extra_list.append(
+                                {"group": "extra", "param": f"extra.{k}", "val": v}
+                            )
+            except Exception:
+                pass
+
         return JSONResponse(
             {
                 "row_id": int(rec["row_id"])
@@ -843,6 +986,13 @@ def create_results_app(
                 "dataset": str(rec["dataset"])
                 if "dataset" in rec and pd.notna(rec["dataset"])
                 else None,
+                "metrics": metrics_dict,
+                "params": {
+                    "metrics": metrics_list,
+                    "eval": eval_list,
+                    "curated": curated_list,
+                    "extra": extra_list,
+                },
             }
         )
 
