@@ -23,7 +23,11 @@ from experimaestro import Meta, Param, PathGenerator, Task, field, tqdm
 from xpm_torch.configuration import FabricConfiguration
 from xpm_torch.module import ModuleLoader
 
-from MICE.modeling.mice_v2.modernbert_hf import SparseTopKSAEDocumentBottleneck
+from MICE.modeling.mice_v2.modernbert_hf import (
+    BaseSAEDocumentBottleneck,
+    BinaryTopKSAEDocumentBottleneck,
+    SparseTopKSAEDocumentBottleneck,
+)
 from MICE.modeling.mice_v2.modernbert_xpm import SaeConfig, mice_v2_scorer
 from MICE.sae.config import SAERecipeTaskConfig
 from MICE.sae.tasks import TrainSAE
@@ -401,7 +405,14 @@ def load_mice_model_with_sae(
     features = sae_metadata.get("features", 32768)
     d_model = sae_metadata.get("d_model", 768)
     default_k = sae_metadata.get("sae_k", 32)
-    is_binary = sae_metadata.get("binary", False)
+    with safetensors.torch.safe_open(str(sae_file), framework="pt") as f:
+        keys = set(f.keys())
+
+    is_binary = bool(
+        sae_metadata.get("binary", False)
+        or "head.log_tau" in keys
+        or "log_tau" in keys
+    )
 
     if n_ctx is None:
         n_ctx = determine_default_n_ctx(mice_source)
@@ -444,7 +455,7 @@ def load_mice_model_with_sae(
             hf_id=mice_source,
             n_contextualization_layers=n_ctx,
             n_interaction_layers=n_inter,
-            sae_config=SaeConfig.C(features=features, k=default_k),
+            sae_config=SaeConfig.C(features=features, k=default_k, binary=is_binary),
             doc_norm_mode="l2",
             normalize_doc_embeds=True,
         )
@@ -457,51 +468,67 @@ def load_mice_model_with_sae(
         model = scorer.hf_model
         tokenizer = getattr(scorer.tokenizer, "tokenizer", scorer.tokenizer)
 
-    # Attach SparseTopKSAEDocumentBottleneck if not already present
-    if getattr(model, "bottleneck", None) is None:
-        logger.info(
-            f"Attaching SparseTopKSAEDocumentBottleneck (features={features}, d_model={d_model}, k={default_k}, binary={is_binary})..."
-        )
-        norm_recon = (
-            getattr(model.config, "doc_sae_normalize_reconstruction", False)
-            or is_binary
-        )
-        model.bottleneck = SparseTopKSAEDocumentBottleneck(
-            in_features=d_model,
-            num_features=features,
-            k=default_k,
-            out_features=d_model,
-            use_pre_bias=not is_binary,
-            backend="native",
-            normalize_reconstruction=norm_recon,
-            binary=is_binary,
-        )
+    is_binary = is_binary or (getattr(model.config, "doc_sae_binary", False) is True)
+
+    # Attach (or rebuild if binary mode mismatches) SAE document bottleneck
+    needs_attach = getattr(model, "bottleneck", None) is None or (
+        isinstance(model.bottleneck, BaseSAEDocumentBottleneck)
+        and model.bottleneck.binary != is_binary
+    )
+    if needs_attach:
+        if is_binary:
+            logger.info(
+                f"Attaching BinaryTopKSAEDocumentBottleneck (features={features}, d_model={d_model}, k={default_k})..."
+            )
+            bottleneck: BaseSAEDocumentBottleneck = BinaryTopKSAEDocumentBottleneck(
+                in_features=d_model,
+                num_features=features,
+                k=default_k,
+                out_features=d_model,
+                backend="native",
+                tau_init=getattr(model.config, "doc_sae_tau_init", 3.0),
+                tau_max=getattr(model.config, "doc_sae_tau_max", 5.0),
+            )
+            norm_recon = True
+        else:
+            norm_recon = getattr(
+                model.config, "doc_sae_normalize_reconstruction", False
+            )
+            logger.info(
+                f"Attaching SparseTopKSAEDocumentBottleneck (features={features}, d_model={d_model}, k={default_k}, normalize_reconstruction={norm_recon})..."
+            )
+            bottleneck = SparseTopKSAEDocumentBottleneck(
+                in_features=d_model,
+                num_features=features,
+                k=default_k,
+                out_features=d_model,
+                use_pre_bias=True,
+                backend="native",
+                normalize_reconstruction=norm_recon,
+            )
+        try:
+            ref_param = next(model.parameters())
+            bottleneck = bottleneck.to(device=ref_param.device, dtype=ref_param.dtype)
+        except StopIteration:
+            pass
+        model.bottleneck = bottleneck
         model.config.doc_sae_features = features
         model.config.doc_sae_k = default_k
+        model.config.doc_sae_use_pre_bias = not is_binary
         model.config.doc_sae_normalize_reconstruction = norm_recon
         model.config.doc_sae_binary = is_binary
         model.config.bottleneck_type = "sae"
     elif is_binary:
-        model.bottleneck.binary = True
-        model.bottleneck.compress.binary = True
-        model.bottleneck.normalize_reconstruction = True
-        model.config.doc_sae_binary = True
+        model.config.doc_sae_use_pre_bias = False
         model.config.doc_sae_normalize_reconstruction = True
+        model.config.doc_sae_binary = True
+        model.config.bottleneck_type = "sae"
 
     # Graft trained SAE weights
     logger.info(
         f"Grafting trained SAE weights from {sae_file} into model.bottleneck..."
     )
     with safetensors.torch.safe_open(str(sae_file), framework="pt") as f:
-        keys = set(f.keys())
-        if not is_binary and ("head.log_tau" in keys or "log_tau" in keys):
-            is_binary = True
-            model.bottleneck.binary = True
-            model.bottleneck.compress.binary = True
-            model.bottleneck.normalize_reconstruction = True
-            model.config.doc_sae_binary = True
-            model.config.doc_sae_normalize_reconstruction = True
-
         def get_t(name: str):
             if f"head.{name}" in keys:
                 return f.get_tensor(f"head.{name}")
@@ -525,12 +552,28 @@ def load_mice_model_with_sae(
         if b_enc is not None:
             model.bottleneck.compress.W_enc.bias.data.copy_(b_enc)
 
+        log_tau = get_t("log_tau")
+        if log_tau is not None and isinstance(
+            model.bottleneck, BinaryTopKSAEDocumentBottleneck
+        ):
+            model.bottleneck.compress.log_tau.data.copy_(log_tau.reshape(()))
+            logger.info(
+                "Loaded log_tau=%.4f (tau=%.4f) into BinaryTopKSAEEncoder.",
+                float(model.bottleneck.compress.log_tau.item()),
+                float(model.bottleneck.compress.log_tau.exp().item()),
+            )
+
         b_dec = get_t("b_dec")
         if b_dec is not None:
-            if getattr(model.bottleneck.compress, "b_pre", None) is not None:
-                model.bottleneck.compress.b_pre.data.copy_(b_dec)
-            if getattr(model.bottleneck.decompress, "b_dec", None) is not None:
-                model.bottleneck.decompress.b_dec.data.copy_(b_dec)
+            if is_binary:
+                logger.debug(
+                    "Ignoring b_dec from checkpoint in binary SAE mode."
+                )
+            else:
+                if getattr(model.bottleneck.compress, "b_pre", None) is not None:
+                    model.bottleneck.compress.b_pre.data.copy_(b_dec)
+                if getattr(model.bottleneck.decompress, "b_dec", None) is not None:
+                    model.bottleneck.decompress.b_dec.data.copy_(b_dec)
 
         w_dec = get_t("W_dec")
         if w_dec is not None:

@@ -323,3 +323,78 @@ def test_aggregate_grid_evaluation_results(tmp_path: Path):
     assert "55.0%" in md_content
     assert "72.0%" in md_content
     assert "350 / 512" in md_content
+
+
+def test_eval_mice_binary_sae_pipeline(tmp_path: Path, dummy_corpus_file: Path):
+    """Verify load_mice_model_with_sae attaches BinaryTopKSAEDocumentBottleneck and grafts log_tau."""
+    from MICE.modeling.mice_v2.modernbert_hf import BinaryTopKSAEDocumentBottleneck
+    from MICE.sae.model import BinaryTopKSAE
+
+    d_model = 768
+    features = 512
+    k = 4
+    sae = BinaryTopKSAE(d_model=d_model, features=features, k=k, tau_init=7.5)
+    weights_path = tmp_path / "binary_sae.safetensors"
+    sae.save_bottleneck_state(weights_path)
+    expected_log_tau = float(sae.log_tau.item())
+
+    device = torch.device("cpu")
+
+    # 1. Explicit binary=True in metadata
+    sae_file, metadata = resolve_sae_weights_file(str(weights_path))
+    metadata["binary"] = True
+    metadata["features"] = features
+    metadata["d_model"] = d_model
+    metadata["sae_k"] = k
+
+    model, tokenizer = load_mice_model_with_sae(
+        mice_source="cross-encoder/ettin-reranker-150m-v1",
+        sae_file=sae_file,
+        sae_metadata=metadata,
+        n_ctx=12,
+        n_inter=4,
+        device=device,
+    )
+    assert isinstance(model.bottleneck, BinaryTopKSAEDocumentBottleneck)
+    assert model.bottleneck.binary is True
+    assert model.config.doc_sae_binary is True
+    assert model.config.doc_sae_normalize_reconstruction is True
+    assert torch.isclose(
+        model.bottleneck.compress.log_tau, torch.tensor(expected_log_tau)
+    )
+
+    # 2. Auto-detection from log_tau when binary is omitted from metadata
+    metadata_no_flag = {"features": features, "d_model": d_model, "sae_k": k}
+    model_auto, _ = load_mice_model_with_sae(
+        mice_source="cross-encoder/ettin-reranker-150m-v1",
+        sae_file=sae_file,
+        sae_metadata=metadata_no_flag,
+        n_ctx=12,
+        n_inter=4,
+        device=device,
+    )
+    assert isinstance(model_auto.bottleneck, BinaryTopKSAEDocumentBottleneck)
+    assert model_auto.bottleneck.binary is True
+    assert torch.isclose(
+        model_auto.bottleneck.compress.log_tau, torch.tensor(expected_log_tau)
+    )
+
+    # 3. End-to-end reconstruction evaluation
+    documents = load_documents(str(dummy_corpus_file), n_samples=2)
+    encoded = tokenizer(
+        documents,
+        padding=True,
+        truncation=True,
+        max_length=32,
+        return_tensors="pt",
+    )
+    results = evaluate_reconstruction_mice_sae(
+        model,
+        [encoded],
+        k_values=[k],
+        device=device,
+        token_chunk_size=128,
+    )
+    assert k in results
+    assert results[k]["total_tokens"] > 0
+    assert results[k]["mse"] >= 0.0

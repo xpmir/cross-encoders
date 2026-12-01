@@ -57,17 +57,6 @@ sae:
         aux_coef: 0.05
         dead_steps: 1500
 
-grid_search:
-    config_dicts:
-        # Keep only the best baselines from train_micev2_ettin150m_l0_joint_binary_sae, and test training with LateOn recipe.
-        
-        # existing MSE configs
-        - {sae.k: 4, sae.recipe.k_schedule: "0.0:8, 0.25:4", freeze_bottom_layers: true, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 1.0e-4, recipe: null} # smaller lr wins
-        - {sae.k: 8, sae.recipe.k_schedule: "0.0:16, 0.25:8", freeze_bottom_layers: true, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 1.0e-4, recipe: null}
-        # InfoNCE + KL (infoNCE_LateOn) configs with same params
-        - {sae.k: 4, sae.recipe.k_schedule: "0.0:8, 0.25:4", freeze_bottom_layers: true, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 1.0e-4, recipe: {name: infoNCE_LateOn, negatives_per_query: 7, temperature: 1.0, sampled_inbatch_negs: 0, kl_weight: 1.0, kl_student_temperature: 1.0, kl_teacher_temperature: 1.0}}
-        - {sae.k: 8, sae.recipe.k_schedule: "0.0:16, 0.25:8", freeze_bottom_layers: true, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 1.0e-4, recipe: {name: infoNCE_LateOn, negatives_per_query: 7, temperature: 1.0, sampled_inbatch_negs: 0, kl_weight: 1.0, kl_student_temperature: 1.0, kl_teacher_temperature: 1.0}}
-
 learner:
     optimization:
         max_epochs: 3000
@@ -85,3 +74,19 @@ evaluation:
     in_domain: false
     beir13: false
     beir13_decontaminated: true
+
+grid_search:
+    config_dicts:
+        # Keep only the best baselines from train_micev2_ettin150m_l0_joint_binary_sae, and test training with LateOn recipe.
+        
+        # existing MSE configs
+        - {learner.optimization.max_epochs: 3000, learner.optimization.lr: 1.5e-5, sae.k: 4, sae.recipe.k_schedule: "0.0:8, 0.25:4", freeze_bottom_layers: true, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 1.0e-4, recipe: null} # smaller lr wins
+        - {learner.optimization.max_epochs: 3000, learner.optimization.lr: 1.5e-5, sae.k: 8, sae.recipe.k_schedule: "0.0:16, 0.25:8", freeze_bottom_layers: true, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 1.0e-4, recipe: null}
+        
+        # InfoNCE + KL (infoNCE_LateOn) configs with same params - works better
+        - {learner.optimization.max_epochs: 3000, learner.optimization.lr: 1.5e-5, sae.k: 4, sae.recipe.k_schedule: "0.0:8, 0.25:4", freeze_bottom_layers: true, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 1.0e-4, recipe: {name: infoNCE_LateOn, negatives_per_query: 7, temperature: 1.0, sampled_inbatch_negs: 0, kl_weight: 1.0, kl_student_temperature: 1.0, kl_teacher_temperature: 1.0}}
+        - {learner.optimization.max_epochs: 3000, learner.optimization.lr: 1.5e-5, sae.k: 8, sae.recipe.k_schedule: "0.0:16, 0.25:8", freeze_bottom_layers: true, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 1.0e-4, recipe: {name: infoNCE_LateOn, negatives_per_query: 7, temperature: 1.0, sampled_inbatch_negs: 0, kl_weight: 1.0, kl_student_temperature: 1.0, kl_teacher_temperature: 1.0}}
+        
+        # InfoNCE + KL (infoNCE_LateOn) configs with same params - smaller lr, more epochs
+        - {learner.optimization.max_epochs: 4000, learner.optimization.lr: 5e-6, sae.k: 4, sae.recipe.k_schedule: "0.0:8, 0.25:4", freeze_bottom_layers: true, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 1.0e-4, recipe: {name: infoNCE_LateOn, negatives_per_query: 7, temperature: 1.0, sampled_inbatch_negs: 0, kl_weight: 1.0, kl_student_temperature: 1.0, kl_teacher_temperature: 1.0}}
+        - {learner.optimization.max_epochs: 4000, learner.optimization.lr: 5e-6, sae.k: 8, sae.recipe.k_schedule: "0.0:16, 0.25:8", freeze_bottom_layers: true, freeze_sae: false, freeze_sae_enc: false, add_sae_aux_loss: true, sae_lr: 1.0e-4, recipe: {name: infoNCE_LateOn, negatives_per_query: 7, temperature: 1.0, sampled_inbatch_negs: 0, kl_weight: 1.0, kl_student_temperature: 1.0, kl_teacher_temperature: 1.0}}
