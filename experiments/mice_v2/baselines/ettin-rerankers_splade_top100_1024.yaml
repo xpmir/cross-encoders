@@ -3,19 +3,23 @@ title: cross_scorer_evaluation
 description: Experiment whose purpose is to evaluate HF Cross-scorers
 
 module: Evaluation.experiment
+parent: ../_common_eval.yaml
 pre_experiment: pre_experiment
 
 gpu: true
 
 scorer_type: st
-max_length: 1024
+max_query_length: 1024
+max_doc_length: 1024
+pref_attn_implementation: null
+
 
 grid_search:
   scorer_id:
-    - cross-encoder/ettin-reranker-17m-v1
-    - cross-encoder/ettin-reranker-32m-v1
-    - cross-encoder/ettin-reranker-68m-v1
     - cross-encoder/ettin-reranker-150m-v1
+    - cross-encoder/ettin-reranker-68m-v1
+    # - cross-encoder/ettin-reranker-32m-v1
+    # - cross-encoder/ettin-reranker-17m-v1
     # - cross-encoder/ettin-reranker-400m-v1
 
 retriever: naver/splade-v3-distilbert
@@ -33,4 +37,5 @@ retrieval:
 evaluation:
   #just for debugging
   in_domain: true
-  beir13: true
+  beir13: false
+  beir13_decontaminated: true
