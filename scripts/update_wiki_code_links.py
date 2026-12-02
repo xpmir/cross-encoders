@@ -26,12 +26,15 @@ import yaml
 
 logger = logging.getLogger(__name__)
 
-TargetFormat = Literal["vscode", "file", "github"]
+TargetFormat = Literal["vscode", "file", "github", "gitlab"]
 
 LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
 FRONTMATTER_RE = re.compile(r"\A---\n(.*?)\n---\n", re.DOTALL)
 GITHUB_BLOB_RE = re.compile(
     r"^https://github\.com/([^/]+/[^/]+)/blob/([^/]+)/(.+?)(?:#L(\d+)(?:-L(\d+))?)?$"
+)
+GITLAB_BLOB_RE = re.compile(
+    r"^https://[^/]+/.+?/-/blob/([^/]+)/(.+?)(?:#L(\d+)(?:-L?(\d+))?)?$"
 )
 VSCODE_FILE_RE = re.compile(r"^vscode://file(/[^:#]+?)(?::(\d+)(?::\d+)?)?$")
 FILE_URI_RE = re.compile(r"^file://(/[^#]+?)(?:#L(\d+)(?:-L(\d+))?)?$")
@@ -162,6 +165,24 @@ def detect_github_repo(repo_root: Path) -> Optional[str]:
     return m.group(1) if m else None
 
 
+def detect_gitlab_url(repo_root: Path, remote: str = "internal") -> Optional[str]:
+    """Parse ``https://<host>/<path>`` from ``git remote get-url <remote>``."""
+    try:
+        url = subprocess.check_output(
+            ["git", "-C", str(repo_root), "remote", "get-url", remote],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except subprocess.CalledProcessError:
+        return None
+
+    m = re.match(r"^git@([^:]+):(.+?)(?:\.git)?$", url)
+    if m:
+        return f"https://{m.group(1)}/{m.group(2)}"
+    m = re.match(r"^(https?://[^/]+/.+?)(?:\.git)?$", url)
+    return m.group(1) if m else None
+
+
 def extract_frontmatter_branch(text: str) -> Optional[str]:
     """Read ``branch:`` from YAML frontmatter if present and non-empty."""
     m = FRONTMATTER_RE.match(text)
@@ -209,6 +230,12 @@ def parse_code_link(url: str, main_root: Path) -> Optional[ParsedLink]:
         rel = m.group(3)
         start_line = int(m.group(4)) if m.group(4) else None
         end_line = int(m.group(5)) if m.group(5) else None
+        return ParsedLink(rel, start_line, end_line, url_branch)
+    elif m := GITLAB_BLOB_RE.match(url):
+        url_branch = m.group(1)
+        rel = m.group(2)
+        start_line = int(m.group(3)) if m.group(3) else None
+        end_line = int(m.group(4)) if m.group(4) else None
         return ParsedLink(rel, start_line, end_line, url_branch)
     else:
         return None
@@ -263,8 +290,9 @@ def format_link(
     end_line: Optional[int],
     github_repo: Optional[str],
     github_ref: str,
+    gitlab_url: Optional[str] = None,
 ) -> str:
-    """Format a resolved link into ``vscode``, ``file``, or ``github`` URL."""
+    """Format a resolved link into ``vscode``, ``file``, ``github``, or ``gitlab`` URL."""
     if target == "vscode":
         base = f"vscode://file{disk_path.as_posix()}"
         return f"{base}:{start_line}" if start_line is not None else base
@@ -277,9 +305,15 @@ def format_link(
             return f"{base}#L{start_line}-L{end_line}"
         return f"{base}#L{start_line}"
 
-    if not github_repo:
-        raise ValueError("GitHub target requested, but --github-repo could not be determined.")
-    base = f"https://github.com/{github_repo}/blob/{github_ref}/{relpath}"
+    if target == "gitlab":
+        if not gitlab_url:
+            raise ValueError("GitLab target requested, but --gitlab-url could not be determined.")
+        base = f"{gitlab_url.rstrip('/')}/-/blob/{github_ref}/{relpath}"
+    else:
+        if not github_repo:
+            raise ValueError("GitHub target requested, but --github-repo could not be determined.")
+        base = f"https://github.com/{github_repo}/blob/{github_ref}/{relpath}"
+
     if start_line is None:
         return base
     if end_line is not None and end_line != start_line:
@@ -295,6 +329,7 @@ def process_markdown_file(
     branch_override: Optional[str],
     github_repo: Optional[str],
     ref_override: Optional[str],
+    gitlab_url: Optional[str] = None,
 ) -> tuple[str, str, int]:
     """Process one Markdown file and return ``(original, updated, warning_count)``."""
     original = md_path.read_text(encoding="utf-8")
@@ -353,6 +388,7 @@ def process_markdown_file(
                 end_line=end_line,
                 github_repo=github_repo,
                 github_ref=github_ref,
+                gitlab_url=gitlab_url,
             )
             return f"[{label}]({new_url})"
 
@@ -372,13 +408,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     parser.add_argument(
         "--target",
-        choices=["vscode", "file", "github"],
+        choices=["vscode", "file", "github", "gitlab"],
         default="vscode",
         help="Output link format (default: vscode)",
     )
     parser.add_argument("--branch", default=None, help="Override branch/worktree for all files")
-    parser.add_argument("--ref", default=None, help="GitHub ref override (branch, tag, or SHA)")
+    parser.add_argument("--ref", default=None, help="GitHub/GitLab ref override (branch, tag, or SHA)")
     parser.add_argument("--github-repo", default=None, help="GitHub owner/repo override")
+    parser.add_argument("--gitlab-url", default=None, help="GitLab base URL override (e.g. https://git.isir.upmc.fr/org/repo)")
     parser.add_argument("--repo-root", type=Path, default=None, help="Main repository root path")
     parser.add_argument("--dry-run", action="store_true", help="Print diffs without modifying files")
     parser.add_argument(
@@ -396,6 +433,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     main_root = (args.repo_root or detect_main_repo_root(Path.cwd())).resolve()
     github_repo = args.github_repo or detect_github_repo(main_root)
+    gitlab_url = args.gitlab_url or detect_gitlab_url(main_root)
 
     if not args.root.exists():
         logger.error("Root directory does not exist: %s", args.root)
@@ -423,6 +461,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             branch_override=args.branch,
             github_repo=github_repo,
             ref_override=args.ref,
+            gitlab_url=gitlab_url,
         )
         total_warnings += warnings
 
