@@ -751,7 +751,17 @@ def process_experiment_results(
 
     # Drop useless columns
     cols_to_drop = [col for col in df.columns if "index_doc" in str(col).lower()]
+    if not is_plaid:
+        cols_to_drop.extend(
+            col
+            for col in df.columns
+            if (
+                str(col).lower().startswith("index_size_")
+                or str(col).lower().endswith("_index_size")
+            )
+        )
     df = df.drop(columns=cols_to_drop, errors="ignore")
+    metric_cols = [col for col in metric_cols if col[1] in df.columns]
 
     # Identify grid search keys from all_tags
     grid_keys = set()
