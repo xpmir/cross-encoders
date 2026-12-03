@@ -1,0 +1,159 @@
+id: ablation_micev2_130m_l0reg_v2_recipe
+title: "Repro: Mice V2 L0 Reg MSE (row 1256) vs InfoNCE+KL (row 2351)"
+description:
+    Reproduces row 1256 (ablation_micev2_130m_l0reg_v2, MSE + L0 reg) and row 2351 (ablation_micev2_ettin150m_l12+4_mse_vs_kl_3k, InfoNCE+KL) using the typed recipe schema and grid_search.config_dicts.
+
+module: MICE.experiments.micev2_training
+parent: ../_common_mice_v3.yaml
+export_trained_models: false
+nb_repetitions: 1
+
+# Start from already-adapted MICE V2 model
+from_experiment: train_micev2_ettin150m_l12+4_v3
+base: cross-encoder/ettin-reranker-150m-v1
+n_contextualization_layers: 12
+n_interaction_layers: 4
+freeze_bottom_layers: false
+freeze_top_layers: false
+
+preprocessing:
+    requirements: duration=2h & cpu(cores=16, mem=10G) & cuda(mem=16G)
+
+learner:
+    optimization:
+        batch_size: 192
+    requirements: duration=20h & cpu(cores=16, mem=10G) & cuda(mem=50G) * 2
+
+# Eval only on BEIR13 Decontaminated
+evaluation:
+    eval_checkpoint: "last"
+    all_datasets: false
+    in_domain: false
+    beir13: false
+    beir13_decontaminated: true
+
+# L0 pruning settings (active only when utility_pred=true in config_dicts[0])
+l2_reg: false
+phase2_training: false
+use_hard_concrete: true
+reg_target: u
+lambda_reg: 0.1
+temp_schedule: exp
+temp_start: 1.0
+temp_end: 0.1
+utility_bias: -1.0
+
+grid_search:
+    config_dicts:
+        # Row 1256: MSE_mixedbread_large + L0 reg (lambda_reg=0.1, utility_bias=-1.0)
+        - recipe:
+              name: MSE_mixedbread_large
+          learner.optimization.max_epochs: 5000
+          learner.optimization.batch_size: 192
+          learner.optimization.num_warmup_steps: 20000
+          learner.optimization.lr: 5.0e-5
+          eval_sparsity: true
+          lambda_reg: 0.1
+          utility_pred: true
+
+        # Row 2351: infoNCE_LateOn + KL (kl_weight=1.0, sampled_inbatch_negs=0, bs=192 -> 24 queries)
+        - recipe:
+              name: infoNCE_LateOn
+              negatives_per_query: 7
+              temperature: 1.0
+              kl_weight: 1.0
+              kl_student_temperature: 1.0
+              kl_teacher_temperature: 1.0
+              sampled_inbatch_negs: 0
+          learner.optimization.max_epochs: 3000
+          learner.optimization.batch_size: 192
+          learner.optimization.num_warmup_steps: 10000
+          learner.optimization.lr: 5.0e-6
+          eval_sparsity: false
+          lambda_reg: 0.1
+          utility_pred: false
+
+        # Test to learn if L0 reg can be combined with InfoNCE+KL (kl_weight=1.0, sampled_inbatch_negs=0, bs=192 -> 24 queries)
+        - recipe:
+              name: infoNCE_LateOn
+              negatives_per_query: 7
+              temperature: 1.0
+              kl_weight: 1.0
+              kl_student_temperature: 1.0
+              kl_teacher_temperature: 1.0
+              sampled_inbatch_negs: 0
+          learner.optimization.max_epochs: 4000
+          learner.optimization.batch_size: 192
+          learner.optimization.num_warmup_steps: 10000
+          learner.optimization.lr: 5.0e-6
+          eval_sparsity: true
+          lambda_reg: 0.1
+          utility_pred: true
+        
+        # test with wider LR to better learn the utility predictor
+        - recipe:
+              name: infoNCE_LateOn
+              negatives_per_query: 7
+              temperature: 1.0
+              kl_weight: 1.0
+              kl_student_temperature: 1.0
+              kl_teacher_temperature: 1.0
+              sampled_inbatch_negs: 0
+          learner.optimization.max_epochs: 4000
+          learner.optimization.batch_size: 192
+          learner.optimization.num_warmup_steps: 10000
+          learner.optimization.lr: 1.0e-5
+          eval_sparsity: true
+          lambda_reg: 0.1
+          utility_pred: true
+        
+        # test with smaller lambda_reg to see if we can get better sparsity-utility tradeoff
+        - recipe:
+              name: infoNCE_LateOn
+              negatives_per_query: 7
+              temperature: 1.0
+              kl_weight: 1.0
+              kl_student_temperature: 1.0
+              kl_teacher_temperature: 1.0
+              sampled_inbatch_negs: 0
+          learner.optimization.max_epochs: 4000
+          learner.optimization.batch_size: 192
+          learner.optimization.num_warmup_steps: 10000
+          learner.optimization.lr: 1.0e-5
+          eval_sparsity: true
+          lambda_reg: 0.02
+          utility_pred: true
+        
+        # test with smaller lambda_reg to see if we can get better sparsity-utility tradeoff
+        - recipe:
+              name: infoNCE_LateOn
+              negatives_per_query: 7
+              temperature: 1.0
+              kl_weight: 1.0
+              kl_student_temperature: 1.0
+              kl_teacher_temperature: 1.0
+              sampled_inbatch_negs: 0
+          learner.optimization.max_epochs: 4000
+          learner.optimization.batch_size: 192
+          learner.optimization.num_warmup_steps: 10000
+          learner.optimization.lr: 1.0e-5
+          eval_sparsity: true
+          lambda_reg: 0.005
+          utility_pred: true
+        
+        # test with bigger Batch size to see if we can get better sparsity-utility tradeoff
+        - recipe:
+              name: infoNCE_LateOn
+              negatives_per_query: 7
+              temperature: 1.0
+              kl_weight: 1.0
+              kl_student_temperature: 1.0
+              kl_teacher_temperature: 1.0
+              sampled_inbatch_negs: 0
+          learner.optimization.max_epochs: 4000
+          learner.optimization.batch_size: 256
+          learner.optimization.num_warmup_steps: 10000
+          learner.optimization.lr: 1.0e-5
+          eval_sparsity: true
+          lambda_reg: 0.02
+          utility_pred: true
