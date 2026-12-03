@@ -735,9 +735,14 @@ def process_experiment_results(
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = [col[1] if col[1] else col[0] for col in df.columns]
 
+    # Identify grid search keys from all_tags
+    grid_keys = set()
+    for tags in all_tags:
+        grid_keys.update(tags.keys())
+
     # Attach Experimaestro learner_id when a matching Learner task exists
     if learners and "learner_id" not in df.columns:
-        tag_keys = [k for k in all_tags if k in df.columns]
+        tag_keys = [k for k in sorted(grid_keys) if k in df.columns]
         learner_by_tags = {}
         for learner in learners:
             l_tags = learner.__xpm__.tags()
@@ -762,11 +767,6 @@ def process_experiment_results(
         )
     df = df.drop(columns=cols_to_drop, errors="ignore")
     metric_cols = [col for col in metric_cols if col[1] in df.columns]
-
-    # Identify grid search keys from all_tags
-    grid_keys = set()
-    for tags in all_tags:
-        grid_keys.update(tags.keys())
 
     # Core model identity tags (grid keys + evaluation checkpoint tags if present)
     eval_identity_tags = {"first_stage", "checkpoint", "plaid_retriever"}

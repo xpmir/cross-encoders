@@ -1,0 +1,60 @@
+id: ablation_BAE_ettin150m_nfeats
+title: "Binary Top-k SAE Ablation on Ettin-150m: 32k vs 64k features (k=4, 8, 16)"
+description:
+    💡 Ablation comparing M=32,768 (2^15) vs M=65,536 (2^16) dictionary features for Binary Top-k SAE
+    (BinaryTopKSAE) using the best Round 5 recipe (lr=1.5e-3, aux_coef=0.05, scale_coef=1e-4,
+    fast 2k->k annealing) across k=4, 8, 16 on MICE-Ettin-150m (train_micev2_ettin150m_l0).
+
+module: MICE.experiments.sae_training
+load_from_experiment:
+    id: train_micev2_ettin150m_l0
+pre_experiment: pre_experiment
+
+encode_batch_size: 32
+requirements:
+    preprocessing: duration=30m & cpu(cores=8, mem=16G) & cuda(mem=30G) * 1
+    learning: duration=2h & cpu(cores=8, mem=24G) & cuda(mem=40G) * 1
+    eval: duration=15m & cpu(cores=4, mem=16G) & cuda(mem=20G) * 1
+
+fabric:
+    precision: bf16-mixed
+
+recipe:
+    dataset_source: cross_encoder.ettin_reranker_v1_data
+    max_cached_tokens: 10_000_000 # ~50k tokens per subset for limited sample regime (~3 GB tensors in FP16)
+    batch_size: 8000
+    hierarchical: false
+    detached_norm_ste: false
+    epochs: 40
+    lr: 1.5e-3
+    warmup_ratio: 0.05
+    scale_coef: 0.0001
+    clamp_b_enc: 0.25
+    tau_init: 3.0
+    tau_max: 5.0
+    sae:
+        features: 32768
+        k: 4
+        binary: true
+        backend: native
+    aux_k: 16
+    aux_coef: 0.05
+    dead_steps: 1500
+
+evaluation:
+    n_samples: 200
+    batch_size: 8
+    max_length: 256
+    token_chunk_size: 256
+    k_values: [2, 4, 8, 16]
+
+grid_search:
+    config_dicts:
+     # Baseline M=32,768 (2^15) — Best R5 recipe (lr=1.5e-3, fast 2k->k schedule)
+     - {recipe.sae.features: 32768, recipe.sae.k: 4,  recipe.k_schedule: "0.0:8, 0.25:4",   recipe.aux_k: 16, recipe.dead_steps: 1500}
+     - {recipe.sae.features: 32768, recipe.sae.k: 8,  recipe.k_schedule: "0.0:16, 0.25:8",  recipe.aux_k: 16, recipe.dead_steps: 1500}
+     - {recipe.sae.features: 32768, recipe.sae.k: 16, recipe.k_schedule: "0.0:32, 0.25:16", recipe.aux_k: 16, recipe.dead_steps: 1500}
+     # Scaled M=65,536 (2^16, full uint16 range) — scaled aux_k & dead_steps for 2x dictionary
+     - {recipe.sae.features: 65536, recipe.sae.k: 4,  recipe.k_schedule: "0.0:8, 0.25:4",   recipe.aux_k: 32, recipe.dead_steps: 3000}
+     - {recipe.sae.features: 65536, recipe.sae.k: 8,  recipe.k_schedule: "0.0:16, 0.25:8",  recipe.aux_k: 32, recipe.dead_steps: 3000}
+     - {recipe.sae.features: 65536, recipe.sae.k: 16, recipe.k_schedule: "0.0:32, 0.25:16", recipe.aux_k: 32, recipe.dead_steps: 3000}

@@ -16,7 +16,13 @@ from xpm_torch import Random
 from xpm_torch.experiments.helpers import LearningExperimentHelper, learning_experiment
 from xpm_torch.trainers import LossTrainer
 from xpm_torch.learner import Learner
-from xpm_torch.optim import GradientLogHook, GradientClippingHook
+from xpm_torch.optim import (
+    AdamW,
+    GradientLogHook,
+    GradientClippingHook,
+    ParameterOptimizer,
+    RegexParameterFilter,
+)
 from xpm_torch.huggingface import prepare_hf_model
 
 from xpmir.papers.results import PaperResults
@@ -50,6 +56,8 @@ from MICE.modeling.mice_v2.modernbert_xpm import (
     SaeConfig as ModernBertSaeConfig,
     UtilityRegularizer,
     GatedValueRegularizer,
+    BinarySAERegularizer,
+    BinarySAEStepHook,
     InitMICEV2FromCheckpoint,
     InitEvalSparsityHook,
     InitMiceFromSlideOn,
@@ -61,7 +69,7 @@ from MICE.sae.config import SaeConfig
 from MICE.sae.data import precache_dataset
 from MICE.sae.tasks import PrepareSAETokens
 from MICE.experiments.sae_training import train_mice_sae
-from xp_utils import setup_logging, simplify_grid_tags, build_tagspath
+from xp_utils import setup_logging, simplify_grid_tags, build_tagspath, add_tensorboard_run
 
 setup_logging(level=logging.INFO)
 
@@ -188,6 +196,36 @@ class MiceV2_FineTuning(CE_FineTuning):
 
     freeze_sae: GridSearch[bool] = False
     """Whether to freeze the SAE encoder and decoder weights (e.g. when evaluating or fine-tuning only interaction layers)."""
+
+    freeze_sae_enc: GridSearch[Optional[bool]] = None
+    """Optional override for freezing only the SAE encoder (`bottleneck.compress`). When None and sae.binary=True with freeze_sae=False, preserves the legacy decoder-only default (encoder frozen). Set to False for joint end-to-end binary SAE training with STE."""
+
+    add_sae_aux_loss: GridSearch[bool] = False
+    """Whether to attach BinarySAERegularizer (Spherical Tangent-Space AuxK + scale_loss) during joint MICE training."""
+
+    sae_lr: GridSearch[Optional[float]] = None
+    """Optional differential learning rate for SAE bottleneck parameters via xpm_torch ParameterOptimizer + RegexParameterFilter. When None, uses the shared backbone optimizer."""
+
+    sae_weight_decay: GridSearch[float] = 0.0
+    """Weight decay for SAE bottleneck parameters when sae_lr is set (default 0.0)."""
+
+    sae_aux_coef: GridSearch[float] = 0.05
+    """AuxK loss weight for BinarySAERegularizer when add_sae_aux_loss=True."""
+
+    sae_aux_k: GridSearch[int] = 16
+    """Number of dead latents for BinarySAERegularizer AuxK when add_sae_aux_loss=True."""
+
+    sae_dead_steps: GridSearch[int] = 1500
+    """Dead-latent step threshold for BinarySAERegularizer / BinarySAEStepHook."""
+
+    sae_scale_coef: GridSearch[float] = 1e-4
+    """Dictionary mean-norm scale loss weight for BinarySAERegularizer."""
+
+    sae_clamp_b_enc: GridSearch[float] = 0.25
+    """Symmetric clamp bound for encoder bias b_enc in BinarySAEStepHook."""
+
+    sae_tau_max: GridSearch[float] = 5.0
+    """Maximum temperature clamp for exp(log_tau) in BinarySAEStepHook."""
 
     sae_source: GridSearch[Optional[Any]] = None
     """Optional source of trained SAE weights (TrainSAE task, path, or None). When specified alongside load_from_experiment, grafts the trained SAE bottleneck onto the loaded MICE model."""
@@ -352,6 +390,7 @@ def build_mice_v2(
                 sae_source=effective_sae_source,
                 freeze_bottom_layers=freeze_bottom,
                 freeze_sae=cfg.freeze_sae,
+                freeze_sae_enc=cfg.freeze_sae_enc,
                 freeze_top_layers=cfg.freeze_top_layers,
                 freeze_utility=freeze_utility,
             )
@@ -382,7 +421,7 @@ def build_mice_v2(
 
 def get_name_from_tags(model_tags: dict, cfg: MiceV2_FineTuning) -> str:
     """Creates the HF id from tags using formatting conventions."""
-    base = model_tags.get("base", "")
+    base = model_tags.get("base", cfg.base)
     base = backbone_names_lower.get(base, base).replace("/", "-")
 
     n_ctx_layers = model_tags.get(
@@ -649,9 +688,43 @@ def TrainEvaluateMiceV2(
             freeze_hook = FreezeParameterHook.C(pattern=cfg.freeze_LN_pattern)
             learner_hooks.append(freeze_hook)
 
+        sae_regularizer_hook = None
         if getattr(cfg, "freeze_sae", False):
             freeze_sae_hook = FreezeParameterHook.C(pattern=r"bottleneck")
             learner_hooks.append(freeze_sae_hook)
+        elif cfg.sae is not None and cfg.sae.binary:
+            freeze_enc = (
+                True
+                if getattr(cfg, "freeze_sae_enc", None) is None
+                else cfg.freeze_sae_enc
+            )
+            if freeze_enc:
+                logging.warning(
+                    "[MICE V2] Binary SAE with freeze_sae=False (freeze_sae_enc=%s): registering FreezeParameterHook "
+                    "for `bottleneck.compress` (only W_dec will train).",
+                    getattr(cfg, "freeze_sae_enc", None),
+                )
+                freeze_sae_enc_hook = FreezeParameterHook.C(
+                    pattern=r"bottleneck\.compress"
+                )
+                learner_hooks.append(freeze_sae_enc_hook)
+            if not freeze_enc or getattr(cfg, "add_sae_aux_loss", False):
+                learner_hooks.append(
+                    BinarySAEStepHook.C(
+                        clamp_b_enc=cfg.sae_clamp_b_enc,
+                        tau_max=cfg.sae_tau_max,
+                        dead_steps=cfg.sae_dead_steps,
+                    )
+                )
+            if getattr(cfg, "add_sae_aux_loss", False):
+                sae_regularizer_hook = BinarySAERegularizer.C(
+                    aux_coef=cfg.sae_aux_coef,
+                    aux_k=cfg.sae_aux_k,
+                    dead_steps=cfg.sae_dead_steps,
+                    scale_coef=cfg.sae_scale_coef,
+                    sparsity_threshold=cfg.hard_prune_threshold,
+                )
+                ce_trainer.hooks.append(sae_regularizer_hook)
 
         if getattr(cfg, "freeze_utility", False):
             freeze_utility_hook = FreezeParameterHook.C(pattern=r"utility_predictor")
@@ -770,6 +843,34 @@ def TrainEvaluateMiceV2(
                 learner_total_epochs = cfg.learner.optimization.max_epochs
                 optimizers = cfg.learner.optimization.optimizer
 
+            if (
+                getattr(cfg, "sae_lr", None) is not None
+                and cfg.sae is not None
+                and not getattr(cfg, "freeze_sae", False)
+            ):
+                opt_list = (
+                    list(optimizers)
+                    if isinstance(optimizers, (list, tuple))
+                    else [optimizers]
+                )
+                base_scheduler = opt_list[0].scheduler if opt_list else None
+                sae_param_opt = ParameterOptimizer.C(
+                    scheduler=base_scheduler,
+                    optimizer=AdamW.C(
+                        lr=cfg.sae_lr,
+                        weight_decay=cfg.sae_weight_decay,
+                        eps=cfg.learner.optimization.eps,
+                    ),
+                    filter=RegexParameterFilter.C(includes=[r"bottleneck"]),
+                )
+                optimizers = [sae_param_opt] + opt_list
+                logging.info(
+                    "[MICE V2] Attached differential SAE ParameterOptimizer "
+                    "(sae_lr=%s, sae_weight_decay=%s) for `bottleneck` parameters.",
+                    cfg.sae_lr,
+                    cfg.sae_weight_decay,
+                )
+
             learner_listeners = list(validations)
             if cfg.eval_sparsity or cfg.utility_pred:
                 learner_listeners.append(
@@ -811,7 +912,7 @@ def TrainEvaluateMiceV2(
             )
             # this links the tensorboard run dir to in the xp/results/run folder, so that we can access it easily.
             if helper.xp.run_mode == RunMode.NORMAL:
-                helper.tensorboard_service.add(learner, learner.logpath)
+                add_tensorboard_run(helper, learner, learner.logpath)
 
             if cfg.phase2_training:
                 # Phase 2: (Optional) Hard Pruning Fine-Tuning
@@ -850,10 +951,14 @@ def TrainEvaluateMiceV2(
                         )
                     )
 
+                trainer_p2 = build_trainer(cfg)
+                if sae_regularizer_hook is not None:
+                    trainer_p2.hooks.append(sae_regularizer_hook)
+
                 learner_p2 = Learner.C(
                     random=random,
                     # Build a new trainer for phase 2, as it may have different hooks (e.g., no utility regularizer)
-                    trainer=build_trainer(cfg),
+                    trainer=trainer_p2,
                     model=model_phase2,
                     steps_per_epoch=cfg.learner.optimization.steps_per_epoch,
                     optimizers=optimizers,
@@ -881,7 +986,7 @@ def TrainEvaluateMiceV2(
                     init_tasks=[p2_init_task],
                 )
                 if helper.xp.run_mode == RunMode.NORMAL:
-                    helper.tensorboard_service.add(learner_p2, learner_p2.logpath)
+                    add_tensorboard_run(helper, learner_p2, learner_p2.logpath)
 
                 phases_to_evaluate.append(
                     (2, model_phase2, outputs_p2, tracked_validations_p2)
@@ -1133,9 +1238,6 @@ def TrainEvaluateMiceV2(
                         )
 
     for config, cfg_tags in zip(all_configs, all_tags):
-        # Update cfg_tags with base if not present
-        if "base" not in cfg_tags:
-            cfg_tags["base"] = config.base
         for k, v in cfg_tags.items():
             cfg_tags[k] = str(v)  # ensure cfg_tags has all keys from config
         # just run the config

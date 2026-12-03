@@ -1,0 +1,81 @@
+id: train_micev2_ettin150m_l0_binary_sae
+title: "Mice-150m Adaptation with Binary Top-k SAE Bottleneck (k=2, 4, 8 & Decoder-Unfrozen)"
+description: >-
+    Grafts Binary Top-k SAE checkpoints (R5-6 k=4 at 0.918 CosSim, R5-5 k=2 at 0.897 CosSim,
+    and a k=8 SAE with matching R5 recipe) onto pretrained MICE-Ettin-150m (train_micev2_ettin150m_l0)
+    via InitMiceWithSAE, freezes bottom contextualization layers and utility predictor, adapts the
+    top 4 interaction layers (plus an unfrozen W_dec decoder ablation on k=4), and evaluates
+    downstream IR quality.
+
+module: MICE.experiments.micev2_training
+parent: _common_mice_v3.yaml
+nb_repetitions: 1
+export_trained_models: true
+pre_experiment: ""
+
+load_from_experiment:
+    id: train_micev2_ettin150m_l0
+base: cross-encoder/ettin-reranker-150m-v1
+n_contextualization_layers: 12
+n_interaction_layers: 4
+
+freeze_bottom_layers: true
+freeze_sae: true
+freeze_utility: true
+freeze_top_layers: false
+
+sae:
+    features: 32768
+    k: 4
+    binary: true
+    backend: native
+    train: true
+    # Keep normalize_reconstruction at default (false) so TrainSAE matches R5 task hash;
+    # SparseTopKSAEDocumentBottleneck enforces spherical normalization whenever binary=true.
+    requirements: duration=1h & cpu(cores=8, mem=24G) & cuda(mem=40G) * 1
+    recipe:
+        dataset_source: cross_encoder.ettin_reranker_v1_data
+        max_cached_tokens: 10_000_000
+        batch_size: 8000
+        hierarchical: false
+        detached_norm_ste: false
+        epochs: 40
+        lr: 1.5e-3
+        warmup_ratio: 0.05
+        scale_coef: 0.0001
+        clamp_b_enc: 0.25
+        tau_init: 3.0
+        tau_max: 5.0
+        aux_k: 16
+        aux_coef: 0.05
+        dead_steps: 1500
+
+grid_search:
+    config_dicts:
+        # R5-6 (frozen SAE): Best k=4 Binary Top-k SAE (0.918 CosSim, 16,482 active features)
+        - {sae.k: 4, sae.recipe.lr: 1.5e-3, sae.recipe.k_schedule: "0.0:8, 0.25:4", freeze_sae: true}
+        # R5-6 (unfrozen SAE decoder W_dec): k=4 Binary Top-k SAE adapting W_dec alongside top layers
+        - {sae.k: 4, sae.recipe.lr: 1.5e-3, sae.recipe.k_schedule: "0.0:8, 0.25:4", freeze_sae: false}
+        # R5-5 (frozen SAE): Primary k=2 operating point (0.897 CosSim, 4 bytes/token)
+        - {sae.k: 2, sae.recipe.lr: 1.2e-3, sae.recipe.k_schedule: "0.0:8, 0.20:4, 0.50:2", freeze_sae: true}
+        # New k=8 (frozen SAE): Higher-capacity operating point (16 bytes/token, mirrors R5-6 25% anneal)
+        - {sae.k: 8, sae.recipe.lr: 1.5e-3, sae.recipe.k_schedule: "0.0:16, 0.25:8", freeze_sae: true}
+        - {sae.k: 8, sae.recipe.lr: 1.5e-3, sae.recipe.k_schedule: "0.0:16, 0.25:8", freeze_sae: false}
+
+learner:
+    optimization:
+        max_epochs: 3000
+        num_warmup_steps: 10000
+        lr: 1.5e-5
+        batch_size: 256
+    requirements: duration=20h & cpu(cores=16, mem=10G) & cuda(mem=50G) * 1
+
+eval_sparsity: true
+evaluation:
+    eval_checkpoint:
+        - last
+        - best
+    all_datasets: false
+    in_domain: false
+    beir13: false
+    beir13_decontaminated: true

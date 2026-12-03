@@ -1,0 +1,49 @@
+id: debug_sae_ettin150m_l12+4_subsets
+title: "Debug SAE Training on Ettin-150m (Mirroring Subsets)"
+description:
+    💡 Fast debug config for Top-k SAE pretraining on contextualized representations
+    from pretrained MICE-Ettin-150m (train_micev2_ettin150m_l0).
+
+module: MICE.experiments.sae_training
+load_from_experiment:
+    id: train_micev2_ettin150m_l0
+pre_experiment: pre_experiment
+
+encode_batch_size: 32
+requirements:
+    preprocessing: duration=30m & cpu(cores=8, mem=16G) & cuda(mem=30G) * 1
+    learning: duration=30m & cpu(cores=8, mem=16G) & cuda(mem=30G) * 1
+    eval: duration=15m & cpu(cores=4, mem=16G) & cuda(mem=20G) * 1
+
+fabric:
+    precision: bf16-mixed
+
+recipe:
+    dataset_source: cross_encoder.ettin_reranker_v1_data
+    ettin_subsets:
+        - agnews
+    max_cached_tokens: 100_000
+    max_doc_length: 512
+    batch_size: 512
+    lr: 3.0e-4
+    epochs: 5
+    warmup_ratio: 0.05
+    sae:
+        features: 4096
+        k: 32
+        backend: native
+    aux_k: 256
+    aux_coef: 0.0625
+    dead_steps: 100
+
+evaluation:
+    n_samples: 10
+    batch_size: 8
+    max_length: 256
+    token_chunk_size: 256
+    k_values: [4, 8, 16, 32]
+
+grid_search:
+    config_dicts:
+    - {recipe.sae.k: 16}
+    - {recipe.sae.k: 4}

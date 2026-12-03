@@ -71,6 +71,7 @@ from xpm_torch.configuration import FabricConfiguration
 from xpm_torch.experiments.configuration import Fabric
 from xpm_torch.experiments.helpers import LearningExperimentHelper, learning_experiment
 from xpm_torch.module import ModuleLoader
+from xp_utils import add_tensorboard_run
 
 from MICE.modeling.mice_v2.modernbert_xpm import SaeConfig as ModernBertSaeConfig
 from MICE.sae.config import SaeConfig, SAERecipeConfig, SAERecipeTaskConfig
@@ -275,7 +276,7 @@ def train_mice_sae(
     train_task = train_task.submit(launcher=launcher)
 
     if helper.xp.run_mode == RunMode.NORMAL:
-        helper.tensorboard_service.add(train_task, train_task.logpath)
+        add_tensorboard_run(helper, train_task, train_task.logpath)
     else:
         logger.debug("Skipping TensorBoard service registration in dry-run mode")
 
@@ -490,7 +491,7 @@ def run(helper: LearningExperimentHelper, cfg: SAETrainingConfig):
             eval_tasks_with_tags.append((eval_task, cfg_tags))
 
             if helper.xp.run_mode == RunMode.NORMAL:
-                helper.tensorboard_service.add(eval_task, eval_task.logpath)
+                add_tensorboard_run(helper, eval_task, eval_task.logpath)
 
             logger.info(
                 f"[SAETraining] Submitted SAE evaluation task: (tags: {cfg_tags})"

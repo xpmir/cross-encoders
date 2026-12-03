@@ -63,6 +63,17 @@ class ModernBertMiceOutput(SequenceClassifierOutput):
     p_active: Optional[torch.FloatTensor] = None
     doc_hidden: Optional[torch.FloatTensor] = None
     pruned_utilities: Optional[torch.FloatTensor] = None
+    sae_aux: Optional["_SAEBottleneckOutputs"] = None
+
+
+@dataclass
+class _SAEBottleneckOutputs:
+    """Auxiliary tensors emitted by BaseSAEDocumentBottleneck during joint training."""
+
+    x_in: torch.Tensor
+    x_out: torch.Tensor
+    top_indices: torch.Tensor
+    pre_acts: Optional[torch.Tensor] = None
 
 
 @dataclass(frozen=True)
@@ -110,6 +121,9 @@ class _DocPostProcessOutput:
     p_active: Optional[torch.Tensor]
     d_hidden_pre_gate: torch.Tensor
     pruned_utilities: Optional[torch.Tensor]
+    sae_x_in: Optional[torch.Tensor] = None
+    sae_top_indices: Optional[torch.Tensor] = None
+    sae_pre_acts: Optional[torch.Tensor] = None
 
 
 def is_fa2_available() -> bool:
@@ -789,8 +803,8 @@ except ImportError:
 
 class TopKSAEEncoder(nn.Module):
     """
-    Top-k Sparse Autoencoder Encoder.
-    Projects d_in -> num_features and retains top-k positive activations.
+    Continuous Top-k Sparse Autoencoder Encoder.
+    Projects d_in -> num_features and retains top-k positive ReLU activations.
     Supports optional pre-centering bias (matching SlideOn / Anthropic architecture).
     """
 
@@ -818,12 +832,90 @@ class TopKSAEEncoder(nn.Module):
     def forward(
         self, x: torch.Tensor, k: Optional[int] = None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        eff_k = k if k is not None else self.k
         if self.b_pre is not None:
             x = x - self.b_pre
         pre_acts = torch.relu(self.W_enc(x))  # (..., num_features)
-        eff_k = k if k is not None else self.k
         top_mags, top_indices = torch.topk(pre_acts, k=eff_k, dim=-1, sorted=False)
         return top_indices, top_mags
+
+
+class BinaryTopKSAEEncoder(nn.Module):
+    """
+    Binary Top-k Sparse Autoencoder Encoder with row-normalized W_enc and learnable temperature.
+    During training, computes temperature-scaled cosine logits tau * (W_enc_norm(x_norm) + b_enc)
+    for Straight-Through Estimator (STE) binary gating. During eval, projects with stored W_enc.
+    """
+
+    def __init__(
+        self,
+        d_in: int,
+        num_features: int,
+        k: int,
+        tau_init: float = 3.0,
+        tau_max: float = 5.0,
+    ):
+        super().__init__()
+        self.d_in = d_in
+        self.num_features = num_features
+        self.k = k
+        self.tau_init = tau_init
+        self.tau_max = tau_max
+        self.W_enc = nn.Linear(d_in, num_features, bias=True)
+        self.b_pre = None
+        self.log_tau = nn.Parameter(
+            torch.tensor(math.log(tau_init), dtype=torch.float32)
+        )
+        self.reset_parameters()
+
+    @torch.no_grad()
+    def reset_parameters(self) -> None:
+        nn.init.kaiming_uniform_(self.W_enc.weight, nonlinearity="relu")
+        self.normalize_encoder_weights_()
+        nn.init.zeros_(self.W_enc.bias)
+        self.log_tau.fill_(math.log(self.tau_init))
+
+    @torch.no_grad()
+    def normalize_encoder_weights_(self) -> None:
+        """Row-normalize W_enc.weight to unit L2 norm in place (used before checkpoint export)."""
+        self.W_enc.weight.div_(
+            self.W_enc.weight.norm(p=2, dim=-1, keepdim=True).clamp(min=1e-8)
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        k: Optional[int] = None,
+        return_logits: bool = False,
+    ) -> Union[
+        Tuple[torch.Tensor, torch.Tensor],
+        Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ]:
+        eff_k = min(k if k is not None else self.k, self.num_features)
+        if self.training:
+            # Keep train path in fp32 with tau scaling for clean STE sigmoid/log_tau gradients.
+            x_norm = torch.nn.functional.normalize(x.float(), p=2, dim=-1, eps=1e-8)
+            w_enc_norm = torch.nn.functional.normalize(
+                self.W_enc.weight.float(), p=2, dim=-1, eps=1e-8
+            )
+            tau = self.log_tau.exp().clamp(max=self.tau_max)
+            pre_acts = tau * (
+                torch.nn.functional.linear(x_norm, w_enc_norm) + self.W_enc.bias.float()
+            )
+        else:
+            # Eval path runs matmul in native weight dtype and skips tau (tau > 0 is topk-invariant),
+            # while still row-normalizing W_enc to guarantee train/eval routing parity.
+            x_norm = torch.nn.functional.normalize(x, p=2, dim=-1, eps=1e-8)
+            w_enc_norm = torch.nn.functional.normalize(
+                self.W_enc.weight.float(), p=2, dim=-1, eps=1e-8
+            ).to(self.W_enc.weight.dtype)
+            pre_acts = torch.nn.functional.linear(
+                x_norm.to(w_enc_norm.dtype), w_enc_norm, self.W_enc.bias
+            )
+        top_logits, top_indices = torch.topk(pre_acts, k=eff_k, dim=-1, sorted=True)
+        if return_logits:
+            return top_indices, top_logits, pre_acts
+        return top_indices, top_logits
 
 
 class NativeSparseSAEDecoder(nn.Module):
@@ -1001,8 +1093,68 @@ class DenseDocumentBottleneck(BaseDocumentBottleneck):
         return packed
 
 
-class SparseTopKSAEDocumentBottleneck(BaseDocumentBottleneck):
-    """Sparse Top-k Autoencoder bottleneck for document token embeddings."""
+class BaseSAEDocumentBottleneck(BaseDocumentBottleneck):
+    """Shared base class for Sparse Top-k SAE document bottlenecks (continuous & binary)."""
+
+    binary: bool = False
+
+    def __init__(
+        self,
+        num_features: int,
+        k: int,
+        out_features: int,
+        use_decoder_bias: bool,
+        backend: str = "native",
+        dtype: torch.dtype = torch.float32,
+        normalize_reconstruction: bool = False,
+    ):
+        super().__init__()
+        self.num_features = num_features
+        self.k = k
+        self.normalize_reconstruction = normalize_reconstruction
+        if backend == "sparsify" and HAS_SPARSIFY:
+            self.decompress: nn.Module = SparsifyTritonSAEDecoder(
+                num_features=num_features,
+                d_model=out_features,
+                use_decoder_bias=use_decoder_bias,
+                dtype=dtype,
+            )
+        else:
+            self.decompress = NativeSparseSAEDecoder(
+                num_features=num_features,
+                d_model=out_features,
+                use_decoder_bias=use_decoder_bias,
+                dtype=dtype,
+            )
+        # Non-persistent dead-latent tracker so legacy checkpoints load without missing keys
+        self.register_buffer(
+            "steps_since_fired",
+            torch.zeros(num_features, dtype=torch.long),
+            persistent=False,
+        )
+        # Transient per-step firing mask accumulated across microbatches
+        self._step_fired_mask: Optional[torch.Tensor] = None
+
+    @property
+    def encoder(self):
+        return self.compress
+
+    @property
+    def decoder(self):
+        return self.decompress
+
+    def _codebook_dtype(self) -> torch.dtype:
+        if isinstance(self.decompress, NativeSparseSAEDecoder):
+            return self.decompress.codebook.weight.dtype
+        if isinstance(self.decompress, SparsifyTritonSAEDecoder):
+            return self.decompress.W_dec_T.dtype
+        return torch.float32
+
+
+class SparseTopKSAEDocumentBottleneck(BaseSAEDocumentBottleneck):
+    """Continuous Sparse Top-k Autoencoder bottleneck for document token embeddings."""
+
+    binary: bool = False
 
     def __init__(
         self,
@@ -1015,36 +1167,21 @@ class SparseTopKSAEDocumentBottleneck(BaseDocumentBottleneck):
         dtype: torch.dtype = torch.float32,
         normalize_reconstruction: bool = False,
     ):
-        super().__init__()
-        self.num_features = num_features
-        self.k = k
-        self.normalize_reconstruction = normalize_reconstruction
+        super().__init__(
+            num_features=num_features,
+            k=k,
+            out_features=out_features,
+            use_decoder_bias=True,
+            backend=backend,
+            dtype=dtype,
+            normalize_reconstruction=normalize_reconstruction,
+        )
         self.compress = TopKSAEEncoder(
             d_in=in_features,
             num_features=num_features,
             k=k,
             use_pre_bias=use_pre_bias,
         )
-        if backend == "sparsify" and HAS_SPARSIFY:
-            self.decompress = SparsifyTritonSAEDecoder(
-                num_features=num_features,
-                d_model=out_features,
-                dtype=dtype,
-            )
-        else:
-            self.decompress = NativeSparseSAEDecoder(
-                num_features=num_features,
-                d_model=out_features,
-                dtype=dtype,
-            )
-
-    @property
-    def encoder(self):
-        return self.compress
-
-    @property
-    def decoder(self):
-        return self.decompress
 
     @property
     def storage_dim(self) -> int:
@@ -1079,6 +1216,112 @@ class SparseTopKSAEDocumentBottleneck(BaseDocumentBottleneck):
         k = self.k
         indices = packed[..., :k].to(torch.long)
         mags = packed[..., k:]
+        return indices, mags
+
+
+class BinaryTopKSAEDocumentBottleneck(BaseSAEDocumentBottleneck):
+    """Binary Top-k Sparse Autoencoder bottleneck with STE gating and spherical normalization.
+
+    Forward value is strictly binary (g_i = 1.0), storing only k int32 indices per token.
+    During training, passes gradients through a Straight-Through Estimator (STE) gate
+    g = 1.0 - sg(sigmoid(top_logits)) + sigmoid(top_logits) back to W_enc, b_enc, log_tau,
+    and the input hidden states.
+    """
+
+    binary: bool = True
+
+    def __init__(
+        self,
+        in_features: int,
+        num_features: int,
+        k: int,
+        out_features: int,
+        backend: str = "native",
+        dtype: torch.dtype = torch.float32,
+        tau_init: float = 3.0,
+        tau_max: float = 5.0,
+    ):
+        super().__init__(
+            num_features=num_features,
+            k=k,
+            out_features=out_features,
+            use_decoder_bias=False,
+            backend=backend,
+            dtype=dtype,
+            normalize_reconstruction=True,
+        )
+        self.compress = BinaryTopKSAEEncoder(
+            d_in=in_features,
+            num_features=num_features,
+            k=k,
+            tau_init=tau_init,
+            tau_max=tau_max,
+        )
+
+    @property
+    def storage_dim(self) -> int:
+        return self.k
+
+    @torch.no_grad()
+    def normalize_encoder_weights_(self) -> None:
+        """Row-normalize W_enc.weight to unit L2 norm in place before checkpoint export."""
+        self.compress.normalize_encoder_weights_()
+
+    def encode(
+        self,
+        h: torch.Tensor,
+        k: Optional[int] = None,
+        return_logits: bool = False,
+    ) -> Union[
+        Tuple[torch.Tensor, torch.Tensor],
+        Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ]:
+        if return_logits:
+            top_indices, top_logits, pre_acts = self.compress(
+                h, k=k, return_logits=True
+            )
+        else:
+            top_indices, top_logits = self.compress(h, k=k, return_logits=False)
+            pre_acts = None
+
+        if self.training:
+            g_soft = torch.sigmoid(top_logits)
+            # STE: forward is exact 1.0, backward passes d(g_soft)/d(top_logits)
+            top_mags = 1.0 - g_soft.detach() + g_soft
+        else:
+            top_mags = torch.ones_like(top_indices, dtype=h.dtype)
+
+        if return_logits:
+            return top_indices, top_mags, pre_acts
+        return top_indices, top_mags
+
+    def decode(
+        self, compressed: Union[Tuple[torch.Tensor, torch.Tensor], torch.Tensor]
+    ) -> torch.Tensor:
+        if isinstance(compressed, (tuple, list)):
+            top_indices, top_mags = compressed
+        else:
+            top_indices, top_mags = self.unpack(compressed)
+
+        orig_dtype = top_mags.dtype
+        if not (self.training and top_mags.requires_grad):
+            top_mags = torch.ones_like(top_indices, dtype=self._codebook_dtype())
+
+        h = self.decompress(top_indices, top_mags)
+        h = torch.nn.functional.normalize(h.float(), p=2, dim=-1, eps=1e-8)
+        return h.to(orig_dtype)
+
+    def pack(
+        self, compressed: Union[Tuple[torch.Tensor, torch.Tensor], torch.Tensor]
+    ) -> torch.Tensor:
+        if isinstance(compressed, torch.Tensor):
+            return compressed
+        top_indices, _ = compressed
+        return top_indices.to(torch.int32)
+
+    def unpack(self, packed: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        indices = packed.to(torch.long)
+        mags = torch.ones_like(indices, dtype=torch.float32)
         return indices, mags
 
 
@@ -1117,6 +1360,9 @@ class ModernBertMiceConfig(ModernBertConfig):
         doc_sae_aux_loss_weight: float = 0.0,
         doc_sae_normalize_codebook: bool = True,
         doc_sae_normalize_reconstruction: bool = False,
+        doc_sae_binary: bool = False,
+        doc_sae_tau_init: float = 3.0,
+        doc_sae_tau_max: float = 5.0,
         doc_norm_mode: str = "mean_l2",
         use_cross_attn: bool = True,
         head_type: str = "linear",
@@ -1177,7 +1423,12 @@ class ModernBertMiceConfig(ModernBertConfig):
             self.doc_bottleneck_dim = doc_bottleneck_dim
             self.doc_sae_features = None
             self.doc_sae_k = None
+            self.doc_sae_use_pre_bias = doc_sae_use_pre_bias
+            self.doc_sae_backend = doc_sae_backend
+            self.doc_sae_aux_loss_weight = doc_sae_aux_loss_weight
+            self.doc_sae_normalize_codebook = doc_sae_normalize_codebook
             self.doc_sae_normalize_reconstruction = False
+            self.doc_sae_binary = False
             self._bottleneck_type = "dense"
         elif doc_sae_features is not None:
             assert doc_sae_features > 0, (
@@ -1197,12 +1448,20 @@ class ModernBertMiceConfig(ModernBertConfig):
             self.doc_sae_aux_loss_weight = doc_sae_aux_loss_weight
             self.doc_sae_normalize_codebook = doc_sae_normalize_codebook
             self.doc_sae_normalize_reconstruction = doc_sae_normalize_reconstruction
+            self.doc_sae_binary = doc_sae_binary
+            self.doc_sae_tau_init = doc_sae_tau_init
+            self.doc_sae_tau_max = doc_sae_tau_max
             self._bottleneck_type = "sae"
         else:
             self.doc_bottleneck_dim = None
             self.doc_sae_features = None
             self.doc_sae_k = None
+            self.doc_sae_use_pre_bias = doc_sae_use_pre_bias
+            self.doc_sae_backend = doc_sae_backend
+            self.doc_sae_aux_loss_weight = doc_sae_aux_loss_weight
+            self.doc_sae_normalize_codebook = doc_sae_normalize_codebook
             self.doc_sae_normalize_reconstruction = False
+            self.doc_sae_binary = False
             self._bottleneck_type = None
 
         assert doc_norm_mode in ("mean_l2", "l2"), (
@@ -1849,20 +2108,33 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
                 out_features=top_config.hidden_size,
             )
         elif btnk_type == "sae":
-            self.bottleneck = SparseTopKSAEDocumentBottleneck(
-                in_features=self.config.hidden_size,
-                num_features=self.config.doc_sae_features,
-                k=self.config.doc_sae_k,
-                out_features=top_config.hidden_size,
-                use_pre_bias=getattr(self.config, "doc_sae_use_pre_bias", True),
-                backend=getattr(self.config, "doc_sae_backend", "native"),
-                normalize_reconstruction=getattr(
-                    self.config, "doc_sae_normalize_reconstruction", False
-                ),
-            )
+            if getattr(self.config, "doc_sae_binary", False):
+                self.bottleneck = BinaryTopKSAEDocumentBottleneck(
+                    in_features=self.config.hidden_size,
+                    num_features=self.config.doc_sae_features,
+                    k=self.config.doc_sae_k,
+                    out_features=top_config.hidden_size,
+                    backend=getattr(self.config, "doc_sae_backend", "native"),
+                    tau_init=getattr(self.config, "doc_sae_tau_init", 3.0),
+                    tau_max=getattr(self.config, "doc_sae_tau_max", 5.0),
+                )
+            else:
+                self.bottleneck = SparseTopKSAEDocumentBottleneck(
+                    in_features=self.config.hidden_size,
+                    num_features=self.config.doc_sae_features,
+                    k=self.config.doc_sae_k,
+                    out_features=top_config.hidden_size,
+                    use_pre_bias=getattr(self.config, "doc_sae_use_pre_bias", True),
+                    backend=getattr(self.config, "doc_sae_backend", "native"),
+                    normalize_reconstruction=getattr(
+                        self.config, "doc_sae_normalize_reconstruction", False
+                    ),
+                )
         else:
             self.bottleneck = None
 
+        self._collect_sae_aux: bool = False
+        self._sae_dead_steps: int = 1500
         self._logged_hc_eval_threshold_upgrade = False
 
         head_dim = top_config.hidden_size
@@ -2557,8 +2829,22 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
                 active_u = pruned_utilities if policy.hard_prune else utilities
                 d_hidden = d_hidden * active_u.to(d_hidden.dtype)
 
+        sae_x_in = None
+        sae_top_indices = None
         if self.bottleneck is not None:
-            d_hidden = self.bottleneck.encode(d_hidden)
+            if (
+                self.training
+                and self._collect_sae_aux
+                and isinstance(self.bottleneck, BinaryTopKSAEDocumentBottleneck)
+            ):
+                sae_x_in = d_hidden
+                top_indices, top_mags = self.bottleneck.encode(
+                    d_hidden, return_logits=False
+                )
+                sae_top_indices = top_indices
+                d_hidden = (top_indices, top_mags)
+            else:
+                d_hidden = self.bottleneck.encode(d_hidden)
         elif self.adapter is not None:
             d_hidden = self.adapter(d_hidden)
 
@@ -2572,6 +2858,8 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
             p_active=p_active,
             d_hidden_pre_gate=d_hidden_pre_gate,
             pruned_utilities=pruned_utilities,
+            sae_x_in=sae_x_in,
+            sae_top_indices=sae_top_indices,
         )
 
     def encode_documents(
@@ -2687,6 +2975,7 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
         d_hidden_pre_gate = None
         pruned_utilities = None
         d_utilities = None
+        sae_aux = None
 
         if doc_hidden is not None:
             # Path A: Pre-encoded document embeddings (from index / cache / encode_documents).
@@ -2877,6 +3166,13 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
             # 2c. If bottleneck is active, decompress from storage dim d to interaction dim H_top.
             if self.bottleneck is not None:
                 d_hidden = self.bottleneck.decode(d_hidden)
+                if post.sae_x_in is not None and post.sae_top_indices is not None:
+                    sae_aux = _SAEBottleneckOutputs(
+                        x_in=post.sae_x_in,
+                        x_out=d_hidden,
+                        top_indices=post.sae_top_indices,
+                        pre_acts=post.sae_pre_acts,
+                    )
 
             # 3. Top Cross-Attention Utilities (deferred scaling, if active in policy)
             if policy.scaling == "top_layers":
@@ -3033,6 +3329,7 @@ class ModernBertMiceForSequenceClassification(ModernBertPreTrainedModel):
             p_active=p_active,
             doc_hidden=d_hidden_pre_gate,
             pruned_utilities=pruned_utilities,
+            sae_aux=sae_aux,
         )
 
 

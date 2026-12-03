@@ -139,3 +139,60 @@ def test_export_model_skips_when_torch_mocked(tmp_path, caplog, monkeypatch):
 
     assert "MODEL EXPORT SKIPPED - MOCKS DETECTED" in caplog.text
     assert (tmp_path / "models" / "test_model" / "results.csv").exists()
+
+
+def test_process_experiment_results_attaches_learner_id(tmp_path, monkeypatch):
+    import pandas as pd
+    import training_utils as tu
+
+    df = pd.DataFrame(
+        {
+            ("tag", "lr"): [1e-5],
+            ("tag", "base"): ["dummy_base"],
+            ("tag", "dataset"): ["msmarco"],
+            ("metric", "ndcg"): [0.42],
+        }
+    )
+
+    tests = MagicMock()
+    tests.to_dataframe.return_value = df
+    tests.per_model = {"m1": MagicMock()}
+
+    class DummyXpm:
+        identifier = MagicMock(all="learner_abc123")
+
+        @staticmethod
+        def tags():
+            return {"lr": 1e-5}
+
+    class DummyLearner:
+        __xpm__ = DummyXpm()
+
+    learner = DummyLearner()
+
+    cfg = MagicMock()
+    cfg.get_latency = False
+    cfg.plaid_retriever = None
+    cfg.evaluation.only_average = False
+    cfg.evaluation.selection_metric = None
+    cfg.evaluation.selection_dataset = None
+    cfg.evaluation.save_runs = False
+    cfg.id = "test_exp"
+
+    helper = MagicMock()
+    helper.xp.resultspath = tmp_path
+
+    # Avoid side effects after learner_id attachment
+    monkeypatch.setattr(tu, "export_model", MagicMock())
+    monkeypatch.setattr(tu, "save_results_to_db", MagicMock(), raising=False)
+
+    tu.process_experiment_results(
+        tests=tests,
+        all_tags=[{"lr": 1e-5}],
+        config_map={frozenset([("lr", 1e-5)]): cfg},
+        cfg=cfg,
+        helper=helper,
+        learners=[learner],
+        all_weights=[],
+        get_name_fn=lambda tags: "m1",
+    )

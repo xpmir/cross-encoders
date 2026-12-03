@@ -272,7 +272,7 @@ class TokenBatches:
         token_cache: TokenCache,
         batch_size: int,
         device: torch.device,
-        buffer_tokens: int = 4_000_000,
+        buffer_tokens: int = 1_000_000,
         seed: int = 42,
         max_tokens: Optional[int] = None,
     ):
@@ -312,14 +312,16 @@ class TokenBatches:
             chunk_start = 0
             chunk_end = min(self.buffer_tokens, self.total_tokens)
 
+        # Release previous buffer before allocating new chunk to avoid RAM spikes
+        self.buffer = None
+
         # Read contiguous memmap chunk into RAM
         chunk = np.array(self.cache.mmap[chunk_start:chunk_end], copy=True)
         self.dataset_cursor = chunk_end
 
-        # Permute within chunk in RAM
-        num_chunk_tokens = len(chunk)
-        perm = self.rng.permutation(num_chunk_tokens)
-        self.buffer = torch.from_numpy(chunk[perm])
+        # In-place shuffle along axis 0 to eliminate duplicate RAM copies
+        self.rng.shuffle(chunk, axis=0)
+        self.buffer = torch.from_numpy(chunk)
         self.buffer_cursor = 0
 
     def __iter__(self) -> Iterator[torch.Tensor]:

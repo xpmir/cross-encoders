@@ -9,9 +9,14 @@ from xpm_torch.module import ModuleLoader
 from MICE.modeling.mice_v2.modernbert_xpm import SaeConfig as ModernBertSaeConfig
 
 
-def default_hierarchical_cutoffs(k: int) -> List[int]:
-    """Return default power-of-two cutoffs starting at 4 up to k."""
-    return sorted(set([c for c in [4, 8, 16, 32, 64, 128] if c <= k] + [k]))
+def default_hierarchical_cutoffs(k: int, binary: bool = False) -> List[int]:
+    """Return default power-of-two cutoffs.
+
+    For binary SAEs (which operate at smaller k e.g. 2..16), powers of 2 start at 2.
+    For standard SAEs, powers of 2 start at 4 up to k.
+    """
+    candidates = [2, 4, 8, 16, 32, 64, 128] if binary else [4, 8, 16, 32, 64, 128]
+    return sorted(set([c for c in candidates if c <= k] + [k]))
 
 
 class SAERecipeTaskConfig(Config):
@@ -77,6 +82,9 @@ class SAERecipeTaskConfig(Config):
     batch_size: Param[int] = field(default=4096, ignore_default=True)
     """Global token batch size."""
 
+    buffer_tokens: Param[int] = field(default=1_000_000, ignore_default=True)
+    """Number of tokens held in RAM buffer for chunk shuffling."""
+
     lr: Param[float] = field(default=3e-4, ignore_default=True)
     """Peak learning rate for AdamW optimizer."""
 
@@ -120,6 +128,25 @@ class SAERecipeTaskConfig(Config):
     val_strategy: Param[str] = field(default="tail", ignore_default=True)
     """Splitting strategy for validation tokens ('tail' for document-level holdout or 'random')."""
 
+    # Binary SAE and progressive annealing options
+    k_schedule: Param[Optional[str]] = field(default=None, ignore_default=True)
+    """Optional k-annealing schedule during training (e.g., '0.0:16,0.1:8,0.2:4')."""
+
+    scale_coef: Param[float] = field(default=1e-3, ignore_default=True)
+    """Weight coefficient for decoder atom mean squared norm regularizer."""
+
+    tau_init: Param[float] = field(default=10.0, ignore_default=True)
+    """Initial encoder temperature scale for binary SAE."""
+
+    tau_max: Param[float] = field(default=20.0, ignore_default=True)
+    """Maximum upper clamp on encoder temperature scale to avoid sigmoid saturation."""
+
+    clamp_b_enc: Param[float] = field(default=2.0, ignore_default=True)
+    """Maximum absolute bound for encoder bias clamp [-clamp_b_enc, clamp_b_enc]."""
+
+    detached_norm_ste: Param[bool] = field(default=False, ignore_default=True)
+    """Whether to use detached reconstruction norm in the binary gate STE path."""
+
     # Hierarchical (Matryoshka) reconstruction loss
     hierarchical: Param[bool] = field(default=False, ignore_default=True)
     """Whether to compute hierarchical reconstruction loss over nested top-k prefixes."""
@@ -131,6 +158,11 @@ class SAERecipeTaskConfig(Config):
 
     hierarchical_mode: Param[str] = field(default="mean", ignore_default=True)
     """Aggregation mode for hierarchical prefix MSE losses ('mean' or 'sum')."""
+
+    hierarchical_weights: Param[Optional[List[float]]] = field(
+        default=None, ignore_default=True
+    )
+    """Optional explicit weights aligned with hierarchical_cutoffs (overrides hierarchical_mode)."""
 
 
 @configuration()
@@ -157,6 +189,7 @@ class SAERecipeConfig:
 
     # Optimization
     batch_size: GridSearch[int] = 4096
+    buffer_tokens: GridSearch[int] = 1_000_000
     lr: GridSearch[float] = 3e-4
     weight_decay: GridSearch[float] = 0.0
     adam_beta1: GridSearch[float] = 0.9
@@ -174,10 +207,19 @@ class SAERecipeConfig:
     val_batch_size: GridSearch[int] = 4096
     val_strategy: GridSearch[str] = "tail"
 
+    # Binary SAE and progressive annealing options
+    k_schedule: GridSearch[Optional[str]] = None
+    scale_coef: GridSearch[float] = 1e-3
+    tau_init: GridSearch[float] = 10.0
+    tau_max: GridSearch[float] = 20.0
+    clamp_b_enc: GridSearch[float] = 2.0
+    detached_norm_ste: GridSearch[bool] = False
+
     # Hierarchical (Matryoshka) reconstruction loss
     hierarchical: GridSearch[bool] = False
     hierarchical_cutoffs: GridSearch[Optional[List[int]]] = None
     hierarchical_mode: GridSearch[str] = "mean"
+    hierarchical_weights: GridSearch[Optional[List[float]]] = None
 
     sae: Optional["SaeConfig"] = None
     """Optional embedded SaeConfig (used when defined inside recipe in standalone SAE experiments)."""
@@ -197,7 +239,8 @@ class SAERecipeConfig:
         resolved_cutoffs = self.hierarchical_cutoffs
         if self.hierarchical and resolved_cutoffs is None:
             k_val = resolved_sae.k if resolved_sae.k is not None else 32
-            resolved_cutoffs = default_hierarchical_cutoffs(k_val)
+            is_bin = getattr(resolved_sae, "binary", False)
+            resolved_cutoffs = default_hierarchical_cutoffs(k_val, binary=is_bin)
 
         return SAERecipeTaskConfig.C(
             sae=resolved_sae,
@@ -213,6 +256,7 @@ class SAERecipeConfig:
             balance_weight=self.balance_weight,
             balance_temperature=self.balance_temperature,
             batch_size=self.batch_size,
+            buffer_tokens=self.buffer_tokens,
             lr=self.lr,
             weight_decay=self.weight_decay,
             adam_beta1=self.adam_beta1,
@@ -227,9 +271,16 @@ class SAERecipeConfig:
             val_steps=self.val_steps,
             val_batch_size=self.val_batch_size,
             val_strategy=self.val_strategy,
+            k_schedule=self.k_schedule,
+            scale_coef=self.scale_coef,
+            tau_init=self.tau_init,
+            tau_max=self.tau_max,
+            clamp_b_enc=self.clamp_b_enc,
+            detached_norm_ste=self.detached_norm_ste,
             hierarchical=self.hierarchical,
             hierarchical_cutoffs=resolved_cutoffs,
             hierarchical_mode=self.hierarchical_mode,
+            hierarchical_weights=self.hierarchical_weights,
         )
 
     @classmethod
@@ -257,6 +308,9 @@ class SaeConfig:
     normalize_reconstruction: GridSearch[bool] = False
     """Whether to L2-normalize document representations after SAE reconstruction."""
 
+    binary: GridSearch[bool] = False
+    """Whether to use discrete binary activations (g_i = 1.0) in SAE bottleneck."""
+
     recipe: SAERecipeConfig = attr.Factory(SAERecipeConfig)
     """Hyperparameters for SAE pretraining (LightOn SlideOn defaults)."""
 
@@ -270,6 +324,7 @@ class SaeConfig:
             k=self.k,
             backend=self.backend,
             normalize_reconstruction=self.normalize_reconstruction,
+            binary=self.binary,
         )
 
 

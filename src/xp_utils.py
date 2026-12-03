@@ -596,5 +596,34 @@ def build_tagspath(
     return f"{prefix}_{digest}"
 
 
+def add_tensorboard_run(helper, task, logpath: Path) -> None:
+    """Register a task's TensorBoard log directory, truncating on ENAMETOOLONG."""
+    import errno
+    from experimaestro import tagspath
+
+    try:
+        helper.tensorboard_service.add(task, logpath)
+    except OSError as exc:
+        if exc.errno != errno.ENAMETOOLONG:
+            raise
+        raw_tag = (tagspath(task) or "run").replace("/", "-")
+        job_hex = task.__xpm__.identifier.all.hex()[:12]
+        short_name = f"{raw_tag[:200]}_{job_hex}"
+        tb_dir = helper.tensorboard_service.path
+        tb_dir.mkdir(parents=True, exist_ok=True)
+        fallback_link = tb_dir / short_name
+        if not logpath.exists():
+            logpath.mkdir(parents=True, exist_ok=True)
+        if not fallback_link.is_symlink():
+            fallback_link.symlink_to(logpath)
+        logging.warning(
+            "[TensorBoard] Tag path exceeded NAME_MAX (%d bytes); "
+            "created shortened symlink %s -> %s",
+            len(raw_tag),
+            fallback_link.name,
+            logpath,
+        )
+
+
 if __name__ == "__main__":
     main()
