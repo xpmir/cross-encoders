@@ -495,12 +495,16 @@ class TrainSAE(Task):
         else:
             val_tensor = None
 
+        if recipe.epochs < 0:
+            raise ValueError(
+                f"recipe.epochs ({recipe.epochs}) must be >= 0."
+            )
         total_steps = (
             int(train_tokens * recipe.schedule_token_fraction)
             // recipe.batch_size
             * recipe.epochs
         )
-        if total_steps < 1:
+        if recipe.epochs > 0 and total_steps < 1:
             raise ValueError(
                 f"Total training steps ({total_steps}) is < 1. Increase cached tokens or epochs."
             )
@@ -636,10 +640,28 @@ class TrainSAE(Task):
                 f"EffDims={init_val_metrics['effective_dims']:.2f}, "
                 f"FVU={init_val_metrics['fvu']:.4f}"
             )
+            if total_steps == 0:
+                best_val_fvu = init_val_metrics["fvu"]
+                best_step = 0
+                best_dir = self.output_dir / "checkpoint-best"
+                best_dir.mkdir(parents=True, exist_ok=True)
+                model.save_bottleneck_state(best_dir / "sae.safetensors")
+                with (best_dir / "val_metrics.json").open("w") as f:
+                    json.dump({"step": 0, **init_val_metrics}, f, indent=2)
+
+        if total_steps == 0:
+            logger.info(
+                "[TrainSAE] epochs=0 (data-driven init only); skipping pretraining loop."
+            )
 
         # 4. Pretraining Loop
         pending_batch: Optional[torch.Tensor] = first_batch
-        with tqdm(total=total_steps, desc="Training SAE", unit="step") as pbar:
+        with tqdm(
+            total=total_steps,
+            desc="Training SAE",
+            unit="step",
+            disable=(total_steps == 0),
+        ) as pbar:
             for step in range(total_steps):
                 if k_schedule:
                     progress = float(step) / float(max(1, total_steps))

@@ -1,0 +1,106 @@
+id: ablation_micev2_130m_l0_joint_binary_sae_kl_v2
+title: "Mice-130m Joint Binary Top-k SAE Fine-Tuning v2 (sae_lr, freeze_sae_enc, L0-controlled unfreeze)"
+description: >-
+    Follow-up to train_micev2_ettin150m_l0_joint_binary_sae_kl testing lower Phase 2 sae_lr (1.5e-5, 3.0e-5),
+    freeze_sae_enc=true controls, and L0-regularized bottom-layer unfreezing (lambda_reg=0.2, freeze_utility=false).
+
+module: MICE.experiments.micev2_training
+parent: ../_common_mice_v3.yaml
+nb_repetitions: 1
+
+load_from_experiment:
+    id: train_micev2_ettin150m_l0
+base: cross-encoder/ettin-reranker-150m-v1
+n_contextualization_layers: 12
+n_interaction_layers: 4
+
+freeze_bottom_layers: true
+freeze_sae: false
+freeze_sae_enc: false
+freeze_utility: true
+freeze_top_layers: false
+
+add_sae_aux_loss: true
+sae_lr: 1.0e-4
+sae_weight_decay: 0.0
+sae_aux_coef: 0.05
+sae_aux_k: 16
+sae_dead_steps: 1500
+sae_scale_coef: 1.0e-4
+sae_clamp_b_enc: 0.25
+sae_tau_max: 5.0
+
+sae:
+    features: 32768
+    k: 4
+    binary: true
+    backend: native
+    train: true
+    # Matches R5-6 TrainSAE task hash so pretrained k=4 SAE is reused directly
+    requirements: duration=1h & cpu(cores=8, mem=24G) & cuda(mem=40G) * 1
+    recipe:
+        dataset_source: cross_encoder.ettin_reranker_v1_data
+        max_cached_tokens: 10_000_000
+        batch_size: 8000
+        hierarchical: false
+        detached_norm_ste: false
+        epochs: 40
+        lr: 1.5e-3
+        k_schedule: "0.0:8, 0.25:4"
+        warmup_ratio: 0.05
+        scale_coef: 0.0001
+        clamp_b_enc: 0.25
+        tau_init: 3.0
+        tau_max: 5.0
+        aux_k: 16
+        aux_coef: 0.05
+        dead_steps: 1500
+
+recipe:
+    name: infoNCE_LateOn
+    negatives_per_query: 7
+    temperature: 1.0
+    sampled_inbatch_negs: 0
+    kl_weight: 1.0
+    kl_student_temperature: 1.0
+    kl_teacher_temperature: 1.0
+
+learner:
+    optimization:
+        max_epochs: 3000
+        num_warmup_steps: 10000
+        lr: 1.5e-5
+        batch_size: 256
+    requirements: duration=20h & cpu(cores=16, mem=10G) & cuda(mem=50G) * 2
+
+eval_sparsity: true
+evaluation:
+    eval_checkpoint:
+        - last
+        - best
+    all_datasets: false
+    in_domain: false
+    beir13: false
+    beir13_decontaminated: true
+
+grid_search:
+    config_dicts:
+        # 1. Phase 2 sae_lr stability sweep (k=4, M=32k & 64k)
+        - {learner.optimization.max_epochs: 3000, learner.optimization.lr: 1.5e-5, sae.features: 32768, sae.k: 4,  sae.recipe.epochs: 40, sae.recipe.k_schedule: "0.0:8, 0.25:4",   sae.recipe.aux_k: 16, sae.recipe.dead_steps: 1500, sae_aux_k: 16, sae_dead_steps: 1500, freeze_sae_enc: false, add_sae_aux_loss: true,  sae_lr: 1.5e-5}
+        - {learner.optimization.max_epochs: 3000, learner.optimization.lr: 1.5e-5, sae.features: 32768, sae.k: 4,  sae.recipe.epochs: 40, sae.recipe.k_schedule: "0.0:8, 0.25:4",   sae.recipe.aux_k: 16, sae.recipe.dead_steps: 1500, sae_aux_k: 16, sae_dead_steps: 1500, freeze_sae_enc: false, add_sae_aux_loss: true,  sae_lr: 3.0e-5}
+        - {learner.optimization.max_epochs: 3000, learner.optimization.lr: 1.5e-5, sae.features: 65536, sae.k: 4,  sae.recipe.epochs: 40, sae.recipe.k_schedule: "0.0:8, 0.25:4",   sae.recipe.aux_k: 32, sae.recipe.dead_steps: 3000, sae_aux_k: 32, sae_dead_steps: 3000, freeze_sae_enc: false, add_sae_aux_loss: true,  sae_lr: 1.5e-5}
+        - {learner.optimization.max_epochs: 3000, learner.optimization.lr: 1.5e-5, sae.features: 65536, sae.k: 4,  sae.recipe.epochs: 40, sae.recipe.k_schedule: "0.0:8, 0.25:4",   sae.recipe.aux_k: 32, sae.recipe.dead_steps: 3000, sae_aux_k: 32, sae_dead_steps: 3000, freeze_sae_enc: false, add_sae_aux_loss: true,  sae_lr: 3.0e-5}
+
+        # 2. freeze_sae_enc=true controls (W_dec + top layers only, no W_enc STE drift)
+        - {learner.optimization.max_epochs: 3000, learner.optimization.lr: 1.5e-5, sae.features: 32768, sae.k: 4,  sae.recipe.epochs: 40, sae.recipe.k_schedule: "0.0:8, 0.25:4",   sae.recipe.aux_k: 16, sae.recipe.dead_steps: 1500, sae_aux_k: 16, sae_dead_steps: 1500, freeze_sae_enc: true,  add_sae_aux_loss: false, sae_lr: 3.0e-5}
+        - {learner.optimization.max_epochs: 3000, learner.optimization.lr: 1.5e-5, sae.features: 65536, sae.k: 4,  sae.recipe.epochs: 40, sae.recipe.k_schedule: "0.0:8, 0.25:4",   sae.recipe.aux_k: 32, sae.recipe.dead_steps: 3000, sae_aux_k: 32, sae_dead_steps: 3000, freeze_sae_enc: true,  add_sae_aux_loss: false, sae_lr: 3.0e-5}
+        - {learner.optimization.max_epochs: 3000, learner.optimization.lr: 1.5e-5, sae.features: 32768, sae.k: 8,  sae.recipe.epochs: 40, sae.recipe.k_schedule: "0.0:16, 0.25:8",  sae.recipe.aux_k: 16, sae.recipe.dead_steps: 1500, sae_aux_k: 16, sae_dead_steps: 1500, freeze_sae_enc: true,  add_sae_aux_loss: false, sae_lr: 3.0e-5}
+
+        # 3. k=8 and k=16 with lower sae_lr
+        - {learner.optimization.max_epochs: 3000, learner.optimization.lr: 1.5e-5, sae.features: 32768, sae.k: 8,  sae.recipe.epochs: 40, sae.recipe.k_schedule: "0.0:16, 0.25:8",  sae.recipe.aux_k: 16, sae.recipe.dead_steps: 1500, sae_aux_k: 16, sae_dead_steps: 1500, freeze_sae_enc: false, add_sae_aux_loss: true,  sae_lr: 1.5e-5}
+        - {learner.optimization.max_epochs: 3000, learner.optimization.lr: 1.5e-5, sae.features: 32768, sae.k: 8,  sae.recipe.epochs: 40, sae.recipe.k_schedule: "0.0:16, 0.25:8",  sae.recipe.aux_k: 16, sae.recipe.dead_steps: 1500, sae_aux_k: 16, sae_dead_steps: 1500, freeze_sae_enc: false, add_sae_aux_loss: true,  sae_lr: 3.0e-5}
+        - {learner.optimization.max_epochs: 3000, learner.optimization.lr: 1.5e-5, sae.features: 65536, sae.k: 8,  sae.recipe.epochs: 40, sae.recipe.k_schedule: "0.0:16, 0.25:8",  sae.recipe.aux_k: 32, sae.recipe.dead_steps: 3000, sae_aux_k: 32, sae_dead_steps: 3000, freeze_sae_enc: false, add_sae_aux_loss: true,  sae_lr: 1.5e-5}
+        - {learner.optimization.max_epochs: 3000, learner.optimization.lr: 1.5e-5, sae.features: 32768, sae.k: 16, sae.recipe.epochs: 40, sae.recipe.k_schedule: "0.0:32, 0.25:16", sae.recipe.aux_k: 16, sae.recipe.dead_steps: 1500, sae_aux_k: 16, sae_dead_steps: 1500, freeze_sae_enc: false, add_sae_aux_loss: true,  sae_lr: 1.5e-5}
+
+        # 4. SAE pretraining ablation: only 1 pretraining epoch (compare vs 40-epoch run #1)
+        - {learner.optimization.max_epochs: 3000, learner.optimization.lr: 1.5e-5, sae.features: 32768, sae.k: 4,  sae.recipe.epochs: 1,  sae.recipe.k_schedule: "0.0:8, 0.25:4",   sae.recipe.aux_k: 16, sae.recipe.dead_steps: 1500, sae_aux_k: 16, sae_dead_steps: 1500, freeze_sae_enc: false, add_sae_aux_loss: true,  sae_lr: 1.5e-5}

@@ -893,6 +893,7 @@ class BinaryTopKSAEEncoder(nn.Module):
     ]:
         eff_k = min(k if k is not None else self.k, self.num_features)
         if self.training:
+            # Keep train path in fp32 with tau scaling for clean STE sigmoid/log_tau gradients.
             x_norm = torch.nn.functional.normalize(x.float(), p=2, dim=-1, eps=1e-8)
             w_enc_norm = torch.nn.functional.normalize(
                 self.W_enc.weight.float(), p=2, dim=-1, eps=1e-8
@@ -902,8 +903,15 @@ class BinaryTopKSAEEncoder(nn.Module):
                 torch.nn.functional.linear(x_norm, w_enc_norm) + self.W_enc.bias.float()
             )
         else:
+            # Eval path runs matmul in native weight dtype and skips tau (tau > 0 is topk-invariant),
+            # while still row-normalizing W_enc to guarantee train/eval routing parity.
             x_norm = torch.nn.functional.normalize(x, p=2, dim=-1, eps=1e-8)
-            pre_acts = self.W_enc(x_norm.to(self.W_enc.weight.dtype))
+            w_enc_norm = torch.nn.functional.normalize(
+                self.W_enc.weight.float(), p=2, dim=-1, eps=1e-8
+            ).to(self.W_enc.weight.dtype)
+            pre_acts = torch.nn.functional.linear(
+                x_norm.to(w_enc_norm.dtype), w_enc_norm, self.W_enc.bias
+            )
         top_logits, top_indices = torch.topk(pre_acts, k=eff_k, dim=-1, sorted=True)
         if return_logits:
             return top_indices, top_logits, pre_acts

@@ -144,15 +144,15 @@ def test_binary_bottleneck_forward_backward_parity_with_binary_topk_sae():
 
 
 def test_binary_bottleneck_train_eval_and_export_parity():
-    """After training steps, normalize_encoder_weights_() guarantees train/eval forward parity."""
+    """BinaryTopKSAEDocumentBottleneck maintains exact train/eval parity even with drifted W_enc norms."""
     torch.manual_seed(11)
     D, M, K = 32, 64, 4
     bot = BinaryTopKSAEDocumentBottleneck(
         in_features=D, num_features=M, k=K, out_features=D
     )
-    # Perturb W_enc row norms away from 1.0 as happens after AdamW steps
+    # Heavily perturb W_enc row norms away from 1.0 as happens after AdamW steps
     with torch.no_grad():
-        bot.compress.W_enc.weight.mul_(torch.linspace(0.5, 2.0, M).unsqueeze(-1))
+        bot.compress.W_enc.weight.mul_(torch.linspace(0.5, 10.0, M).unsqueeze(-1))
         bot.compress.W_enc.bias.uniform_(-0.2, 0.2)
 
     x = torch.randn(16, D)
@@ -161,12 +161,18 @@ def test_binary_bottleneck_train_eval_and_export_parity():
     out_train = bot.decode((idx_train, g_train))
     assert torch.allclose(g_train, torch.ones_like(g_train), atol=1e-7)
 
-    # Row-normalize W_enc before eval/export
+    # Even BEFORE calling normalize_encoder_weights_(), eval() must match train()
+    bot.eval()
+    idx_eval_unnorm, g_eval_unnorm = bot.encode(x)
+    out_eval_unnorm = bot.decode((idx_eval_unnorm, g_eval_unnorm))
+    assert torch.equal(idx_train, idx_eval_unnorm)
+    assert torch.allclose(out_train, out_eval_unnorm, atol=1e-6)
+
+    # Row-normalize W_enc before export and confirm parity is preserved
     bot.normalize_encoder_weights_()
     row_norms = bot.compress.W_enc.weight.norm(p=2, dim=-1)
     assert torch.allclose(row_norms, torch.ones_like(row_norms), atol=1e-6)
 
-    bot.eval()
     idx_eval, g_eval = bot.encode(x)
     out_eval = bot.decode((idx_eval, g_eval))
 
@@ -272,15 +278,21 @@ def test_binary_sae_regularizer_active_token_masking_auxk_and_step_hook():
     fired_after_mb2 = model.bottleneck._step_fired_mask.clone()
     assert (fired_after_mb2 | fired_after_mb1).equal(fired_after_mb2)
 
-    # Push b_enc and log_tau out of bounds, then run step_hook.after()
+    # Push b_enc, log_tau, and W_enc row norms out of bounds, then run step_hook.after()
     with torch.no_grad():
         model.bottleneck.compress.W_enc.bias.fill_(1.5)
         model.bottleneck.compress.log_tau.fill_(math.log(20.0))
+        model.bottleneck.compress.W_enc.weight.mul_(3.5)
 
     step_hook.after(ctx)
     assert model.bottleneck._step_fired_mask is None
     assert model.bottleneck.compress.W_enc.bias.abs().max().item() <= 0.25 + 1e-6
     assert model.bottleneck.compress.log_tau.item() <= math.log(5.0) + 1e-6
+    w_enc_norms = model.bottleneck.compress.W_enc.weight.norm(p=2, dim=-1)
+    assert torch.allclose(w_enc_norms, torch.ones_like(w_enc_norms), atol=1e-6)
+    metric_names = {m.key for m in ctx.metrics}
+    assert "sae/w_enc_norm_mean" in metric_names
+    assert "sae/w_enc_norm_max" in metric_names
     # Fired latents were reset to 0; unfired latents incremented by 1
     assert (model.bottleneck.steps_since_fired[fired_after_mb2] == 0).all()
     assert (model.bottleneck.steps_since_fired[~fired_after_mb2] >= 1).all()

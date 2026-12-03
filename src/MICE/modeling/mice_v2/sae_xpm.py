@@ -207,6 +207,9 @@ class BinarySAERegularizer(TrainingHook):
                 .item()
             )
             w_dec_norm_mean = W_dec.float().norm(p=2, dim=-1).mean().item()
+            w_enc_norms = bottleneck.compress.W_enc.weight.float().norm(p=2, dim=-1)
+            w_enc_norm_mean = w_enc_norms.mean().item()
+            w_enc_norm_max = w_enc_norms.max().item()
             n_active_batch = int(unique_fired.numel())
 
         info.add_metric(ScalarMetric("sae/cos_sim", cos_sim, 1))
@@ -216,6 +219,8 @@ class BinarySAERegularizer(TrainingHook):
         info.add_metric(ScalarMetric("sae/active_features_batch", n_active_batch, 1))
         info.add_metric(ScalarMetric("sae/tau", tau_val, 1))
         info.add_metric(ScalarMetric("sae/w_dec_norm_mean", w_dec_norm_mean, 1))
+        info.add_metric(ScalarMetric("sae/w_enc_norm_mean", w_enc_norm_mean, 1))
+        info.add_metric(ScalarMetric("sae/w_enc_norm_max", w_enc_norm_max, 1))
 
 
 class BinarySAEStepHook(StepTrainingHook):
@@ -237,7 +242,7 @@ class BinarySAEStepHook(StepTrainingHook):
     dead_steps: Param[int] = field(default=1500)
     """Dead-latent step threshold mirrored to the HF model for conditional logits capture."""
 
-    version: Constant[str] = "1.0.0"
+    version: Constant[str] = "1.1.0"
 
     def before(self, state: TrainerContext) -> None:
         model = _unwrap_hf_model(getattr(state, "model", None))
@@ -273,3 +278,4 @@ class BinarySAEStepHook(StepTrainingHook):
                 self.clamp_b_enc,
                 self.tau_max,
             )
+            bottleneck.normalize_encoder_weights_()

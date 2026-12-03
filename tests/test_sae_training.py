@@ -1627,3 +1627,82 @@ def test_binary_topk_sae_save_and_bottleneck_parity(tmp_path):
 
     assert torch.equal(idx_sae, idx_bn)
     assert torch.allclose(recon_sae, recon_bn, atol=1e-5)
+
+
+def test_train_sae_binary_zero_epochs_data_init(tmp_path):
+    """Verify TrainSAE with epochs=0 saves tied unit-norm data-driven init and rejects epochs < 0."""
+    import pytest
+    import safetensors.torch
+    from MICE.modeling.mice_v2.modernbert_xpm import SaeConfig as ModernBertSaeConfig
+    from MICE.sae.tasks import SAETokenCache, TrainSAE
+    from xpm_torch.configuration import FabricConfiguration
+
+    total_tokens, d_model = 500, 16
+    raw = np.random.randn(total_tokens, d_model).astype(np.float16)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / "tokens.bin").write_bytes(raw.tobytes())
+    (cache_dir / "manifest.json").write_text(
+        json.dumps({"d_model": d_model, "total_tokens": total_tokens})
+    )
+
+    recipe = SAERecipeTaskConfig.C(
+        sae=ModernBertSaeConfig.C(features=32, k=4, binary=True),
+        load_from_experiment="dummy_binary_zero_epoch",
+        batch_size=50,
+        epochs=0,
+        val_tokens=100,
+        val_steps=10,
+        val_batch_size=50,
+        val_strategy="tail",
+    )
+
+    output_dir = tmp_path / "output_zero_epoch"
+    task_obj = TrainSAE.__new__(TrainSAE)
+    task_obj.token_cache = SAETokenCache.C(
+        path=cache_dir, d_model=d_model, total_tokens=total_tokens
+    )
+    task_obj.recipe = recipe
+    task_obj.fabric_config = FabricConfiguration.C(devices="1", precision="32-true")
+    task_obj.output_dir = output_dir
+    task_obj.logpath = tmp_path / "runs_zero_epoch"
+    task_obj.log_steps = 10
+    task_obj.save_steps = 100
+
+    task_obj.execute()
+
+    final_dir = output_dir / "final"
+    best_dir = output_dir / "checkpoint-best"
+    assert (final_dir / "sae.safetensors").exists()
+    assert (best_dir / "sae.safetensors").exists()
+    cfg = json.loads((final_dir / "config.json").read_text())
+    assert cfg["steps"] == 0
+    assert cfg["best_val_step"] == 0
+
+    with safetensors.torch.safe_open(
+        str(final_dir / "sae.safetensors"), framework="pt"
+    ) as f:
+        w_enc = f.get_tensor("head.W_enc").t()  # (M, D)
+        w_dec = f.get_tensor("head.W_dec")  # (M, D)
+    assert torch.allclose(w_enc.norm(p=2, dim=-1), torch.ones(32), atol=1e-5)
+    assert torch.allclose(w_enc, w_dec, atol=1e-5)
+
+    # Negative epochs must raise ValueError
+    bad_recipe = SAERecipeTaskConfig.C(
+        sae=ModernBertSaeConfig.C(features=32, k=4, binary=True),
+        load_from_experiment="dummy_bad",
+        batch_size=50,
+        epochs=-1,
+        val_tokens=0,
+        val_steps=0,
+    )
+    bad_task = TrainSAE.__new__(TrainSAE)
+    bad_task.token_cache = task_obj.token_cache
+    bad_task.recipe = bad_recipe
+    bad_task.fabric_config = FabricConfiguration.C(devices="1", precision="32-true")
+    bad_task.output_dir = tmp_path / "output_bad"
+    bad_task.logpath = tmp_path / "runs_bad"
+    bad_task.log_steps = 10
+    bad_task.save_steps = 100
+    with pytest.raises(ValueError, match="must be >= 0"):
+        bad_task.execute()
