@@ -1,16 +1,16 @@
-id: ablation_micev2_130m_l0reg_v2_recipe_v2
+id: train_micev2_ettin150m_l0_v2
 title: "Mice V2 L0 Reg InfoNCE+KL Pareto Frontier Sweep"
 description:
     Keeps the best tradeoff from abl_ettin150_l0_v2_recipe_v2
     and export the model for a ready to publish checkpoint.
 
 module: MICE.experiments.micev2_training
-parent: ../_common_mice_v3.yaml
+parent: _common_mice_v3.yaml
 nb_repetitions: 1
 export_trained_models: true
 pre_experiment: ""
 
-# Start from already-adapted MICE V2 model
+# Start from already-adapted MICE V2 model with ettin-reranker recipe
 from_experiment: train_micev2_ettin150m_l12+4_v3
 base: cross-encoder/ettin-reranker-150m-v1
 n_contextualization_layers: 12
@@ -32,9 +32,10 @@ recipe:
 
 learner:
     optimization:
+        num_warmup_steps: 10000
         max_epochs: 4000
         batch_size: 192
-        num_warmup_steps: 10000
+        lr: 1.0e-5
     requirements: duration=20h & cpu(cores=16, mem=10G) & cuda(mem=50G) * 2
 
 # Eval only on BEIR13 Decontaminated
@@ -52,27 +53,10 @@ l2_reg: false
 phase2_training: false
 use_hard_concrete: true
 reg_target: u
+utility_bias: 0.0
 temp_schedule: exp
 temp_start: 2.0
 temp_end: 0.1
-utility_bias: 0.0
 
 #Best Tradeoff from abl_ettin150_l0_v2_recipe_v2 : 
-lambda_reg: 0.1
-
-grid_search:
-    config_dicts:
-        # 1-4: Fine lambda_reg sweep across the (0.005, 0.020) transition window at lr=1e-5
-        - {learner.optimization.lr: 1.0e-5, lambda_reg: 0.007}
-        - {learner.optimization.lr: 1.0e-5, lambda_reg: 0.010}
-        # - {learner.optimization.lr: 1.0e-5, lambda_reg: 0.013}
-        # - {learner.optimization.lr: 1.0e-5, lambda_reg: 0.016}
-
-        # # 5: Bridge 0.02 and 0.10 to check if earlier pruning monotonically helps at ~89.5% sparsity
-        # - {learner.optimization.lr: 1.0e-5, lambda_reg: 0.050}
-        # - {learner.optimization.lr: 1.0e-5, lambda_reg: 0.07}
-        # - {learner.optimization.lr: 1.0e-5, lambda_reg: 0.2}
-
-        # # 6-7: Higher LR (2e-5) at mid-transition (0.010) and high-sparsity (0.100)
-        # - {learner.optimization.lr: 2.0e-5, lambda_reg: 0.010}
-        # - {learner.optimization.lr: 2.0e-5, lambda_reg: 0.100}
+lambda_reg: 0.07

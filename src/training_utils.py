@@ -683,6 +683,30 @@ def sync_eval_sparsity_metrics(tests: EvaluationsCollection):
                         )
 
 
+def register_table_viewer_service(helper) -> Optional[Any]:
+    """Register the per-experiment TableViewerService if not already registered."""
+    existing = helper.xp.services.get("tables")
+    if existing is not None:
+        return existing
+    try:
+        from xpm_mlboard.tables import TableViewerService
+
+        return helper.xp.add_service(TableViewerService())
+    except Exception as exc:
+        logging.warning("Could not register TableViewerService: %s", exc)
+        return None
+
+
+def _flatten_table_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Flatten MultiIndex columns to clean string names for Parquet/Perspective."""
+    out = df.reset_index(drop=True)
+    if isinstance(out.columns, pd.MultiIndex):
+        out.columns = [
+            f"{col[0]}_{col[1]}" if col[1] else str(col[0]) for col in out.columns
+        ]
+    return out
+
+
 def process_experiment_results(
     tests: EvaluationsCollection,
     all_tags: list,
@@ -964,28 +988,21 @@ def process_experiment_results(
 
     logging.info(f"Saved aggregated results to {helper.xp.resultspath / 'results.csv'}")
 
-    # Register per-experiment Perspective table viewer service
-    try:
-        from xpm_mlboard.tables import TableViewerService, write_entry
-
-        tables_dir = helper.xp.workdir / "tables"
-        data_dir = tables_dir / "data"
-        data_dir.mkdir(parents=True, exist_ok=True)
-        parquet_path = data_dir / "results.parquet"
-        df_grouped.reset_index(drop=True).to_parquet(parquet_path, index=False)
-        write_entry(
-            tables_dir,
-            {
-                "name": "results",
-                "path": str(parquet_path.resolve()),
-                "format": "parquet",
-                "run": None,
-                "tags": {},
-            },
-        )
-        helper.xp.add_service(TableViewerService(path=tables_dir))
-    except Exception as exc:
-        logging.warning("Could not register TableViewerService: %s", exc)
+    # Register/populate per-experiment Perspective table viewer service
+    tables_service = register_table_viewer_service(helper)
+    if tables_service is not None and tables_service.active:
+        try:
+            data_dir = tables_service.path / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            for table_name, table_df in (
+                ("results", df_grouped),
+                ("raw_results", df_with_aggs),
+            ):
+                parquet_path = data_dir / f"{table_name}.parquet"
+                _flatten_table_columns(table_df).to_parquet(parquet_path, index=False)
+                tables_service.add_table(table_name, parquet_path)
+        except Exception as exc:
+            logging.warning("Could not register tables in TableViewerService: %s", exc)
     logging.info("Experiment completed successfully.")
 
 

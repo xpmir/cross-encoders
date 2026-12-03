@@ -1,0 +1,81 @@
+id: train_micev2_ettin150m_l0_bae
+title: "Mice-150m Joint Binary Top-k SAE Fine-Tuning (k=8)"
+description: >-
+    Keeps the best sparsity-preserving MICE+SAE (k=8) config from
+    ablation_micev2_130m_l0_joint_binary_sae_kl_v2 (BEIR13 Decontaminated nDCG@10=0.5805,
+    sparsity=0.7336 on nano-beir) and exports the model for a ready-to-publish checkpoint.
+
+module: MICE.experiments.micev2_training
+parent: _common_mice_v3.yaml
+nb_repetitions: 1
+export_trained_models: true
+pre_experiment: ""
+
+load_from_experiment:
+    id: train_micev2_ettin150m_l0
+base: cross-encoder/ettin-reranker-150m-v1
+n_contextualization_layers: 12
+n_interaction_layers: 4
+
+freeze_bottom_layers: true
+freeze_sae: false
+freeze_sae_enc: true
+freeze_utility: true
+freeze_top_layers: false
+
+add_sae_aux_loss: false
+sae_lr: 3.0e-5
+sae_weight_decay: 0.0
+
+sae:
+    features: 32768
+    k: 8
+    binary: true
+    backend: native
+    train: true
+    # Matches pretrained k=8 SAE TrainSAE task hash
+    requirements: duration=1h & cpu(cores=8, mem=24G) & cuda(mem=40G) * 1
+    recipe:
+        dataset_source: cross_encoder.ettin_reranker_v1_data
+        max_cached_tokens: 10_000_000
+        batch_size: 8000
+        hierarchical: false
+        detached_norm_ste: false
+        epochs: 40
+        lr: 1.5e-3
+        k_schedule: "0.0:16, 0.25:8"
+        warmup_ratio: 0.05
+        scale_coef: 0.0001
+        clamp_b_enc: 0.25
+        tau_init: 3.0
+        tau_max: 5.0
+        aux_k: 16
+        aux_coef: 0.05
+        dead_steps: 1500
+
+recipe:
+    name: infoNCE_LateOn
+    negatives_per_query: 7
+    temperature: 1.0
+    sampled_inbatch_negs: 0
+    kl_weight: 1.0
+    kl_student_temperature: 1.0
+    kl_teacher_temperature: 1.0
+
+learner:
+    optimization:
+        max_epochs: 3000
+        num_warmup_steps: 10000
+        lr: 1.5e-5
+        batch_size: 256
+    requirements: duration=20h & cpu(cores=16, mem=10G) & cuda(mem=50G) * 2
+
+eval_sparsity: true
+evaluation:
+    eval_checkpoint:
+        - last
+        - best
+    all_datasets: false
+    in_domain: false
+    beir13: false
+    beir13_decontaminated: true

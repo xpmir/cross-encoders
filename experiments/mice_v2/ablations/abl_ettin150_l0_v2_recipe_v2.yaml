@@ -61,14 +61,14 @@ grid_search:
         # 1-4: Fine lambda_reg sweep across the (0.005, 0.020) transition window at lr=1e-5
         - {learner.optimization.lr: 1.0e-5, lambda_reg: 0.007}
         - {learner.optimization.lr: 1.0e-5, lambda_reg: 0.010}
-        # - {learner.optimization.lr: 1.0e-5, lambda_reg: 0.013}
-        # - {learner.optimization.lr: 1.0e-5, lambda_reg: 0.016}
+        - {learner.optimization.lr: 1.0e-5, lambda_reg: 0.013}
+        - {learner.optimization.lr: 1.0e-5, lambda_reg: 0.016}
 
-        # # 5: Bridge 0.02 and 0.10 to check if earlier pruning monotonically helps at ~89.5% sparsity
-        # - {learner.optimization.lr: 1.0e-5, lambda_reg: 0.050}
-        # - {learner.optimization.lr: 1.0e-5, lambda_reg: 0.07}
-        # - {learner.optimization.lr: 1.0e-5, lambda_reg: 0.2}
+        # 5: Bridge 0.02 and 0.10 to check if earlier pruning monotonically helps at ~89.5% sparsity
+        - {learner.optimization.lr: 1.0e-5, lambda_reg: 0.050}
+        - {learner.optimization.lr: 1.0e-5, lambda_reg: 0.07}
+        - {learner.optimization.lr: 1.0e-5, lambda_reg: 0.2}
 
-        # # 6-7: Higher LR (2e-5) at mid-transition (0.010) and high-sparsity (0.100)
-        # - {learner.optimization.lr: 2.0e-5, lambda_reg: 0.010}
-        # - {learner.optimization.lr: 2.0e-5, lambda_reg: 0.100}
+        # 6-7: Higher LR (2e-5) at mid-transition (0.010) and high-sparsity (0.100)
+        - {learner.optimization.lr: 2.0e-5, lambda_reg: 0.010}
+        - {learner.optimization.lr: 2.0e-5, lambda_reg: 0.100}

@@ -46,6 +46,7 @@ from format import (
 from training_utils import (
     build_trainer,
     process_experiment_results,
+    register_table_viewer_service,
     find_checkpoint,
 )
 
@@ -175,6 +176,7 @@ def TrainEvaluateLateInteractionScorer(
     get_model_name_fn: Callable,
 ) -> PaperResults:
     """Generic training and evaluation experiment for late interaction models."""
+    register_table_viewer_service(helper)
     launcher_index = find_launcher(cfg.indexation.requirements)
     long_reqs_index = getattr(cfg.indexation, "long_requirements", None)
     long_launcher_index = find_launcher(long_reqs_index) if long_reqs_index else None

@@ -38,6 +38,7 @@ from format import loss_names, backbone_names_lower
 from training_utils import (
     build_trainer,
     process_experiment_results,
+    register_table_viewer_service,
     find_checkpoint,
     FreezeParameterHook,
 )
@@ -228,6 +229,7 @@ def get_ce_name(model_tags: dict) -> str:
 
 @learning_experiment()
 def run(helper: LearningExperimentHelper, cfg: CE_FineTuning) -> PaperResults:
+    register_table_viewer_service(helper)
     launcher_index = find_launcher(cfg.indexation.requirements)
     long_reqs_index = getattr(cfg.indexation, "long_requirements", None)
     long_launcher_index = find_launcher(long_reqs_index) if long_reqs_index else None

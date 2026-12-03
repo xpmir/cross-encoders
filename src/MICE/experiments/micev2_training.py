@@ -45,6 +45,7 @@ from format import (
 from training_utils import (
     build_trainer,
     process_experiment_results,
+    register_table_viewer_service,
     find_checkpoint,
     resolve_trained_model_loader,
     validate_and_align_config,
@@ -509,6 +510,7 @@ def TrainEvaluateMiceV2(
     get_model_name_fn: Callable,
 ) -> PaperResults:
     """Generic training and evaluation experiment for late interaction models."""
+    register_table_viewer_service(helper)
     launcher_index = find_launcher(cfg.indexation.requirements)
     long_reqs_index = cfg.indexation.long_requirements
     long_launcher_index = find_launcher(long_reqs_index) if long_reqs_index else None
