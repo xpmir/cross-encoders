@@ -33,7 +33,7 @@ recipe:
 learner:
     optimization:
         num_warmup_steps: 10000
-        max_epochs: 4000
+        max_epochs: 4000 # 4k * 100 steps * 24 queries (192 pairs // 8 docs/query) = 9.6M queries (~5.11x the ~1.88M dataset)
         batch_size: 192
         lr: 1.0e-5
     requirements: duration=20h & cpu(cores=16, mem=10G) & cuda(mem=50G) * 2

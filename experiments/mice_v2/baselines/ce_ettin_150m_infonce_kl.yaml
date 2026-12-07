@@ -1,0 +1,44 @@
+id: baseline_ettin150m_infonce_kl
+title: "Training Ettin-150m STCrossEncoder with InfoNCE + KL"
+description:
+    Baseline STCrossEncoder trained with the same infoNCE_LateOn + KL recipe 
+    as the best MICE V2 BEIR13-Decontaminated model (ablation_micev2_130m_l0reg_v2_recipe / ablation_micev2_ettin150m_l12+4_kl_lr_bs_3k).
+
+module: cross_encoders_training.experiment
+parent: ../_common.yaml
+nb_repetitions: 1
+pre_experiment: ""
+max_length: null
+
+scorer_type: stCrossEncoder
+base: cross-encoder/ettin-reranker-150m-v1
+
+preprocessing:
+    requirements: duration=2h & cpu(cores=16, mem=10G) & cuda(mem=16G)
+
+recipe:
+    name: infoNCE_LateOn
+    negatives_per_query: 7
+    temperature: 1.0
+    kl_weight: 1.0
+    kl_student_temperature: 1.0
+    kl_teacher_temperature: 1.0
+    sampled_inbatch_negs: 0
+
+learner:
+    optimization:
+        max_epochs: 3000 # 3k * 100 steps * 24 queries (192 pairs // 8 docs/query) = 7.2M queries (~3.83x the ~1.88M dataset)
+        num_warmup_steps: 10000
+        batch_size: 192
+        lr: 5.0e-6
+        re_no_l2_regularization: ['\.bias$', '(?i)norm']
+    requirements: duration=20h & cpu(cores=16, mem=10G) & cuda(mem=50G) * 2
+
+evaluation:
+    eval_checkpoint:
+        - last
+        - best
+    all_datasets: false
+    in_domain: false
+    beir13: false
+    beir13_decontaminated: true

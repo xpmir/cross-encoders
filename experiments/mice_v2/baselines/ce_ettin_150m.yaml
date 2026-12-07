@@ -1,7 +1,8 @@
 id: baseline_ettin150m_long
 title: "Training Ettin-150m Reranker with MSE"
 description:
-    Configuration for training an ettin-150m model with the MSE_mixedbread_large loss on cross_encoder.ettin_reranker_v1_data.
+    Reproduces cross-encoder/ettin-reranker-150m-v1 (from https://huggingface.co/blog/ettin-reranker) 
+    Training an ettin-150m model with the MSE_mixedbread_large loss on cross_encoder.ettin_reranker_v1_data.
 
 module: cross_encoders_training.experiment
 parent: ../_common.yaml
@@ -22,7 +23,7 @@ scorer_type: stCrossEncoder
 base: jhu-clsp/ettin-encoder-150m
 
 #override _common.yaml
-max_len: null
+max_length: null
 
 evaluation: #default = Minified tests
     all_datasets: false

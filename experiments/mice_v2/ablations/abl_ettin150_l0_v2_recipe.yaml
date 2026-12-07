@@ -65,7 +65,7 @@ grid_search:
               kl_student_temperature: 1.0
               kl_teacher_temperature: 1.0
               sampled_inbatch_negs: 0
-          learner.optimization.max_epochs: 3000
+          learner.optimization.max_epochs: 3000 # 3k * 100 steps * 24 queries (192 pairs // 8 docs/query) = 7.2M queries (~3.83x the ~1.88M dataset)
           learner.optimization.batch_size: 192
           learner.optimization.num_warmup_steps: 10000
           learner.optimization.lr: 5.0e-6
