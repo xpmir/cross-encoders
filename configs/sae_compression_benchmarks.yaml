@@ -1,0 +1,207 @@
+# SAE Feature Compression Benchmark & Quality-vs-Storage Tradeoff Config
+#
+# Parent model: `train_micev2_ettin150m_l0_v2` (67.46% BEIR13 pruning sparsity)
+# Measured BEIR13 Decontaminated nDCG@10 from:
+#   - ablation_micev2_ettin150m_l0_bae_rank_weights (20261207_084140, 32k, unfrozen enc, aux=True, lr=1.5e-5)
+#   - ablation_micev2_ettin150m_l0_bae_token_gate_pareto (20261208_095657, 32k, token L0 gate)
+#
+# Regenerate the interactive dashboard in the Obsidian Vault:
+#   uv run python scripts/sae_compression_tradeoff.py \
+#       --config configs/sae_compression_benchmarks.yaml \
+#       --output .gemini/wiki/Assets/sae_compression_tradeoff.html
+
+defaults:
+  # BEIR13 token pruning sparsity of `train_micev2_ettin150m_l0_v2`.
+  pruning_sparsity: 0.6746
+  # Default document length used for GB / 1M docs conversions.
+  avg_doc_len: 200
+  # Default permutation entropy discount for ordered variants (1.0 = uniform worst-case log2(k!)).
+  perm_entropy_factor: 1.0
+  # Default dataset preset shown on load.
+  default_dataset: "Quora"
+  # Raw document text size references (per ORIGINAL document token, before L0 pruning).
+  # Typical English BPE token ~= 4.5 UTF-8 bytes (~36 bits/orig tok); zstd/gzip (~3x) ~= 1.5 B/orig tok.
+  raw_text_bytes_per_orig_token: 4.5
+  compressed_text_bytes_per_orig_token: 1.5
+  # Uncompressed MICE V2 parent reference (BEIR13 Decontaminated, ettin-150m InfoNCE+KL dense = 0.6058, MSE = 0.6015).
+  uncompressed_baseline:
+    name: "Uncompressed MICE V2 (ettin-150m KL)"
+    ndcg10: 0.6058
+    # Hidden dim 768 in fp16 = 12,288 bits/kept token (1,536 B/kept token).
+    bits_per_kept_token: 12288.0
+
+# Reference `sae-codes` benchmark anchors from the Quora PDF (k=8, M=32,768).
+# Real codes include document offsets and renumbering tables.
+reference_codec:
+  ref_k: 8
+  vocab_features: 32768
+  fixed_feature_bits: 120.0                 # 8 x 15 bits
+  raw_golomb_feature_bits: 106.0            # Raw sorted IDs + Golomb
+  step1_freq_pi2_feature_bits: 68.8         # Step 1: global frequency + pi2
+  step2_per_word_gamma_feature_bits: 28.0   # Step 2: per-word ranking + gamma (values-only: 25.1)
+  token_id_fixed_bits: 16.0                 # Raw 16-bit token ID
+  token_id_pi2_bits: 10.8                   # Frequency-renumbered token ID coded with pi2
+
+# Cross-dataset BEIR `sae-codes` results from the PDF (k=8, features + token ID + tables).
+beir_datasets:
+  - name: "Quora"
+    tokens: 6500000
+    start_bits: 136.0
+    final_bits: 38.8
+  - name: "Touché-2020"
+    tokens: 13600000
+    start_bits: 136.0
+    final_bits: 45.5
+  - name: "TREC-COVID"
+    tokens: 4400000
+    start_bits: 136.0
+    final_bits: 44.6
+  - name: "FiQA"
+    tokens: 1900000
+    start_bits: 136.0
+    final_bits: 51.3
+  - name: "ArguAna"
+    tokens: 400000
+    start_bits: 136.0
+    final_bits: 57.5
+  - name: "SCIDOCS"
+    tokens: 330000
+    start_bits: 136.0
+    final_bits: 63.8
+  - name: "NFCorpus"
+    tokens: 60000
+    start_bits: 136.0
+    final_bits: 88.6
+  - name: "SciFact"
+    tokens: 60000
+    start_bits: 136.0
+    final_bits: 92.1
+
+# SAE modeling variants on `train_micev2_ettin150m_l0_v2` (32k dict, 67.46% pruning sparsity).
+#
+# Supported `variant` types:
+#   - unordered_bae      : Standard Binary Top-k SAE (full set sorting allowed)
+#   - rank_weighted_bae  : Per-rank weighted BAE (must preserve rank permutation)
+#   - rq_bae             : Multi-stage Spherical Residual BAE (`n_stages` unordered groups)
+#   - adaptive_l0_bae    : Hard Concrete L0 per-token adaptive k_t (needs length header)
+#   - continuous_sae     : Continuous Top-k SAE with `mag_bits` quantized magnitudes
+models:
+  # --- Measured Unordered BAE (`rank_w=False`, nano-beir ckpt, 20261207_084140) ---
+  - id: "bae_k4"
+    name: "Unordered BAE (k=4)"
+    variant: "unordered_bae"
+    k: 4
+    ndcg10: 0.5721
+    status: "measured"
+    notes: "l0_v2, 32k, unfrozen enc, aux=True, lr=1.5e-5 (nano-beir: 0.5721, last: 0.5784)."
+
+  - id: "bae_k8"
+    name: "Unordered BAE (k=8)"
+    variant: "unordered_bae"
+    k: 8
+    ndcg10: 0.5830
+    status: "measured"
+    measured_feature_bits:
+      fixed_uint16: 120.0
+      raw_golomb: 106.0
+      step1_freq_pi2: 68.8
+      step2_per_word_gamma: 28.0
+    notes: "l0_v2, 32k, unfrozen enc (nano-beir: 0.5830, last: 0.5824); exact sae-codes Quora anchor."
+
+  - id: "bae_k16"
+    name: "Unordered BAE (k=16)"
+    variant: "unordered_bae"
+    k: 16
+    ndcg10: 0.5914
+    status: "measured"
+    notes: "l0_v2, 32k, unfrozen enc (nano-beir: 0.5914, last: 0.5888)."
+
+  # --- Measured Rank-Weighted BAE (`rank_w=True`, nano-beir ckpt, 20261207_084140) ---
+  - id: "rank_weighted_k4"
+    name: "Rank-Weighted BAE (k=4)"
+    variant: "rank_weighted_bae"
+    k: 4
+    base_ndcg10: 0.5721
+    ndcg10: 0.5813
+    status: "measured"
+    notes: "Measured on l0_v2 (+0.92 pts over Raw k=4); pays up to log2(4!) = 4.6b ordering overhead."
+
+  - id: "rank_weighted_k8"
+    name: "Rank-Weighted BAE (k=8)"
+    variant: "rank_weighted_bae"
+    k: 8
+    base_ndcg10: 0.5830
+    ndcg10: 0.5873
+    status: "measured"
+    notes: "Measured on l0_v2 (+0.43 pts over Raw k=8); pays up to log2(8!) = 15.3b ordering overhead."
+
+  - id: "rank_weighted_k16"
+    name: "Rank-Weighted BAE (k=16)"
+    variant: "rank_weighted_bae"
+    k: 16
+    base_ndcg10: 0.5914
+    ndcg10: 0.5941
+    status: "measured"
+    notes: "Measured on l0_v2 (+0.27 pts over Raw k=16); pays up to log2(16!) = 44.3b ordering overhead."
+
+  # --- Measured Token-Gated L0 BAE (`last` Ep 3000, 20261208_095657, rank_w=True) ---
+  - id: "adaptive_l0_l040"
+    name: "Adaptive L0 Token-Gate (avg k=6.11)"
+    variant: "adaptive_l0_bae"
+    k: 6.11
+    length_header_bits: 3.0
+    base_ndcg10: 0.5721
+    ndcg10: 0.5755
+    status: "measured"
+    notes: "Measured on l0_v2 (lambda=0.40, t=1.0, last Ep 3000; note: gates still 2.66% soft)."
+
+  - id: "adaptive_l0_l030"
+    name: "Adaptive L0 Token-Gate (avg k=7.44)"
+    variant: "adaptive_l0_bae"
+    k: 7.44
+    length_header_bits: 3.2
+    base_ndcg10: 0.5830
+    ndcg10: 0.5766
+    status: "measured"
+    notes: "Measured on l0_v2 (lambda=0.30, t=1.0, last Ep 3000; note: gates still 3.50% soft)."
+
+  # --- Projected / What-If Upgrades (adjustable via HTML sliders) ---
+  - id: "rq_bae_k4_s2"
+    name: "RQ-BAE (k=4, S=2 stages) [proj]"
+    variant: "rq_bae"
+    k: 4
+    n_stages: 2
+    base_ndcg10: 0.5721
+    delta_ndcg10: 0.0100
+    status: "projected"
+    notes: "Unmeasured what-if projection; 2 unordered stages of 2 atoms -> log2(C(4,2)) = 2.6b ordering."
+
+  - id: "rq_bae_k8_s2"
+    name: "RQ-BAE (k=8, S=2 stages) [proj]"
+    variant: "rq_bae"
+    k: 8
+    n_stages: 2
+    base_ndcg10: 0.5830
+    delta_ndcg10: 0.0100
+    status: "projected"
+    notes: "Unmeasured what-if projection; 2 unordered stages of 4 atoms -> log2(C(8,4)) = 6.1b ordering."
+
+  - id: "continuous_int4_k8"
+    name: "Continuous SAE (k=8, int4 mags) [proj]"
+    variant: "continuous_sae"
+    k: 8
+    mag_bits: 4
+    base_ndcg10: 0.5830
+    delta_ndcg10: 0.0090
+    status: "projected"
+    notes: "Unmeasured what-if projection; unordered IDs + 4-bit quantized magnitudes (+32 bits/tok)."
+
+  - id: "continuous_int8_k8"
+    name: "Continuous SAE (k=8, int8 mags) [proj]"
+    variant: "continuous_sae"
+    k: 8
+    mag_bits: 8
+    base_ndcg10: 0.5830
+    delta_ndcg10: 0.0110
+    status: "projected"
+    notes: "Unmeasured what-if projection; unordered IDs + 8-bit quantized magnitudes (+64 bits/tok)."
