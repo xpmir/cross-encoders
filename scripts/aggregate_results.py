@@ -366,6 +366,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--db", type=Path, default=None, help="Path to experiments.sqlite")
     p_diff.set_defaults(func=_cmd_diff)
 
+    # table
+    from generate_results_table import add_table_arguments, run_table_command
+
+    p_table = sub.add_parser(
+        "table",
+        help="Generate final Markdown/LaTeX results table from experiment IDs.",
+    )
+    add_table_arguments(p_table)
+    p_table.set_defaults(func=run_table_command)
+
     return parser
 
 

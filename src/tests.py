@@ -190,81 +190,17 @@ class FilterUnassessedTopics(Task):
 # -----------------------------------------------------------------------------
 # Public Dataset Key Dictionaries (Backwards Compatibility)
 # -----------------------------------------------------------------------------
-
-INDOMAIN_KEYS = {
-    "msmarco_dev": "com.microsoft.msmarco.passage.dev.small",
-    "trec2019": "com.microsoft.msmarco.passage.trec2019.judged",
-    "trec2020": "com.microsoft.msmarco.passage.trec2020.judged",
-}
-
-BEIR_KEYS = {
-    "scifact": "org.beir.scifact.test",
-    "touche": "org.beir.webis.touche2020.v2",
-    "fiqa": "org.beir.fiqa.test",
-    "nfcorpus": "org.beir.nfcorpus.test",
-    "arguana": "org.beir.arguana",
-    "climate_fever": "org.beir.climate.fever",
-    "dbpedia": "org.beir.dbpedia.entity.test",
-    "fever": "org.beir.fever.test",
-    "hotpotqa": "org.beir.hotpotqa.test",
-    "nq": "org.beir.nq",
-    "quora": "org.beir.quora.test",
-    "scidocs": "org.beir.scidocs",
-    "trec_covid": "org.beir.trec.covid",
-}
-
-BEIR13_DECONTAMINATED_KEYS = {
-    "arguana_decontaminated": "ai.lighton.beir_decontaminated.arguana.test",
-    "climate_fever_decontaminated": "ai.lighton.beir_decontaminated.climate_fever.test",
-    "dbpedia_decontaminated": "ai.lighton.beir_decontaminated.dbpedia_entity.test",
-    "fever_decontaminated": "ai.lighton.beir_decontaminated.fever.test",
-    "fiqa_decontaminated": "ai.lighton.beir_decontaminated.fiqa.test",
-    "hotpotqa_decontaminated": "ai.lighton.beir_decontaminated.hotpotqa.test",
-    "nfcorpus_decontaminated": "ai.lighton.beir_decontaminated.nfcorpus.test",
-    "nq_decontaminated": "ai.lighton.beir_decontaminated.nq.test",
-    "quora_decontaminated": "ai.lighton.beir_decontaminated.quora.test",
-    "scidocs_decontaminated": "ai.lighton.beir_decontaminated.scidocs.test",
-    "scifact_decontaminated": "ai.lighton.beir_decontaminated.scifact.test",
-    "touche_decontaminated": "ai.lighton.beir_decontaminated.webis_touche2020.test",
-    "trec_covid_decontaminated": "ai.lighton.beir_decontaminated.trec_covid.test",
-}
-
-LOTTE_KEYS = {
-    "lotte_writing": "edu.stanford.lotte.writing.test.search",
-    "lotte_recreation": "edu.stanford.lotte.recreation.test.search",
-    "lotte_science": "edu.stanford.lotte.science.test.search",
-    "lotte_technology": "edu.stanford.lotte.technology.test.search",
-    "lotte_lifestyle": "edu.stanford.lotte.lifestyle.test.search",
-}
-
-NANO_BEIR_IDS = [
-    "arguana",
-    "climate-fever",
-    "dbpedia-entity",
-    "fever",
-    "fiqa",
-    "hotpotqa",
-    "msmarco",
-    "nfcorpus",
-    "nq",
-    "quora",
-    "scidocs",
-    "scifact",
-    "webis-touche2020",
-]
-
-NANO_BEIR_KEYS = {
-    f"nano_{name}": f"co.huggingface.nano-beir.{name}" for name in NANO_BEIR_IDS
-}
-
-LIMIT_KEYS = {
-    "limit": "co.huggingface.limit",
-    "limit_small": "co.huggingface.limit_small",
-}
-
-ROBUST04_KEYS = {
-    "robust04": "gov.nist.trec.adhoc.robust.2004.withstore",
-}
+from eval_registry import (  # noqa: E402, F401
+    AGGREGATION_SPECS,
+    BEIR13_DECONTAMINATED_KEYS,
+    BEIR_KEYS,
+    INDOMAIN_KEYS,
+    LIMIT_KEYS,
+    LOTTE_KEYS,
+    NANO_BEIR_IDS,
+    NANO_BEIR_KEYS,
+    ROBUST04_KEYS,
+)
 
 
 # -----------------------------------------------------------------------------
@@ -548,66 +484,14 @@ test_registry.register_dict(
 )
 test_registry.register_dict(ROBUST04_KEYS)
 
-# 2. Register aggregations directly from the dictionary keys
-test_registry.register_aggregation(
-    "in_domain",
-    list(INDOMAIN_KEYS.keys()),
-    display_name="In Domain",
-)
-test_registry.register_aggregation(
-    "beir13",
-    list(BEIR_KEYS.keys()),
-    display_name="BEIR13",
-)
-test_registry.register_aggregation(
-    "beir13_decontaminated",
-    list(BEIR13_DECONTAMINATED_KEYS.keys()),
-    display_name="BEIR13 Decontaminated",
-)
-test_registry.register_aggregation(
-    "lotte",
-    list(LOTTE_KEYS.keys()),
-    display_name="Lotte-S",
-    aliases=["lotte_search", "lotte-search"],
-)
-test_registry.register_aggregation(
-    "nano_beir",
-    list(NANO_BEIR_KEYS.keys()),
-    display_name="Nano BEIR",
-)
-test_registry.register_aggregation(
-    "limit",
-    list(LIMIT_KEYS.keys()),
-    display_name="LIMIT",
-)
-test_registry.register_aggregation(
-    "robust04",
-    ["robust04"],
-    display_name="Robust04",
-)
-test_registry.register_aggregation(
-    "minified",
-    [
-        "msmarco_dev",
-        "trec2019",
-        "trec2020",
-        "scifact",
-        "touche",
-        "fiqa",
-        "nfcorpus",
-    ],
-    display_name="minified",
-)
-test_registry.register_aggregation(
-    "paper",
-    ["in_domain", "beir13", "robust04", "lotte"],
-    display_name="Paper Tests",
-)
-test_registry.register_aggregation(
-    "all_datasets",
-    ["beir13", "in_domain", "robust04", "lotte"],
-    display_name="All Datasets",
-)
+# 2. Register aggregations from eval_registry.AGGREGATION_SPECS
+for _agg_name, _members, _display_name, _aliases in AGGREGATION_SPECS:
+    test_registry.register_aggregation(
+        _agg_name,
+        _members,
+        display_name=_display_name,
+        aliases=_aliases or None,
+    )
 
 # Export aggregations dict for format.py / training_utils.py
 aggregations = test_registry.get_display_aggregations()

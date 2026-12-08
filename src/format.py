@@ -2,7 +2,24 @@
 
 import pandas as pd
 
-from tests import NANO_BEIR_KEYS, aggregations, aggregation_hf, test_registry  # noqa: F401
+_LAZY_TESTS_EXPORTS = {
+    "NANO_BEIR_KEYS",
+    "aggregations",
+    "aggregation_hf",
+    "test_registry",
+}
+
+
+def __getattr__(name: str):
+    # Defer importing `tests` (which pulls in torch/matplotlib) until one of its
+    # re-exported symbols is actually requested, keeping host-side imports fast.
+    if name in _LAZY_TESTS_EXPORTS:
+        import tests
+
+        val = getattr(tests, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 ### Some dicts for formatting
 
