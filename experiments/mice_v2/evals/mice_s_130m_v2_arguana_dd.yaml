@@ -13,7 +13,10 @@ from_experiment: Linkup-Platform/Mice-S-130m-v2
 scorer_type: miceV2
 
 # Override default [Q] / [D] prefixes with [D] / [D]
-query_prompt: "[D] "
+query_prompt: 
+  values_list: 
+  - "[D] "
+  - "[Q] "
 doc_prompt: "[D] "
 
 use_plaid: false
