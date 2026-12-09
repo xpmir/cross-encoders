@@ -96,6 +96,24 @@ def add_table_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Optional file path to write the rendered table (prints to stdout otherwise).",
     )
+    parser.add_argument(
+        "--remote-build",
+        action="store_true",
+        help="Trigger remote build on SSH workspace(s) and pull latest results_db before generating table.",
+    )
+    parser.add_argument(
+        "-w",
+        "--workspace",
+        action="append",
+        default=None,
+        help="Experimaestro workspace ID(s) to pull when --remote-build is set (default: mice-jz).",
+    )
+    parser.add_argument(
+        "--remote-repo",
+        type=str,
+        default=None,
+        help="Path to cross-encoders repo on remote host when --remote-build is set.",
+    )
 
 
 def run_table_command(args: argparse.Namespace) -> None:
@@ -121,7 +139,22 @@ def run_table_command(args: argparse.Namespace) -> None:
     if args.bold_best is not None:
         cfg.bold_best = args.bold_best
 
-    display_df, _ = build_results_table(cfg, db_dir=args.db_dir)
+    db_dir = args.db_dir
+    if args.remote_build:
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from aggregate_results import pull_and_register
+
+        tables_root = pull_and_register(
+            args.workspace,
+            local_root=DEFAULT_LOCAL_DB_ROOT,
+            remote_build=True,
+            remote_repo=args.remote_repo,
+        )
+        db_dir = tables_root / "data"
+
+    display_df, _ = build_results_table(cfg, db_dir=db_dir)
 
     if args.format == "md":
         rendered = render_markdown(display_df)

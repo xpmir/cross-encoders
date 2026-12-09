@@ -20,7 +20,8 @@ DEFAULT_DATASETS: tuple[str, ...] = ("beir13_decontaminated", "lotte_search")
 
 DEFAULT_XPS = {
     "train_micev2_ettin150m_l0_v2" : "MICE-S-130m",
-    "baseline_ettin150m_infonce_kl" : "Cross-Encoder Ettin 150M",
+    "baseline_ettin150m_infonce_kl" : "FT Ettin 150M",
+    "eval_scorer_top100" : "Cross-Encoder Ettin 150M",
 }
 
 

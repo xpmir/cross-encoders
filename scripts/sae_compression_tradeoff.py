@@ -240,7 +240,7 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
     }}
     .plot-box {{
       width: 100%;
-      min-height: 460px;
+      min-height: 780px;
     }}
     .breakdown-box {{
       width: 100%;
@@ -691,8 +691,33 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
       document.getElementById("summary-banner").textContent =
         `Dataset: ${{ds.name}} (${{(ds.tokens/1e6).toFixed(2)}}M tok) · Raw text: ${{rawTextX.toFixed(1)}} ${{uSuffix}} (zstd: ${{zstdTextX.toFixed(1)}} ${{uSuffix}}) · Pareto: ${{frontier.length}}`;
 
-      // 1. Pareto Plot
-      const traces = [];
+      function wrapPlotLabel(name, scheme, schemeMode) {{
+        let label = name
+          .replace("Unordered ", "")
+          .replace("Adaptive L0 Token-Gate ", "L0 ")
+          .replace("40-ep Warm-Start ", "40ep ")
+          .replace("1-ep ", "1ep ")
+          .replace("Rank-Weighted BAE ", "Rank-W ")
+          .replace("Continuous SAE ", "Cont ")
+          .replace(" [proj]", "");
+        if (schemeMode === "compare_all") {{
+          label += "<br>[" + SCHEME_LABELS[scheme] + "]";
+        }} else if (label.length > 16 && label.includes(" (")) {{
+          label = label.replace(" (", "<br>(");
+        }}
+        return label;
+      }}
+
+      // 1. Pareto Plot — push Pareto Frontier line FIRST so it renders behind markers
+      const traces = [{{
+        type: "scatter",
+        mode: "lines",
+        name: "Pareto Frontier",
+        x: frontier.map(r => getX(r, state.unit)),
+        y: frontier.map(r => r.ndcg10),
+        line: {{ color: "#22c55e", width: 2.5, dash: "solid" }},
+        hoverinfo: "skip"
+      }}];
       for (const [variant, meta] of Object.entries(VARIANT_META)) {{
         const vRows = rows.filter(r => r.model.variant === variant);
         if (vRows.length === 0) continue;
@@ -702,11 +727,12 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
           name: meta.label,
           x: vRows.map(r => getX(r, state.unit)),
           y: vRows.map(r => r.ndcg10),
-          text: vRows.map(r => state.schemeMode === "compare_all"
-            ? `${{r.model.id}} (${{SCHEME_LABELS[r.scheme]}})`
-            : r.model.name.replace("Unordered ", "").replace(" (k=", " k=").replace(")", "")),
+          text: vRows.map(r => wrapPlotLabel(r.model.name, r.scheme, state.schemeMode)),
           textposition: "top center",
-          textfont: {{ size: 10, color: "#cbd5e1" }},
+          textfont: {{
+            size: 10,
+            color: vRows.map(r => r.model.status === "projected" ? "#fb7185" : "#cbd5e1")
+          }},
           marker: {{
             size: vRows.map(r => r.model.status === "measured" ? 12 : 10),
             color: meta.color,
@@ -726,17 +752,6 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
           )
         }});
       }}
-
-      // Pareto envelope line
-      traces.push({{
-        type: "scatter",
-        mode: "lines",
-        name: "Pareto Frontier",
-        x: frontier.map(r => getX(r, state.unit)),
-        y: frontier.map(r => r.ndcg10),
-        line: {{ color: "#22c55e", width: 2.5, dash: "solid" }},
-        hoverinfo: "skip"
-      }});
 
       const ub = CONFIG.defaults.uncompressed_baseline;
       const allXs = rows.map(r => getX(r, state.unit));
@@ -788,10 +803,11 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
       }}
 
       Plotly.react("pareto-plot", traces, {{
+        height: 780,
         paper_bgcolor: "rgba(0,0,0,0)",
         plot_bgcolor: "#0f172a",
         font: {{ color: "#e2e8f0" }},
-        margin: {{ l: 64, r: 24, t: 24, b: 56 }},
+        margin: {{ l: 64, r: 24, t: 28, b: 56 }},
         xaxis: {{ title: unitLabel(state.unit), gridcolor: "#1e293b", range: [minX, maxX] }},
         yaxis: {{ title: "BEIR13 Decontaminated nDCG@10", gridcolor: "#1e293b", range: [minY, maxY] }},
         legend: {{ orientation: "h", y: -0.18 }},

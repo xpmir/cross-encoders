@@ -4,6 +4,7 @@
 # Measured BEIR13 Decontaminated nDCG@10 from:
 #   - ablation_micev2_ettin150m_l0_bae_rank_weights (20261207_084140, 32k, unfrozen enc, aux=True, lr=1.5e-5)
 #   - ablation_micev2_ettin150m_l0_bae_token_gate_pareto (20261208_095657, 32k, token L0 gate)
+#   - ablation_micev2_ettin150m_l0_bae_token_gate_anneal (20261208_202338, 65k, 40-ep L0 warm-start)
 #
 # Regenerate the interactive dashboard in the Obsidian Vault:
 #   uv run python scripts/sae_compression_tradeoff.py \
@@ -144,26 +145,46 @@ models:
     status: "measured"
     notes: "Measured on l0_v2 (+0.27 pts over Raw k=16); pays up to log2(16!) = 44.3b ordering overhead."
 
-  # --- Measured Token-Gated L0 BAE (`last` Ep 3000, 20261208_095657, rank_w=True) ---
+  # --- Measured Token-Gated L0 BAE (20261208_095657 & 20261208_202338) ---
+  - id: "adaptive_l0_ep40_k5"
+    name: "Adaptive L0 Token-Gate 40-ep Warm-Start (avg k=5.00)"
+    variant: "adaptive_l0_bae"
+    k: 5.00
+    length_header_bits: 2.9
+    base_ndcg10: 0.5721
+    ndcg10: 0.5909
+    status: "measured"
+    notes: "token_gate_anneal (20261208_202338, ep=40 L0 warm-start, M=65k, rw=True, last=0.5908, nano-beir=0.5909)."
+
+  - id: "adaptive_l0_ep1_k433"
+    name: "Adaptive L0 Token-Gate 1-ep (avg k=4.33)"
+    variant: "adaptive_l0_bae"
+    k: 4.33
+    length_header_bits: 2.8
+    base_ndcg10: 0.5721
+    ndcg10: 0.5737
+    status: "measured"
+    notes: "token_gate_anneal (20261208_202338, ep=1, M=65k, lambda=0.40, exp, anneal=100k, last Ep 3000)."
+
   - id: "adaptive_l0_l040"
-    name: "Adaptive L0 Token-Gate (avg k=6.11)"
+    name: "Adaptive L0 Token-Gate 1-ep (avg k=6.11)"
     variant: "adaptive_l0_bae"
     k: 6.11
     length_header_bits: 3.0
     base_ndcg10: 0.5721
     ndcg10: 0.5755
     status: "measured"
-    notes: "Measured on l0_v2 (lambda=0.40, t=1.0, last Ep 3000; note: gates still 2.66% soft)."
+    notes: "token_gate_pareto (20261208_095657, ep=1, M=32k, lambda=0.40, t=1.0, last Ep 3000)."
 
   - id: "adaptive_l0_l030"
-    name: "Adaptive L0 Token-Gate (avg k=7.44)"
+    name: "Adaptive L0 Token-Gate 1-ep (avg k=7.44)"
     variant: "adaptive_l0_bae"
     k: 7.44
     length_header_bits: 3.2
     base_ndcg10: 0.5830
     ndcg10: 0.5766
     status: "measured"
-    notes: "Measured on l0_v2 (lambda=0.30, t=1.0, last Ep 3000; note: gates still 3.50% soft)."
+    notes: "token_gate_pareto (20261208_095657, ep=1, M=32k, lambda=0.30, t=1.0, last Ep 3000)."
 
   # --- Projected / What-If Upgrades (adjustable via HTML sliders) ---
   - id: "rq_bae_k4_s2"

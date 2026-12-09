@@ -106,23 +106,45 @@ def _cmd_build(args: argparse.Namespace) -> None:
     )
 
 
-def _cmd_pull(args: argparse.Namespace) -> None:
-    workspaces = args.workspace or ["mice-jz"]
-    local_root = Path(args.local_root)
+def pull_and_register(
+    workspaces: list[str] | None = None,
+    *,
+    local_root: Path = DEFAULT_LOCAL_DB_ROOT,
+    remote_build: bool = False,
+    remote_repo: str | None = None,
+) -> Path:
+    """Pull results_db from remote workspace(s) and register Perspective/Parquet tables."""
+    ws_ids = workspaces or ["mice-jz"]
+    local_root = Path(local_root)
     ws_dirs: list[Path] = []
-    for ws_id in workspaces:
+    for ws_id in ws_ids:
         ws_dir = pull_workspace_db(
             ws_id,
             local_root=local_root,
-            remote_build=args.remote_build,
-            remote_repo=args.remote_repo,
+            remote_build=remote_build,
+            remote_repo=remote_repo,
         )
         ws_dirs.append(ws_dir)
 
     tables_root = register_perspective_tables(
         ws_dirs, tables_root=local_root / "tables"
     )
-    print(f"Pulled {len(ws_dirs)} workspace(s) and registered Perspective tables in {tables_root}")
+    logger.info(
+        "Pulled %d workspace(s) and registered Perspective tables in %s",
+        len(ws_dirs),
+        tables_root,
+    )
+    return tables_root
+
+
+def _cmd_pull(args: argparse.Namespace) -> None:
+    tables_root = pull_and_register(
+        args.workspace,
+        local_root=Path(args.local_root),
+        remote_build=args.remote_build,
+        remote_repo=args.remote_repo,
+    )
+    print(f"Pulled workspace(s) and registered Perspective tables in {tables_root}")
 
     if args.serve:
         _launch_perspective(tables_root, host=args.host, port=args.port)
