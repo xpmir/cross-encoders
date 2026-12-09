@@ -968,3 +968,141 @@ def test_none_tag_and_aggregate_blank_nested_tag_matching(tmp_path: Path, caplog
     mean_df = load_results(ws / "results_db", table="mean", dataset="BEIR13 Decontaminated")
     assert len(mean_df) == 1
     assert mean_df.iloc[0]["lr"] == pytest.approx(1e-4)
+
+
+def test_eval_only_experiment_uses_results_csv_fallback(tmp_path: Path, caplog):
+    """Evaluation-only runs (e.g. Evaluation.experiment) only write results/results.csv and have no Learner."""
+    ws = tmp_path / "micev2"
+    run_dir = ws / "experiments" / "eval_scorer_top100" / "20261208_120000"
+    (run_dir / "results").mkdir(parents=True)
+    (ws / "experiments" / "eval_scorer_top100" / "current").symlink_to("20261208_120000")
+
+    (run_dir / "status.json").write_text(
+        json.dumps({"started": "2026-12-08T12:00:00", "ended": "2026-12-08T13:00:00", "status": "done"}),
+        encoding="utf-8",
+    )
+    (run_dir / "environ.json").write_text(
+        json.dumps({"git_commit": "abc123", "git_branch": "victor"}),
+        encoding="utf-8",
+    )
+
+    scorer_id = "s" * 64
+    ret_id = "r" * 64
+    fs_ret_id = "f" * 64
+    eval_scorer_job = "e1" + "0" * 62
+    eval_fs_job = "e2" + "0" * 62
+
+    objects = [
+        {
+            "id": 1,
+            "identifier": scorer_id,
+            "type": "STCrossEncoder",
+            "fields": {"hf_id": "cross-encoder/ettin-reranker-400m-v1"},
+        },
+        {
+            "id": 2,
+            "identifier": ret_id,
+            "type": "xpmir.rankers.TwoStageRetriever",
+            "fields": {"scorer": {"type": "python", "value": 1}},
+        },
+        {
+            "id": 3,
+            "identifier": fs_ret_id,
+            "type": "xpmir.rankers.SparseRetriever",
+            "fields": {},
+        },
+        {
+            "id": 4,
+            "identifier": eval_scorer_job,
+            "type": "xpmir.evaluation.Evaluate",
+            "fields": {"retriever": {"type": "python", "value": 2}},
+            "init-tasks": [],
+        },
+        {
+            "id": 5,
+            "identifier": eval_fs_job,
+            "type": "xpmir.evaluation.Evaluate",
+            "fields": {"retriever": {"type": "python", "value": 3}},
+            "init-tasks": [],
+        },
+    ]
+    _write_jsonl(run_dir / "objects.jsonl", objects)
+
+    jobs = [
+        {
+            "job_id": eval_scorer_job,
+            "task_id": "xpmir.evaluation.Evaluate",
+            "tags": {
+                "dataset": "fiqa_decontaminated",
+                "first_stage": "naver/splade-v3-distilbert",
+                "scorer": "cross-encoder/ettin-reranker-400m-v1",
+                "scorer_type": "st",
+            },
+        },
+        {
+            "job_id": eval_fs_job,
+            "task_id": "xpmir.evaluation.Evaluate",
+            "tags": {
+                "dataset": "fiqa_decontaminated",
+                "first_stage": "naver/splade-v3-distilbert",
+            },
+        },
+    ]
+    _write_jsonl(run_dir / "jobs.jsonl", jobs)
+
+    # Write results/results.csv ONLY (no raw_results.csv)
+    pd.DataFrame(
+        [
+            {
+                "dataset": "fiqa_decontaminated",
+                "first_stage": "naver/splade-v3-distilbert",
+                "scorer": "cross-encoder/ettin-reranker-400m-v1",
+                "scorer_type": "st",
+                "nDCG@10": 0.5612,
+                "RR@10": 0.6100,
+            },
+            {
+                "dataset": "BEIR13 Decontaminated",
+                "first_stage": "naver/splade-v3-distilbert",
+                "scorer": "cross-encoder/ettin-reranker-400m-v1",
+                "scorer_type": "st",
+                "nDCG@10": 0.6050,
+                "RR@10": 0.6500,
+            },
+            {
+                "dataset": "fiqa_decontaminated",
+                "first_stage": "naver/splade-v3-distilbert",
+                "scorer": "",
+                "scorer_type": "",
+                "nDCG@10": 0.3878,
+                "RR@10": 0.4559,
+            },
+            {
+                "dataset": "BEIR13 Decontaminated",
+                "first_stage": "naver/splade-v3-distilbert",
+                "scorer": "",
+                "scorer_type": "",
+                "nDCG@10": 0.5159,
+                "RR@10": 0.5699,
+            },
+        ]
+    ).to_csv(run_dir / "results" / "results.csv", index=False)
+
+    refs = discover_latest_runs(ws / "experiments")
+    assert len(refs) == 1
+    assert refs[0].experiment_id == "eval_scorer_top100"
+    assert refs[0].raw_csv_path.name == "results.csv"
+
+    with caplog.at_level(logging.WARNING):
+        summary = build_workspace_db(ws)
+
+    assert summary["experiments_ingested"] == 1
+    assert summary["raw_rows"] == 4
+    assert not any("could not be matched" in rec.message for rec in caplog.records)
+
+    mean_df = load_results(ws / "results_db", table="mean", dataset="BEIR13 Decontaminated")
+    assert len(mean_df) == 2
+    by_cls = mean_df.set_index("scorer_class")
+    assert by_cls.loc["STCrossEncoder", "nDCG@10"] == pytest.approx(0.6050)
+    assert by_cls.loc["STCrossEncoder", "hf_id"] == "cross-encoder/ettin-reranker-400m-v1"
+    assert by_cls.loc["FirstStageBaseline", "nDCG@10"] == pytest.approx(0.5159)

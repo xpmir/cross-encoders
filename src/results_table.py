@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
 import json
 import logging
 from pathlib import Path
+import re
 from typing import Any, Sequence
 
 import pandas as pd
@@ -391,6 +393,47 @@ def build_results_table(
 def render_markdown(display_df: pd.DataFrame) -> str:
     """Render a formatted results DataFrame as a GitHub-flavored Markdown table."""
     return display_df.to_markdown(index=False)
+
+
+_RESULTS_HEADING_RE = re.compile(r"^(#{2,6})\s+.*Results\b.*$", re.MULTILINE)
+_NEXT_HEADING_RE = re.compile(r"^#{1,6}\s+", re.MULTILINE)
+_FRONTMATTER_UPDATED_RE = re.compile(r"^(updated:\s*).*$", re.MULTILINE)
+
+
+def update_wiki_results_section(
+    wiki_path: Path,
+    rendered_md: str,
+    *,
+    metric: str = "nDCG@10",
+) -> None:
+    """Replace the `##* Results` section in an Obsidian wiki note with ``rendered_md``."""
+    path = Path(wiki_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Wiki note not found: {path}")
+
+    content = path.read_text(encoding="utf-8")
+    match = _RESULTS_HEADING_RE.search(content)
+    if match is None:
+        raise ValueError(
+            f"No Markdown heading matching '##... Results' found in {path}"
+        )
+
+    section_start = match.end()
+    next_heading = _NEXT_HEADING_RE.search(content, pos=section_start)
+    section_end = next_heading.start() if next_heading is not None else len(content)
+
+    replacement_body = f"\n\nMetric: `{metric}` ($\\times 100$).\n\n{rendered_md.rstrip()}\n"
+    if next_heading is not None:
+        replacement_body += "\n"
+
+    updated_content = content[:section_start] + replacement_body + content[section_end:]
+    updated_content = _FRONTMATTER_UPDATED_RE.sub(
+        rf"\g<1>{date.today().isoformat()}",
+        updated_content,
+        count=1,
+    )
+    path.write_text(updated_content, encoding="utf-8")
+    logger.info("Updated Results section in %s", path)
 
 
 def render_latex(display_df: pd.DataFrame, *, caption: str = "Results", label: str = "tab:results") -> str:

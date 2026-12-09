@@ -15,6 +15,7 @@ from results_table import (
     parse_xp_specs,
     render_latex,
     render_markdown,
+    update_wiki_results_section,
 )
 
 
@@ -227,3 +228,23 @@ def test_exclude_first_stage_and_missing_xp_raises() -> None:
 
     with pytest.raises(ValueError, match="nonexistent_xp"):
         build_results_table(TableConfig(experiments={"nonexistent_xp": None}), df_mean=df_mean)
+
+
+def test_update_wiki_results_section(tmp_path: Path) -> None:
+    wiki_file = tmp_path / "Results_table.md"
+    wiki_file.write_text(
+        "---\nupdated: 2026-12-08\n---\n\n# Final Results\nIntro\n\n"
+        "### Final Results \n\nOLD TABLE\n\n## Next Section\nKeep me\n",
+        encoding="utf-8",
+    )
+    update_wiki_results_section(wiki_file, "| Model | Fi* |\n| :--- | :--- |\n| A | 50.0 |", metric="nDCG@10")
+    updated = wiki_file.read_text(encoding="utf-8")
+    assert "OLD TABLE" not in updated
+    assert "| A | 50.0 |" in updated
+    assert "## Next Section\nKeep me" in updated
+    assert "updated: 2026-12-08" not in updated
+
+    bad_file = tmp_path / "bad.md"
+    bad_file.write_text("# No results heading here\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Results"):
+        update_wiki_results_section(bad_file, "| A |")

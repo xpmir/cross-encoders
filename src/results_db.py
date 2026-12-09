@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 # Constants & Schema Definitions
 # ---------------------------------------------------------------------------
 
-DEFAULT_REMOTE_REPO = "/lustre/fsn1/projects/rech/cdt/uqo57sk/code/cross-encoders"
+DEFAULT_REMOTE_REPO = "/lustre/fsn1/projects/rech/cdt/uqo57sk/code/agents/cross-encoders"
 DEFAULT_LOCAL_DB_ROOT = Path("local/results_db")
 
 DB_FILENAME = "experiments.sqlite"
@@ -254,15 +254,27 @@ class ParsedExperimentRun:
 # ---------------------------------------------------------------------------
 
 
+def _find_results_csv(run_dir: Path) -> Path | None:
+    """Return ``results/raw_results.csv`` if present, else ``results/results.csv``."""
+    results_dir = run_dir / "results"
+    raw_csv = results_dir / "raw_results.csv"
+    if raw_csv.is_file():
+        return raw_csv
+    eval_csv = results_dir / "results.csv"
+    if eval_csv.is_file():
+        return eval_csv
+    return None
+
+
 def discover_latest_runs(experiments_root: Path) -> list[ExperimentRunRef]:
-    """Discover the latest run containing ``results/raw_results.csv`` per experiment.
+    """Discover the latest run containing ``results/raw_results.csv`` or ``results/results.csv`` per experiment.
 
     Preference order per experiment directory:
-    1. ``current/results/raw_results.csv`` (resolving ``current`` symlink for ``run_id``)
-    2. Newest timestamped ``YYYYMMDD_HHMMSS`` directory containing ``results/raw_results.csv``
+    1. ``current/results/raw_results.csv`` (or ``current/results/results.csv`` for eval-only runs)
+    2. Newest timestamped ``YYYYMMDD_HHMMSS`` directory containing ``results/raw_results.csv`` or ``results/results.csv``
 
-    Experiments without ``raw_results.csv`` are skipped (logged at INFO/DEBUG).
-    Runs that have ``raw_results.csv`` but lack ``objects.jsonl`` or ``jobs.jsonl``
+    Experiments without either CSV are skipped (logged at DEBUG).
+    Runs that have a results CSV but lack ``objects.jsonl`` or ``jobs.jsonl``
     log a ``WARNING`` and are skipped.
     """
     if not experiments_root.is_dir():
@@ -280,10 +292,13 @@ def discover_latest_runs(experiments_root: Path) -> list[ExperimentRunRef]:
 
         selected_dir: Path | None = None
         selected_run_id: str | None = None
+        selected_csv: Path | None = None
 
         cur_dir = xp_dir / "current"
-        if (cur_dir / "results" / "raw_results.csv").is_file():
+        cur_csv = _find_results_csv(cur_dir)
+        if cur_csv is not None:
             selected_dir = cur_dir
+            selected_csv = cur_csv
             resolved = cur_dir.resolve()
             selected_run_id = (
                 resolved.name if RUN_ID_RE.match(resolved.name) else "current"
@@ -295,17 +310,28 @@ def discover_latest_runs(experiments_root: Path) -> list[ExperimentRunRef]:
                 reverse=True,
             )
             for cand in ts_dirs:
-                if (cand / "results" / "raw_results.csv").is_file():
+                cand_csv = _find_results_csv(cand)
+                if cand_csv is not None:
                     selected_dir = cand
+                    selected_csv = cand_csv
                     selected_run_id = cand.name
                     break
 
-        if selected_dir is None or selected_run_id is None:
+        if selected_dir is None or selected_run_id is None or selected_csv is None:
             skipped_no_raw += 1
             logger.debug(
-                "Skipping experiment %s: no results/raw_results.csv found", xp_dir.name
+                "Skipping experiment %s: no results/raw_results.csv or results/results.csv found",
+                xp_dir.name,
             )
             continue
+
+        if selected_csv.name != "raw_results.csv":
+            logger.debug(
+                "Using %s for evaluation-only experiment %s/%s",
+                selected_csv.name,
+                xp_dir.name,
+                selected_run_id,
+            )
 
         objects_path = selected_dir / "objects.jsonl"
         jobs_path = selected_dir / "jobs.jsonl"
@@ -325,7 +351,7 @@ def discover_latest_runs(experiments_root: Path) -> list[ExperimentRunRef]:
                 experiment_id=xp_dir.name,
                 run_id=selected_run_id,
                 run_dir=selected_dir,
-                raw_csv_path=selected_dir / "results" / "raw_results.csv",
+                raw_csv_path=selected_csv,
             )
         )
 
@@ -1069,11 +1095,11 @@ def parse_experiment_run(
             # (e.g. `features`, `model` from nested tasks) blank. Match on non-empty tags,
             # preferring non-baseline jobs when `base` is present and baseline jobs when `base` is blank.
             non_empty = {c: v for c, v in zip(model_tag_cols, sig) if v != ""}
-            row_has_base = bool(non_empty.get("base"))
+            row_has_scorer = bool(non_empty.get("base") or non_empty.get("scorer"))
             cands = [
                 job
                 for j_tags, job in unique_model_jobs
-                if bool(j_tags.get("base")) == row_has_base
+                if bool(j_tags.get("base") or j_tags.get("scorer")) == row_has_scorer
                 and all(j_tags.get(c, "") == v for c, v in non_empty.items())
             ]
             if len(cands) == 1:

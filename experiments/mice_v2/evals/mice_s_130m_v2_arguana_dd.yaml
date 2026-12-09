@@ -1,0 +1,28 @@
+id: eval_mice_s_130m_v2_arguana_dd
+title: mice_s_130m_v2_arguana_dd
+description: Evaluate Linkup-Platform/Mice-S-130m-v2 on arguana_decontaminated with [D] / [D] prefixes instead of the default [Q] / [D] prefixes
+
+parent: ../_common_eval.yaml
+module: Evaluation.experiment
+pre_experiment: pre_experiment
+
+# First stage: splade-v3
+retriever: naver/splade-v3-distilbert
+
+from_experiment: Linkup-Platform/Mice-S-130m-v2
+scorer_type: miceV2
+
+# Override default [Q] / [D] prefixes with [D] / [D]
+query_prompt: "[D] "
+doc_prompt: "[D] "
+
+use_plaid: false
+include_recall_100: true
+
+evaluation:
+  in_domain: false
+  beir13: false
+  beir13_decontaminated: false
+  lotte_search: false
+  datasets:
+    - arguana_decontaminated

@@ -31,6 +31,7 @@ from results_table import (  # noqa: E402
     parse_xp_specs,
     render_latex,
     render_markdown,
+    update_wiki_results_section,
 )
 
 logger = logging.getLogger("generate_results_table")
@@ -114,6 +115,17 @@ def add_table_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Path to cross-encoders repo on remote host when --remote-build is set.",
     )
+    parser.add_argument(
+        "--update-wiki",
+        action="store_true",
+        help="Update the `##* Results` section in .gemini/wiki/Results_table.md with the generated Markdown table.",
+    )
+    parser.add_argument(
+        "--wiki-path",
+        type=Path,
+        default=REPO_ROOT / ".gemini" / "wiki" / "Results_table.md",
+        help="Path to the Obsidian wiki note to update when --update-wiki is set.",
+    )
 
 
 def run_table_command(args: argparse.Namespace) -> None:
@@ -169,6 +181,11 @@ def run_table_command(args: argparse.Namespace) -> None:
         logger.info("Wrote %s table (%d rows) to %s", args.format, len(display_df), args.out)
     else:
         print(rendered)
+
+    if args.update_wiki:
+        if args.format != "md":
+            raise ValueError("--update-wiki requires --format md")
+        update_wiki_results_section(args.wiki_path, rendered, metric=cfg.metric)
 
 
 def build_parser() -> argparse.ArgumentParser:
