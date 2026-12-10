@@ -12,6 +12,7 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
+from matplotlib.patches import Rectangle
 from matplotlib.legend_handler import HandlerTuple
 from matplotlib.ticker import FuncFormatter
 import pandas as pd
@@ -37,24 +38,47 @@ DEFAULT_URL = (
     "103NSCbgBucaat2M8eQS7nrPYuFuBNIZKWme4ASNkUk0/edit?gid=1470966267#gid=1470966267"
 )
 
-FONT_SIZE = 14
+FONT_SIZE = 15
 FIG_SIZE = (8, 7)
 
-SIZE_CLASSES = ["32m", "68m", "150m", "400m", "lateOn-unsup", "other"]
+SIZE_CLASSES = ["32m", "68m", "150m", "400m", "lateOn-unsup", "distilbert", "other"]
 
 SIZE_COLORS = {
     "32m": "#f29f28",
     "68m": "#d6191b",
     "150m": "#221199",
     "400m": "#dfb428",
-    "lateOn-unsup": "#16a085",
+    "lateOn-unsup": "#145a32",
+    "distilbert": "#16a085",
     "other": "#7f8c8d",
 }
+
+adjust_text_kwargs = {
+        "force_text": (0.25, 0.35),   # gentler collision repulsion
+        "force_static": (0.05, 0.08),
+        "force_pull": (0.15, 0.08),   # pull labels back toward their points
+        "expand": (0.15, 0.1),       # modest label spacing
+        "max_move": (2, 1.2),           # smaller adjustment steps
+        "iter_lim": 10,  # limit iterations to avoid long runs
+        "min_arrow_len": 0,
+        "arrowprops": {
+            "arrowstyle": "-",
+            "color": "#777777",
+            "lw": 0.6,
+            "alpha": 0.7,
+        },
+    }
+
+GREEN_ZONE_COORDS = [ #2points for a rectangle indicating the "green zone" of high performance and low compute
+    (70, 0.575),
+    (250, 0.59),
+]
 
 TYPE_MARKERS = {
     "cross-encoder": "o",
     "mice": "*",
     "colbert": "^",
+    "splade": "D",
     "other": "s",
 }
 
@@ -62,6 +86,7 @@ TYPE_LABELS = {
     "cross-encoder": "Cross-Encoder",
     "mice": "MICE",
     "colbert": "ColBERT",
+    "splade": "SPLADE",
     "other": "Other",
 }
 
@@ -285,7 +310,7 @@ def fetch_sheet_as_df(
 
 
 def add_type_column(df: pd.DataFrame) -> pd.DataFrame:
-    """Adds a 'type' column detecting 'colbert' (including 'lateon'), 'mice', and 'cross-encoder' in scorer."""
+    """Adds a 'type' column detecting 'colbert' (including 'lateon'), 'mice', 'splade', and 'cross-encoder' in scorer."""
     if "scorer" not in df.columns:
         logging.warning("'scorer' column not found, skipping type detection.")
         return df
@@ -298,6 +323,8 @@ def add_type_column(df: pd.DataFrame) -> pd.DataFrame:
             return "colbert"
         if "mice" in s:
             return "mice"
+        if "splade" in s:
+            return "splade"
         if (
             "cross-encoder" in s
             or "cross" in s
@@ -326,9 +353,21 @@ def add_size_class_columns(df: pd.DataFrame) -> pd.DataFrame:
         scorer_val = str(row.get("scorer", "")).lower()
         base_val = str(row.get("base", "")).lower()
 
-        # Check for LateOn first
-        if "lateon" in scorer_val or "lateon" in base_val:
+        # Check for LateOn / ModernBert and DistillBert first
+        if (
+            "lateon" in scorer_val
+            or "lateon" in base_val
+            or "modernbert" in scorer_val
+            or "modernbert" in base_val
+        ):
             return "lateOn-unsup"
+        if (
+            "distilbert" in scorer_val
+            or "distilbert" in base_val
+            or "distillbert" in scorer_val
+            or "distillbert" in base_val
+        ):
+            return "distilbert"
 
         for s in [scorer_val, base_val]:
             for size in ["32m", "68m", "150m", "400m"]:
@@ -455,6 +494,7 @@ def plot_pareto_frontier(
     title: str | None = None,
     pareto_no_store_df: pd.DataFrame | None = None,
     y_break: tuple[float, float] | None = (0.48, 0.56),
+    show_green_zone: bool = True,
 ) -> None:
     """Plots all valid points and draws the step-post Pareto frontier, with optional Y-axis break."""
     matched_x = find_column(df, x_col)
@@ -541,21 +581,6 @@ def plot_pareto_frontier(
     has_type = "type" in valid_df.columns
     has_store = "store" in valid_df.columns
     label_size = FONT_SIZE - 4
-    adjust_text_kwargs = {
-        "force_text": (0.09, 0.05),   # gentler collision repulsion
-        "force_static": (0.05, 0.08),
-        "force_pull": (0.05, 0.08),   # pull labels back toward their points
-        "expand": (1.02, 1.04),       # modest label spacing
-        "max_move": (2, 1.5),           # smaller adjustment steps
-        "iter_lim": 100,
-        "min_arrow_len": 0,
-        "arrowprops": {
-            "arrowstyle": "-",
-            "color": "#777777",
-            "lw": 0.6,
-            "alpha": 0.7,
-        },
-    }
 
     # Render curves and scatter points across active axes
     for current_ax in axes:
@@ -634,18 +659,24 @@ def plot_pareto_frontier(
 
         current_ax.grid(True, linestyle="--", alpha=0.5)
 
-    # Label all points on their respective axes
-    if use_break:
-        texts_top = []
-        texts_bottom = []
-        for _, row in valid_df.iterrows():
+    # Label all points on their respective axes (merging duplicate Mice* scorer labels with multiple arrows)
+    def _place_labels(target_ax: plt.Axes, sub_df: pd.DataFrame) -> None:
+        grouped: dict[tuple[str, int | None], list[tuple[float, float]]] = {}
+        for row_idx, (_, row) in enumerate(sub_df.iterrows()):
             lbl = str(row.get("scorer", "Model"))
             px_val = float(row[matched_x]) / scale
             py_val = float(row[matched_y])
-            target_ax = ax_top if py_val >= break_high else ax_bottom
+            key = (lbl, None) if lbl.lower().startswith("mice") else (lbl, row_idx)
+            grouped.setdefault(key, []).append((px_val, py_val))
+
+        text_entries: list[tuple[plt.Text, list[tuple[float, float]]]] = []
+        texts: list[plt.Text] = []
+        for (lbl, _), pts in grouped.items():
+            cx = sum(p[0] for p in pts) / len(pts)
+            cy = sum(p[1] for p in pts) / len(pts)
             txt = target_ax.text(
-                px_val,
-                py_val,
+                cx,
+                cy,
                 f" {lbl}",
                 fontsize=label_size,
                 bbox=dict(
@@ -655,46 +686,38 @@ def plot_pareto_frontier(
                     edgecolor="none",
                 ),
             )
-            if py_val >= break_high:
-                texts_top.append(txt)
-            else:
-                texts_bottom.append(txt)
-
-        try:
-            from adjustText import adjust_text
-
-            if texts_top:
-                adjust_text(texts_top, ax=ax_top, **adjust_text_kwargs)
-            if texts_bottom:
-                adjust_text(texts_bottom, ax=ax_bottom, **adjust_text_kwargs)
-        except Exception:
-            pass
-    else:
-        texts = []
-        for _, row in valid_df.iterrows():
-            lbl = str(row.get("scorer", "Model"))
-            px_val = float(row[matched_x]) / scale
-            py_val = float(row[matched_y])
-            txt = primary_ax.text(
-                px_val,
-                py_val,
-                f" {lbl}",
-                fontsize=label_size,
-                bbox=dict(
-                    boxstyle="round,pad=0.2",
-                    facecolor="white",
-                    alpha=0.6,
-                    edgecolor="none",
-                ),
-            )
+            text_entries.append((txt, pts))
             texts.append(txt)
 
+        if not texts:
+            return
+
+        adjust_kw = {k: v for k, v in adjust_text_kwargs.items() if k != "arrowprops"}
         try:
             from adjustText import adjust_text
 
-            adjust_text(texts, ax=primary_ax, **adjust_text_kwargs)
+            adjust_text(texts, ax=target_ax, **adjust_kw)
         except Exception:
             pass
+
+        arrow_props = adjust_text_kwargs.get("arrowprops")
+        if arrow_props:
+            for txt, pts in text_entries:
+                tx, ty = txt.get_position()
+                for px_val, py_val in pts:
+                    target_ax.annotate(
+                        "",
+                        xy=(px_val, py_val),
+                        xytext=(tx, ty),
+                        arrowprops=arrow_props,
+                        zorder=2,
+                    )
+
+    if use_break:
+        _place_labels(ax_top, valid_df[valid_df[matched_y] >= break_high])
+        _place_labels(ax_bottom, valid_df[valid_df[matched_y] < break_high])
+    else:
+        _place_labels(primary_ax, valid_df)
 
     # Configure axes limits and visual break marks
     if use_break:
@@ -720,6 +743,22 @@ def plot_pareto_frontier(
         ax_bottom.plot((-d, +d), (1 - 3 * d, 1 + 3 * d), transform=ax_bottom.transAxes, **kwargs)
         ax_bottom.plot((1 - d, 1 + d), (1 - 3 * d, 1 + 3 * d), transform=ax_bottom.transAxes, **kwargs)
 
+        # Add a subtle gray band across the broken Y-axis gap
+        pos_top = ax_top.get_position()
+        pos_bottom = ax_bottom.get_position()
+        fig.add_artist(
+            Rectangle(
+                (pos_top.x0, pos_bottom.y1),
+                pos_top.width,
+                pos_top.y0 - pos_bottom.y1,
+                transform=fig.transFigure,
+                facecolor="#f0f0f0",
+                edgecolor="none",
+                alpha=0.6,
+                zorder=-1,
+            )
+        )
+
         ax_bottom.set_xlabel(x_label)
         # Centered Y label between the two panels
         fig.text(
@@ -739,11 +778,48 @@ def plot_pareto_frontier(
     for current_ax in axes:
         current_ax.yaxis.set_major_formatter(y_tick_formatter)
 
-    # --- Assemble Custom Legend with Backbone, Type, Doc Precompute, and Pareto sections ---
-    legend_handles = []
+    if show_green_zone:
+        (gx1, gy1), (gx2, gy2) = GREEN_ZONE_COORDS
+        if y_data_max > 1.0:
+            if gy1 <= 1.0:
+                gy1 *= 100.0
+            if gy2 <= 1.0:
+                gy2 *= 100.0
+        gz_x_min, gz_x_max = min(gx1, gx2), max(gx1, gx2)
+        gz_y_min, gz_y_max = min(gy1, gy2), max(gy1, gy2)
+        gz_ax = ax_top if (use_break and gz_y_max >= break_high) else primary_ax
+        gz_ax.add_patch(
+            Rectangle(
+                (gz_x_min, gz_y_min),
+                gz_x_max - gz_x_min,
+                gz_y_max - gz_y_min,
+                facecolor=pareto_color,
+                alpha=0.12,
+                edgecolor=pareto_color,
+                linestyle="--",
+                linewidth=1.2,
+                zorder=1,
+            )
+        )
+        gz_ax.annotate(
+            "MICE-P Zone",
+            xy=(gz_x_min, gz_y_max),
+            xytext=(2, 3),
+            textcoords="offset points",
+            color="#1e8449",
+            fontsize=FONT_SIZE - 3,
+            fontweight="bold",
+            ha="left",
+            va="bottom",
+            zorder=5,
+        )
 
-    # Section A: Backbone Architectures
-    legend_handles.append(Line2D([0], [0], color="none", label="Backbone", markersize=0))
+    # --- Assemble Custom Two-Column Legend (Backbone on left; Type, PLAID Store, Pareto on right) ---
+    left_handles = []
+    right_handles = []
+
+    # Section A: Backbone Architectures (Left column)
+    left_handles.append(Line2D([0], [0], color="none", label="Backbone", markersize=0))
     if has_size:
         present_classes = [
             c
@@ -755,10 +831,12 @@ def plot_pareto_frontier(
             if size_cls in ["32m", "68m", "150m", "400m"]:
                 label = f"ettin-{size_cls}"
             elif size_cls == "lateOn-unsup":
-                label = "lateOn-unsup"
+                label = "ModernBert"
+            elif size_cls == "distilbert":
+                label = "DistillBert"
             else:
                 label = size_cls
-            legend_handles.append(
+            left_handles.append(
                 Line2D(
                     [0],
                     [0],
@@ -771,19 +849,19 @@ def plot_pareto_frontier(
                 )
             )
 
-    # Section B: Model Types & Family Shapes
-    legend_handles.append(Line2D([0], [0], color="none", label="Type", markersize=0))
+    # Section B: Model Types & Family Shapes (Right column)
+    right_handles.append(Line2D([0], [0], color="none", label="Type", markersize=0))
     if has_type:
         present_types = [
             t
-            for t in ["cross-encoder", "mice", "colbert", "other"]
+            for t in TYPE_MARKERS
             if (valid_df["type"] == t).any()
         ]
         for mtype in present_types:
             marker = TYPE_MARKERS.get(mtype, "o")
             label = TYPE_LABELS.get(mtype, mtype)
             marker_size = 11 if marker == "*" else 8
-            legend_handles.append(
+            right_handles.append(
                 Line2D(
                     [0],
                     [0],
@@ -796,11 +874,8 @@ def plot_pareto_frontier(
                 )
             )
 
-    # Section C: PLAID Store
-    legend_handles.append(
-        Line2D([0], [0], color="none", label="PLAID Store", markersize=0)
-    )
-    legend_handles.append(
+    # Section C: PLAID Store (Right column)
+    right_handles.append(
         (
             Line2D(
                 [0],
@@ -824,41 +899,56 @@ def plot_pareto_frontier(
             ),
         )
     )
-    legend_labels = [
-        handle.get_label()
-        if isinstance(handle, Line2D)
-        else "Yes / No"
-        for handle in legend_handles
-    ]
 
-    # Section D: Pareto Frontier
+    # Section D: Pareto Frontier (1st row in left column, 2nd row in right column)
     if pareto_no_store_df is not None and not pareto_no_store_df.empty:
-        legend_handles.append(
+        left_handles.append(
             Line2D(
                 [0],
                 [0],
                 color=pareto_color,
                 linestyle="-",
                 linewidth=1.8,
-                label="Pareto (no precompute)",
+                label="Pareto w/o",
             )
         )
     if not pareto_df.empty:
-        legend_handles.append(
+        right_handles.append(
             Line2D(
                 [0],
                 [0],
                 color=pareto_color,
                 linestyle=":",
                 linewidth=2.0,
-                label="Pareto (w/ precompute)",
+                label="w/ Doc precomp.",
             )
         )
+
+    # Pad shorter column with invisible spacers so Matplotlib's column-first ncols=2
+    # layout keeps Backbone strictly in the left column.
+    def _make_spacer() -> Line2D:
+        return Line2D([0], [0], color="none", label="", markersize=0)
+
+    max_rows = max(len(left_handles), len(right_handles))
+    while len(left_handles) < max_rows:
+        left_handles.append(_make_spacer())
+    while len(right_handles) < max_rows:
+        right_handles.append(_make_spacer())
+
+    legend_handles = left_handles + right_handles
+    legend_labels = [
+        handle.get_label()
+        if isinstance(handle, Line2D)
+        else "PLAID: Yes / No"
+        for handle in legend_handles
+    ]
 
     leg = primary_ax.legend(
         handles=legend_handles,
         labels=legend_labels,
         handler_map={tuple: HandlerTuple(ndivide=None)},
+        ncols=2,
+        columnspacing=1.2,
         loc="lower right",
         frameon=True,
         facecolor="white",
@@ -867,7 +957,7 @@ def plot_pareto_frontier(
     )
     if leg:
         for text in leg.get_texts():
-            if text.get_text() in ["Backbone", "Type", "PLAID Store"]:
+            if text.get_text() in ["Backbone", "Type"]:
                 text.set_fontweight("bold")
                 text.set_color("#333333")
 
@@ -1036,13 +1126,13 @@ def main() -> None:
     parser.add_argument(
         "--tok",
         type=str,
-        default="1024-1024",
+        default="32-512",
         help="Tokenizer filter (e.g. '1024-1024', '32-512', or 'all' to disable). Default: '1024-1024'.",
     )
     parser.add_argument(
         "--x-col",
         type=str,
-        default="latency_ms_per_query",
+        default="latency_v2",
         help="Column name for X axis (e.g. 'latency_ms_per_query', 'Flops', 'effective_flops'). Default: 'latency_ms_per_query'.",
     )
     parser.add_argument(
@@ -1086,9 +1176,15 @@ def main() -> None:
         "--y-break-range",
         type=float,
         nargs=2,
-        default=[0.48, 0.56],
+        default=[0.521, 0.562],
         metavar=("LOW", "HIGH"),
-        help="Y-axis break range (default: 0.48 0.56).",
+        help="Y-axis break range (default: 0.52 0.56).",
+    )
+    parser.add_argument(
+        "--green-zone",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Draw the GREEN_ZONE_COORDS rectangle and 'MICE-P Zone' label. Default: True.",
     )
     args = parser.parse_args()
 
@@ -1211,6 +1307,7 @@ def main() -> None:
             output_path=plot_path,
             pareto_no_store_df=pareto_no_store_df,
             y_break=y_break_val,
+            show_green_zone=args.green_zone,
         )
 
     if args.latex:
