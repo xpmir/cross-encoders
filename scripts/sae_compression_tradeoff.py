@@ -92,6 +92,7 @@ def serialize_config_for_js(config: BenchmarkConfig) -> dict[str, Any]:
                 "n_stages": m.n_stages,
                 "mag_bits": m.mag_bits,
                 "length_header_bits": m.length_header_bits,
+                "use_rank_weights": m.use_rank_weights,
                 "measured_feature_bits": dict(m.measured_feature_bits),
                 "notes": m.notes,
             }
@@ -297,7 +298,7 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
     <div>
       <h1>SAE Feature Compression — Quality vs. Storage Tradeoff Explorer</h1>
       <div class="subtitle">
-        Compare Unordered BAE, Rank-Weighted BAE, RQ-BAE, Adaptive L0 BAE, and Continuous SAE under real entropy/delta codes
+        Compare Unordered BAE, Rank-Weighted BAE, and Adaptive L0 BAE under real entropy/delta codes
       </div>
     </div>
     <div class="subtitle" id="summary-banner"></div>
@@ -344,10 +345,6 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
           <input type="checkbox" id="cb-show-raw-text" checked />
           <span>Show raw UTF-8 &amp; zstd document text size lines</span>
         </label>
-        <label class="checkbox-row">
-          <input type="checkbox" id="cb-show-projected" checked />
-          <span>Show unmeasured [proj] what-if variants (RQ-BAE, Continuous)</span>
-        </label>
         <div class="hint">
           Uncheck both Token ID boxes if the decoder already has document text (0b token ID everywhere).
         </div>
@@ -376,30 +373,6 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
         </label>
         <input type="range" id="slider-perm" min="0.0" max="1.0" step="0.05" />
         <div class="hint">1.0 = full log₂(k!) cost; &lt;1.0 if rank correlates with word frequency.</div>
-
-        <label class="field-label" style="margin-top:10px;">
-          <span>Rank-Weighted ΔnDCG@10</span>
-          <span class="val" id="val-rank-delta"></span>
-        </label>
-        <input type="range" id="slider-rank-delta" min="-0.005" max="0.025" step="0.001" />
-
-        <label class="field-label" style="margin-top:8px;">
-          <span>RQ-BAE (S=2) ΔnDCG@10</span>
-          <span class="val" id="val-rq-delta"></span>
-        </label>
-        <input type="range" id="slider-rq-delta" min="-0.005" max="0.025" step="0.001" />
-
-        <label class="field-label" style="margin-top:8px;">
-          <span>Adaptive L0 BAE ΔnDCG@10</span>
-          <span class="val" id="val-l0-delta"></span>
-        </label>
-        <input type="range" id="slider-l0-delta" min="-0.005" max="0.025" step="0.001" />
-
-        <label class="field-label" style="margin-top:8px;">
-          <span>Continuous SAE ΔnDCG@10</span>
-          <span class="val" id="val-cont-delta"></span>
-        </label>
-        <input type="range" id="slider-cont-delta" min="-0.005" max="0.025" step="0.001" />
 
         <button class="reset-btn" id="btn-reset">Reset to YAML Defaults</button>
       </div>
@@ -462,9 +435,7 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
     const VARIANT_META = {{
       unordered_bae:     {{ label: "Unordered BAE",     color: "#38bdf8", symbol: "circle" }},
       rank_weighted_bae: {{ label: "Rank-Weighted BAE", color: "#f97316", symbol: "diamond" }},
-      rq_bae:            {{ label: "RQ-BAE (S=2)",      color: "#a855f7", symbol: "square" }},
-      adaptive_l0_bae:   {{ label: "Adaptive L0 BAE",   color: "#22c55e", symbol: "star" }},
-      continuous_sae:    {{ label: "Continuous SAE",    color: "#ef4444", symbol: "triangle-up" }}
+      adaptive_l0_bae:   {{ label: "Adaptive L0 BAE",   color: "#22c55e", symbol: "star" }}
     }};
 
     // Lanczos approximation for ln(Gamma(z)) so fractional avg_k matches Python math.lgamma
@@ -498,6 +469,16 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
       if (model.variant === "rq_bae") {{
         const perStage = model.k / model.n_stages;
         return permFactor * (log2Fact(model.k) - model.n_stages * log2Fact(perStage));
+      }}
+      if (model.variant === "adaptive_l0_bae") {{
+        if (model.use_rank_weights) {{
+          return permFactor * log2Fact(model.k);
+        }}
+        if (model.n_stages > 1) {{
+          const perStage = model.k / model.n_stages;
+          return permFactor * Math.max(0.0, log2Fact(model.k) - model.n_stages * log2Fact(perStage));
+        }}
+        return 0.0;
       }}
       return 0.0;
     }}
@@ -543,19 +524,7 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
       const tok = tokenIdBits(scheme, state.standalone, state.alwaysStore);
       const tbl = scheme === "step2_per_word_gamma" ? (ds.final_bits - quora.final_bits) : 0.0;
       const totalBits = fid + ord + lenH + mag + tok + tbl;
-
-      let ndcg10 = model.ndcg10;
-      if (model.status === "projected") {{
-        const base = model.base_ndcg10;
-        if (model.variant === "rank_weighted_bae") ndcg10 = base + state.rankDelta;
-        else if (model.variant === "rq_bae") ndcg10 = base + state.rqDelta;
-        else if (model.variant === "adaptive_l0_bae") ndcg10 = base + state.l0Delta;
-        else if (model.variant === "continuous_sae") {{
-          // Preserve relative offset between int4 and int8 around the slider
-          const offset = model.mag_bits > 4 ? 0.002 : 0.0;
-          ndcg10 = base + state.contDelta + offset;
-        }}
-      }}
+      const ndcg10 = model.ndcg10;
 
       const bytesPerOrigTok = (1.0 - state.sparsity) * totalBits / 8.0;
       const bytesPerDoc = bytesPerOrigTok * state.docLen;
@@ -630,14 +599,9 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
         standalone: document.getElementById("cb-standalone").checked,
         alwaysStore: document.getElementById("cb-always-token-id").checked,
         showRawText: document.getElementById("cb-show-raw-text").checked,
-        showProjected: document.getElementById("cb-show-projected").checked,
         sparsity: parseFloat(document.getElementById("slider-sparsity").value),
         docLen: parseInt(document.getElementById("slider-doclen").value, 10),
         permFactor: parseFloat(document.getElementById("slider-perm").value),
-        rankDelta: parseFloat(document.getElementById("slider-rank-delta").value),
-        rqDelta: parseFloat(document.getElementById("slider-rq-delta").value),
-        l0Delta: parseFloat(document.getElementById("slider-l0-delta").value),
-        contDelta: parseFloat(document.getElementById("slider-cont-delta").value),
       }};
     }}
 
@@ -655,18 +619,13 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
       document.getElementById("val-sparsity").textContent = (state.sparsity * 100).toFixed(1) + "%";
       document.getElementById("val-doclen").textContent = state.docLen + " tok";
       document.getElementById("val-perm").textContent = state.permFactor.toFixed(2);
-      const fmtD = v => (v >= 0 ? "+" : "") + (v * 100).toFixed(2) + " pts";
-      document.getElementById("val-rank-delta").textContent = fmtD(state.rankDelta);
-      document.getElementById("val-rq-delta").textContent = fmtD(state.rqDelta);
-      document.getElementById("val-l0-delta").textContent = fmtD(state.l0Delta);
-      document.getElementById("val-cont-delta").textContent = fmtD(state.contDelta);
     }}
 
     function render() {{
       const state = readState();
       updateReadouts(state);
 
-      const activeModels = CONFIG.models.filter(m => state.showProjected || m.status === "measured");
+      const activeModels = CONFIG.models.filter(m => m.status === "measured");
       let rows = [];
       if (state.schemeMode === "compare_all") {{
         for (const m of activeModels) {{
@@ -731,10 +690,10 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
           textposition: "top center",
           textfont: {{
             size: 10,
-            color: vRows.map(r => r.model.status === "projected" ? "#fb7185" : "#cbd5e1")
+            color: "#cbd5e1"
           }},
           marker: {{
-            size: vRows.map(r => r.model.status === "measured" ? 12 : 10),
+            size: 12,
             color: meta.color,
             symbol: meta.symbol,
             line: {{
@@ -827,7 +786,8 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
           }})
         : rows;
       const sortedBar = [...barRows].sort((a, b) => b.totalBits - a.totalBits);
-      const yLabels = sortedBar.map(r => `${{r.model.name}} [${{SCHEME_LABELS[r.scheme]}}]`);
+      const barSchemeLabel = sc => SCHEME_LABELS[sc].replace(/^Step [0-9]+ /, "").replace(/^[(](.*)[)]$/, "$1");
+      const yLabels = sortedBar.map(r => `${{r.model.name}} [${{barSchemeLabel(r.scheme)}}]`);
 
       const stackDefs = [
         ["Feature IDs", r => r.fid * scale, "#38bdf8"],
@@ -835,7 +795,7 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
         ["Length Header", r => r.lenH * scale, "#22c55e"],
         ["Magnitudes", r => r.mag * scale, "#ef4444"],
         ["Token ID", r => r.tok * scale, "#94a3b8"],
-        ["Dataset Table Overhead", r => r.tbl * scale, "#eab308"]
+        ["Per Token Table", r => r.tbl * scale, "#eab308"]
       ];
       const barTraces = stackDefs.map(([name, fn, color]) => ({{
         type: "bar",
@@ -846,6 +806,35 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
         marker: {{ color }},
         hovertemplate: `%{{y}}<br>${{name}}: <b>%{{x:.2f}}</b> ${{uSuffix}}<extra></extra>`
       }}));
+
+      const maxBarX = Math.max(
+        ...sortedBar.map(r => r.totalBits * scale),
+        state.showRawText ? rawTextX : 0
+      );
+      const markerX = -maxBarX * 0.018;
+      barTraces.push({{
+        type: "scatter",
+        mode: "markers",
+        name: "Model Variant",
+        showlegend: false,
+        x: sortedBar.map(() => markerX),
+        y: yLabels,
+        marker: {{
+          size: 11,
+          color: sortedBar.map(r => VARIANT_META[r.model.variant].color),
+          symbol: sortedBar.map(r => VARIANT_META[r.model.variant].symbol),
+          line: {{
+            width: sortedBar.map(r => frontierIds.has(r.model.id + "::" + r.scheme) ? 2.2 : 1),
+            color: sortedBar.map(r => frontierIds.has(r.model.id + "::" + r.scheme) ? "#ffffff" : "#0f172a")
+          }}
+        }},
+        hovertemplate: sortedBar.map(r =>
+          `<b>${{r.model.name}}</b> (${{VARIANT_META[r.model.variant].label}})<br>` +
+          `Codec: ${{SCHEME_LABELS[r.scheme]}}<br>` +
+          `Total: <b>${{(r.totalBits * scale).toFixed(2)}}</b> ${{uSuffix}}<br>` +
+          `nDCG@10: <b>${{r.ndcg10.toFixed(4)}}</b><extra></extra>`
+        )
+      }});
 
       const barShapes = [];
       const barAnnotations = [];
@@ -879,8 +868,8 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
         paper_bgcolor: "rgba(0,0,0,0)",
         plot_bgcolor: "#0f172a",
         font: {{ color: "#e2e8f0" }},
-        margin: {{ l: 270, r: 24, t: 28, b: 48 }},
-        xaxis: {{ title: unitLabel(state.unit), gridcolor: "#1e293b" }},
+        margin: {{ l: 255, r: 24, t: 28, b: 48 }},
+        xaxis: {{ title: unitLabel(state.unit), gridcolor: "#1e293b", zeroline: false, range: [-maxBarX * 0.036, maxBarX * 1.04] }},
         yaxis: {{ automargin: true }},
         legend: {{ orientation: "h", y: -0.22 }},
         shapes: barShapes,
@@ -934,27 +923,16 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
       document.getElementById("cb-standalone").checked = true;
       document.getElementById("cb-always-token-id").checked = false;
       document.getElementById("cb-show-raw-text").checked = true;
-      document.getElementById("cb-show-projected").checked = true;
       document.getElementById("slider-sparsity").value = CONFIG.defaults.pruning_sparsity;
       document.getElementById("slider-doclen").value = CONFIG.defaults.avg_doc_len;
       document.getElementById("slider-perm").value = CONFIG.defaults.perm_entropy_factor;
-
-      const findDelta = (variant, fallback) => {{
-        const m = CONFIG.models.find(x => x.variant === variant);
-        return m ? m.delta_ndcg10 : fallback;
-      }};
-      document.getElementById("slider-rank-delta").value = findDelta("rank_weighted_bae", 0.005);
-      document.getElementById("slider-rq-delta").value = findDelta("rq_bae", 0.010);
-      document.getElementById("slider-l0-delta").value = findDelta("adaptive_l0_bae", 0.008);
-      document.getElementById("slider-cont-delta").value = findDelta("continuous_sae", 0.009);
     }}
 
     initDefaults();
     for (const id of [
       "scheme-select", "dataset-select", "unit-select",
-      "cb-standalone", "cb-always-token-id", "cb-show-raw-text", "cb-show-projected",
-      "slider-sparsity", "slider-doclen", "slider-perm",
-      "slider-rank-delta", "slider-rq-delta", "slider-l0-delta", "slider-cont-delta"
+      "cb-standalone", "cb-always-token-id", "cb-show-raw-text",
+      "slider-sparsity", "slider-doclen", "slider-perm"
     ]) {{
       document.getElementById(id).addEventListener("input", render);
       document.getElementById(id).addEventListener("change", render);
@@ -977,6 +955,8 @@ def export_static_pngs(config: BenchmarkConfig, png_dir: Path) -> list[Path]:
     png_dir.mkdir(parents=True, exist_ok=True)
     rows = []
     for m in config.models:
+        if m.status != "measured":
+            continue
         candidates = [
             compute_bit_cost(m, sc, config, token_id_mode="standalone") for sc in ALL_SCHEMES
         ]

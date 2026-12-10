@@ -116,6 +116,7 @@ class ModelEntry:
     n_stages: int = 1
     mag_bits: int = 0
     length_header_bits: float = 0.0
+    use_rank_weights: bool = False
     measured_feature_bits: dict[CodecScheme, float] = field(default_factory=dict)
     notes: str = ""
 
@@ -262,17 +263,22 @@ def compute_ordering_bits(
     k: float,
     n_stages: int = 1,
     perm_entropy_factor: float = 1.0,
+    use_rank_weights: bool = False,
 ) -> float:
     """Extra bits/token required when atom order cannot be discarded by sorting.
 
-    - `unordered_bae`, `adaptive_l0_bae`, `continuous_sae`: 0.0 (full set sorting)
+    - `unordered_bae`, `continuous_sae`: 0.0 (full set sorting)
     - `rank_weighted_bae`: perm_entropy_factor * log2(k!)
     - `rq_bae`: perm_entropy_factor * log2(k! / ((k/S)!)^S)
       (reduces to 0.0 when S=1 and log2(k!) when S=k)
+    - `adaptive_l0_bae`:
+      - `use_rank_weights=True`: perm_entropy_factor * log2(k!)
+      - `use_rank_weights=False, n_stages > 1`: perm_entropy_factor * (log2(k!) - S * log2((k/S)!))
+      - `use_rank_weights=False, n_stages == 1`: 0.0
     """
     if not (0.0 <= perm_entropy_factor <= 1.0):
         raise ValueError(f"perm_entropy_factor must be in [0, 1], got {perm_entropy_factor}")
-    if variant in ("unordered_bae", "adaptive_l0_bae", "continuous_sae"):
+    if variant in ("unordered_bae", "continuous_sae"):
         return 0.0
     if variant == "rank_weighted_bae":
         return perm_entropy_factor * log2_factorial(k)
@@ -283,6 +289,14 @@ def compute_ordering_bits(
         per_stage = k_int // n_stages
         raw_bits = log2_factorial(k_int) - n_stages * log2_factorial(per_stage)
         return perm_entropy_factor * raw_bits
+    if variant == "adaptive_l0_bae":
+        if use_rank_weights:
+            return perm_entropy_factor * log2_factorial(k)
+        if n_stages > 1:
+            per_stage = k / n_stages
+            raw_bits = log2_factorial(k) - n_stages * log2_factorial(per_stage)
+            return perm_entropy_factor * max(0.0, raw_bits)
+        return 0.0
     raise ValueError(f"Unknown variant: {variant}")
 
 
@@ -394,6 +408,7 @@ def compute_bit_cost(
             k=model.k,
             n_stages=model.n_stages,
             perm_entropy_factor=alpha_perm,
+            use_rank_weights=model.use_rank_weights,
         )
         if ordering_bits > 0.0:
             source = "modeled"
@@ -515,6 +530,7 @@ def load_benchmark_config(path: str | Path) -> BenchmarkConfig:
                 n_stages=int(m.get("n_stages", 1)),
                 mag_bits=int(m.get("mag_bits", 0)),
                 length_header_bits=float(m.get("length_header_bits", 0.0)),
+                use_rank_weights=bool(m.get("use_rank_weights", False)),
                 measured_feature_bits=measured_feature_bits,
                 notes=str(m.get("notes", "")),
             )

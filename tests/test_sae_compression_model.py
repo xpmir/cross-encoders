@@ -129,3 +129,25 @@ def test_cli_generates_self_contained_html(tmp_path: Path) -> None:
     assert "SAE Feature Compression" in content
     assert "step2_per_word_gamma" in content
     assert "Plotly.react" in content
+
+
+def test_adaptive_l0_ordering_bits() -> None:
+    cfg = load_benchmark_config(DEFAULT_YAML)
+    rw_t = next(m for m in cfg.models if m.id == "rq_l0_s2_k64_rw_t")
+    rw_f = next(m for m in cfg.models if m.id == "rq_l0_s2_k64_rw_f")
+    unord = next(m for m in cfg.models if m.id == "adaptive_l0_l040")
+
+    bd_rw_t = compute_bit_cost(rw_t, "step2_per_word_gamma", cfg, token_id_mode="standalone")
+    bd_rw_f = compute_bit_cost(rw_f, "step2_per_word_gamma", cfg, token_id_mode="standalone")
+    bd_unord = compute_bit_cost(unord, "step2_per_word_gamma", cfg, token_id_mode="standalone")
+
+    assert bd_unord.ordering_bits == pytest.approx(0.0)
+    # rw=True pays log2(k!) (~5.38b at k=4.36); rw=False S=2 pays log2(k! / ((k/2)!)^2) (~2.89b at k=4.31)
+    assert bd_rw_t.ordering_bits == pytest.approx(math.lgamma(rw_t.k + 1.0) / math.log(2.0))
+    assert bd_rw_f.ordering_bits == pytest.approx(
+        (math.lgamma(rw_f.k + 1.0) - 2.0 * math.lgamma(rw_f.k / 2.0 + 1.0)) / math.log(2.0)
+    )
+    assert bd_rw_t.ordering_bits > bd_rw_f.ordering_bits > 0.0
+    # Fixed uint16 preserves order for free
+    bd_fixed = compute_bit_cost(rw_t, "fixed_uint16", cfg, token_id_mode="standalone")
+    assert bd_fixed.ordering_bits == pytest.approx(0.0)

@@ -5,6 +5,7 @@
 #   - ablation_micev2_ettin150m_l0_bae_rank_weights (20261207_084140, 32k, unfrozen enc, aux=True, lr=1.5e-5)
 #   - ablation_micev2_ettin150m_l0_bae_token_gate_pareto (20261208_095657, 32k, token L0 gate)
 #   - ablation_micev2_ettin150m_l0_bae_token_gate_anneal (20261208_202338, 65k, 40-ep L0 warm-start)
+#   - ablation_micev2_ettin150m_l0_bae_token_gate_anneal_v2 (20261209_205812, 65k, 20-ep 2-stage RQ-L0)
 #
 # Regenerate the interactive dashboard in the Obsidian Vault:
 #   uv run python scripts/sae_compression_tradeoff.py \
@@ -151,6 +152,7 @@ models:
     variant: "adaptive_l0_bae"
     k: 5.00
     length_header_bits: 2.9
+    use_rank_weights: true
     base_ndcg10: 0.5721
     ndcg10: 0.5909
     status: "measured"
@@ -186,43 +188,51 @@ models:
     status: "measured"
     notes: "token_gate_pareto (20261208_095657, ep=1, M=32k, lambda=0.30, t=1.0, last Ep 3000)."
 
-  # --- Projected / What-If Upgrades (adjustable via HTML sliders) ---
-  - id: "rq_bae_k4_s2"
-    name: "RQ-BAE (k=4, S=2 stages) [proj]"
-    variant: "rq_bae"
-    k: 4
+  # --- Measured 2-Stage RQ-L0 BAE (`ablation_micev2_ettin150m_l0_bae_token_gate_anneal_v2`, 20261209_205812) ---
+  - id: "rq_l0_s2_k32_rw_t"
+    name: "RQ-L0 S=2 K=32 rw=T (BEIR13 avg k=3.04)"
+    variant: "adaptive_l0_bae"
+    k: 3.04
     n_stages: 2
+    length_header_bits: 3.6
+    use_rank_weights: true
     base_ndcg10: 0.5721
-    delta_ndcg10: 0.0100
-    status: "projected"
-    notes: "Unmeasured what-if projection; 2 unordered stages of 2 atoms -> log2(C(4,2)) = 2.6b ordering."
+    ndcg10: 0.5947
+    status: "measured"
+    notes: "anneal_v2 (20261209_205812, 20-ep S=2 RQ-L0, M=65k, rw=True; BEIR13 avg_k=3.04 best / 2.70 last, val=4.19; nano-beir=0.5947, last=0.5918)."
 
-  - id: "rq_bae_k8_s2"
-    name: "RQ-BAE (k=8, S=2 stages) [proj]"
-    variant: "rq_bae"
-    k: 8
+  - id: "rq_l0_s2_k32_rw_f"
+    name: "RQ-L0 S=2 K=32 rw=F (BEIR13 avg k=3.38)"
+    variant: "adaptive_l0_bae"
+    k: 3.38
     n_stages: 2
-    base_ndcg10: 0.5830
-    delta_ndcg10: 0.0100
-    status: "projected"
-    notes: "Unmeasured what-if projection; 2 unordered stages of 4 atoms -> log2(C(8,4)) = 6.1b ordering."
+    length_header_bits: 3.6
+    use_rank_weights: false
+    base_ndcg10: 0.5721
+    ndcg10: 0.5882
+    status: "measured"
+    notes: "anneal_v2 (20261209_205812, 20-ep S=2 RQ-L0, M=65k, rw=False unordered-per-stage; BEIR13 avg_k=3.38 best / 2.76 last, val=4.22; nano-beir=0.5882, last=0.5856)."
 
-  - id: "continuous_int4_k8"
-    name: "Continuous SAE (k=8, int4 mags) [proj]"
-    variant: "continuous_sae"
-    k: 8
-    mag_bits: 4
-    base_ndcg10: 0.5830
-    delta_ndcg10: 0.0090
-    status: "projected"
-    notes: "Unmeasured what-if projection; unordered IDs + 4-bit quantized magnitudes (+32 bits/tok)."
+  - id: "rq_l0_s2_k64_rw_t"
+    name: "RQ-L0 S=2 K=64 rw=T (BEIR13 avg k=4.36)"
+    variant: "adaptive_l0_bae"
+    k: 4.36
+    n_stages: 2
+    length_header_bits: 4.0
+    use_rank_weights: true
+    base_ndcg10: 0.5721
+    ndcg10: 0.5955
+    status: "measured"
+    notes: "anneal_v2 (20261209_205812, 20-ep S=2 RQ-L0, M=65k, rw=True; BEIR13 avg_k=4.36 best / 3.84 last, val=6.39; nano-beir=0.5955, last=0.5921; beats Fixed k=16 at ~4x fewer atoms)."
 
-  - id: "continuous_int8_k8"
-    name: "Continuous SAE (k=8, int8 mags) [proj]"
-    variant: "continuous_sae"
-    k: 8
-    mag_bits: 8
-    base_ndcg10: 0.5830
-    delta_ndcg10: 0.0110
-    status: "projected"
-    notes: "Unmeasured what-if projection; unordered IDs + 8-bit quantized magnitudes (+64 bits/tok)."
+  - id: "rq_l0_s2_k64_rw_f"
+    name: "RQ-L0 S=2 K=64 rw=F (BEIR13 avg k=4.31)"
+    variant: "adaptive_l0_bae"
+    k: 4.31
+    n_stages: 2
+    length_header_bits: 4.0
+    use_rank_weights: false
+    base_ndcg10: 0.5721
+    ndcg10: 0.5920
+    status: "measured"
+    notes: "anneal_v2 (20261209_205812, 20-ep S=2 RQ-L0, M=65k, rw=False unordered-per-stage; BEIR13 avg_k=4.31 best / 3.97 last, val=6.64; nano-beir=0.5920, last=0.5879)."
