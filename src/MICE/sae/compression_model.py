@@ -155,6 +155,47 @@ class UncompressedBaseline:
 
 
 @dataclass(frozen=True)
+class PlaidReferenceEntry:
+    """A PLAID multi-vector reference model (e.g., LateOn 4-bit) for storage comparison."""
+
+    id: str
+    name: str
+    dim: int
+    n_bits: int
+    ndcg10: float
+    pruning_sparsity: float | None = 0.0
+    max_doc_len: int | None = None
+    compress_only: bool = False
+    centroid_dtype_bits: int = 16
+    status: Literal["measured", "projected"] = "measured"
+    notes: str = ""
+
+    def __post_init__(self) -> None:
+        if self.dim < 1:
+            raise ValueError(f"PLAID ref {self.id}: dim must be >= 1, got {self.dim}")
+        if self.n_bits < 1:
+            raise ValueError(f"PLAID ref {self.id}: n_bits must be >= 1, got {self.n_bits}")
+        if self.centroid_dtype_bits < 8:
+            raise ValueError(
+                f"PLAID ref {self.id}: centroid_dtype_bits must be >= 8, "
+                f"got {self.centroid_dtype_bits}"
+            )
+        if self.pruning_sparsity is not None and not (0.0 <= self.pruning_sparsity < 1.0):
+            raise ValueError(
+                f"PLAID ref {self.id}: pruning_sparsity must be in [0, 1) or None, "
+                f"got {self.pruning_sparsity}"
+            )
+        if self.max_doc_len is not None and self.max_doc_len < 1:
+            raise ValueError(
+                f"PLAID ref {self.id}: max_doc_len must be >= 1 or None, got {self.max_doc_len}"
+            )
+        if self.status not in ("measured", "projected"):
+            raise ValueError(
+                f"PLAID ref {self.id}: status must be 'measured' or 'projected', got {self.status}"
+            )
+
+
+@dataclass(frozen=True)
 class BenchmarkConfig:
     """Complete parsed YAML configuration for SAE compression tradeoff analysis."""
 
@@ -168,6 +209,7 @@ class BenchmarkConfig:
     reference_codec: ReferenceCodec
     beir_datasets: tuple[DatasetAnchor, ...]
     models: tuple[ModelEntry, ...]
+    plaid_references: tuple[PlaidReferenceEntry, ...] = ()
 
     def __post_init__(self) -> None:
         if not (0.0 <= self.pruning_sparsity < 1.0):
@@ -242,6 +284,129 @@ class BitCostBreakdown:
             raise ValueError(f"avg_doc_len must be > 0, got {avg_doc_len}")
         total_bytes = self.bytes_per_orig_token(pruning_sparsity) * avg_doc_len * 1_000_000
         return total_bytes / (1024**3)
+
+
+@dataclass(frozen=True)
+class PlaidBitCostBreakdown:
+    """Decomposed theoretical PLAID bit cost per indexed token and normalized storage units."""
+
+    model_id: str
+    dataset: str
+    dim: int
+    n_bits: int
+    num_centroids: int
+    residual_bits: float
+    centroid_id_bits: float
+    codebook_bits: float
+    ivf_bits: float
+    pruning_sparsity: float
+    avg_doc_len: int
+    effective_doc_len: int
+
+    @property
+    def total_bits_per_indexed_token(self) -> float:
+        return (
+            self.residual_bits
+            + self.centroid_id_bits
+            + self.codebook_bits
+            + self.ivf_bits
+        )
+
+    @property
+    def bytes_per_doc(self) -> float:
+        return (
+            (1.0 - self.pruning_sparsity)
+            * self.total_bits_per_indexed_token
+            * self.effective_doc_len
+            / 8.0
+        )
+
+    @property
+    def bytes_per_orig_token(self) -> float:
+        return self.bytes_per_doc / self.avg_doc_len
+
+    @property
+    def gb_per_1m_docs(self) -> float:
+        return (self.bytes_per_doc * 1_000_000) / (1024**3)
+
+    def equiv_bits_per_kept_token(self, global_pruning_sparsity: float) -> float:
+        """Equivalent bits per kept MICE token so PLAID is comparable on the bits/kept-tok axis."""
+        if not (0.0 <= global_pruning_sparsity < 1.0):
+            raise ValueError(
+                f"global_pruning_sparsity must be in [0, 1), got {global_pruning_sparsity}"
+            )
+        return (self.bytes_per_orig_token * 8.0) / (1.0 - global_pruning_sparsity)
+
+
+def compute_plaid_num_centroids(total_indexed_tokens: int) -> int:
+    """ColBERTv2 / Fast-PLAID K-means partition count: 2^floor(log2(16 * sqrt(N_tok)))."""
+    if total_indexed_tokens < 1:
+        raise ValueError(f"total_indexed_tokens must be >= 1, got {total_indexed_tokens}")
+    raw_partitions = int(2 ** math.floor(math.log2(16.0 * math.sqrt(total_indexed_tokens))))
+    return max(1, min(raw_partitions, total_indexed_tokens))
+
+
+def compute_plaid_bit_cost(
+    ref: PlaidReferenceEntry,
+    config: BenchmarkConfig,
+    dataset_name: str | None = None,
+    pruning_sparsity: float | None = None,
+    avg_doc_len: int | None = None,
+) -> PlaidBitCostBreakdown:
+    """Compute theoretical PLAID storage cost per indexed token and normalized corpus units."""
+    ds_name = dataset_name or config.default_dataset
+    dataset = config.get_dataset(ds_name)
+    global_sp = config.pruning_sparsity if pruning_sparsity is None else pruning_sparsity
+    if not (0.0 <= global_sp < 1.0):
+        raise ValueError(f"pruning_sparsity must be in [0, 1), got {global_sp}")
+
+    eff_sp = global_sp if ref.pruning_sparsity is None else ref.pruning_sparsity
+    doc_len = config.avg_doc_len if avg_doc_len is None else avg_doc_len
+    if doc_len <= 0:
+        raise ValueError(f"avg_doc_len must be > 0, got {doc_len}")
+    eff_doc_len = min(doc_len, ref.max_doc_len) if ref.max_doc_len is not None else doc_len
+
+    # Scale dataset token count (recorded at config.pruning_sparsity) to this PLAID model's sparsity.
+    indexed_tokens = max(
+        1,
+        round(dataset.tokens * (1.0 - eff_sp) / (1.0 - config.pruning_sparsity)),
+    )
+    num_centroids = compute_plaid_num_centroids(indexed_tokens)
+
+    residual_bits = float(ref.dim * ref.n_bits)
+    centroid_id_bits = math.log2(num_centroids) if num_centroids > 1 else 0.0
+    bucket_meta_bits = (2 * (2**ref.n_bits) - 1) * 16
+    codebook_bits = (
+        num_centroids * ref.dim * ref.centroid_dtype_bits + bucket_meta_bits
+    ) / indexed_tokens
+
+    if ref.compress_only:
+        ivf_bits = 0.0
+    else:
+        indexed_toks_per_doc = max(1.0, (1.0 - eff_sp) * eff_doc_len)
+        num_docs = max(1.0, indexed_tokens / indexed_toks_per_doc)
+        gap_bits_per_posting = max(
+            1.0,
+            math.log2(max(1.0, (num_centroids * num_docs) / indexed_tokens)) + 2.0,
+        )
+        doclens_bits = 32.0 / indexed_toks_per_doc
+        ivf_lengths_bits = (32.0 * num_centroids) / indexed_tokens
+        ivf_bits = gap_bits_per_posting + doclens_bits + ivf_lengths_bits
+
+    return PlaidBitCostBreakdown(
+        model_id=ref.id,
+        dataset=ds_name,
+        dim=ref.dim,
+        n_bits=ref.n_bits,
+        num_centroids=num_centroids,
+        residual_bits=residual_bits,
+        centroid_id_bits=centroid_id_bits,
+        codebook_bits=codebook_bits,
+        ivf_bits=ivf_bits,
+        pruning_sparsity=eff_sp,
+        avg_doc_len=doc_len,
+        effective_doc_len=eff_doc_len,
+    )
 
 
 def log2_comb(n: float, k: float) -> float:
@@ -536,6 +701,26 @@ def load_benchmark_config(path: str | Path) -> BenchmarkConfig:
             )
         )
 
+    plaid_references: list[PlaidReferenceEntry] = []
+    for p in raw.get("plaid_references", []) or []:
+        sp_raw = p.get("pruning_sparsity", 0.0)
+        max_len_raw = p.get("max_doc_len", None)
+        plaid_references.append(
+            PlaidReferenceEntry(
+                id=str(p["id"]),
+                name=str(p["name"]),
+                dim=int(p["dim"]),
+                n_bits=int(p["n_bits"]),
+                ndcg10=float(p["ndcg10"]),
+                pruning_sparsity=None if sp_raw is None else float(sp_raw),
+                max_doc_len=None if max_len_raw is None else int(max_len_raw),
+                compress_only=bool(p.get("compress_only", False)),
+                centroid_dtype_bits=int(p.get("centroid_dtype_bits", 16)),
+                status=p.get("status", "measured"),
+                notes=str(p.get("notes", "")),
+            )
+        )
+
     return BenchmarkConfig(
         pruning_sparsity=float(defaults["pruning_sparsity"]),
         avg_doc_len=int(defaults["avg_doc_len"]),
@@ -547,4 +732,5 @@ def load_benchmark_config(path: str | Path) -> BenchmarkConfig:
         reference_codec=reference_codec,
         beir_datasets=datasets,
         models=tuple(models),
+        plaid_references=tuple(plaid_references),
     )

@@ -31,6 +31,7 @@ from MICE.sae.compression_model import (
     BenchmarkConfig,
     compute_bit_cost,
     compute_pareto_frontier,
+    compute_plaid_bit_cost,
     load_benchmark_config,
 )
 
@@ -97,6 +98,22 @@ def serialize_config_for_js(config: BenchmarkConfig) -> dict[str, Any]:
                 "notes": m.notes,
             }
             for m in config.models
+        ],
+        "plaid_references": [
+            {
+                "id": p.id,
+                "name": p.name,
+                "dim": p.dim,
+                "n_bits": p.n_bits,
+                "ndcg10": p.ndcg10,
+                "pruning_sparsity": p.pruning_sparsity,
+                "max_doc_len": p.max_doc_len,
+                "compress_only": p.compress_only,
+                "centroid_dtype_bits": p.centroid_dtype_bits,
+                "status": p.status,
+                "notes": p.notes,
+            }
+            for p in config.plaid_references
         ],
     }
 
@@ -279,6 +296,7 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
     .badge-win {{ background: rgba(34, 197, 94, 0.18); color: #4ade80; }}
     .badge-lose {{ background: rgba(239, 68, 68, 0.18); color: #f87171; }}
     .badge-ref {{ background: rgba(56, 189, 248, 0.18); color: #7dd3fc; }}
+    .badge-plaid {{ background: rgba(232, 121, 249, 0.18); color: #f0abfc; }}
     button.reset-btn {{
       width: 100%;
       background: #0ea5e9;
@@ -345,6 +363,14 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
           <input type="checkbox" id="cb-show-raw-text" checked />
           <span>Show raw UTF-8 &amp; zstd document text size lines</span>
         </label>
+        <label class="checkbox-row">
+          <input type="checkbox" id="cb-show-plaid" checked />
+          <span>Show theoretical PLAID reference points (e.g., LateOn)</span>
+        </label>
+        <label class="checkbox-row">
+          <input type="checkbox" id="cb-log-x" />
+          <span>Log-scale X-axis (compare BAE vs. PLAID together)</span>
+        </label>
         <div class="hint">
           Uncheck both Token ID boxes if the decoder already has document text (0b token ID everywhere).
         </div>
@@ -362,6 +388,13 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
           <span class="val" id="val-doclen"></span>
         </label>
         <input type="range" id="slider-doclen" min="50" max="1000" step="50" />
+
+        <label class="field-label" style="margin-top:8px;">
+          <span>Max Storage Cutoff (B / orig tok)</span>
+          <span class="val" id="val-max-bytes"></span>
+        </label>
+        <input type="range" id="slider-max-bytes" min="0" max="100" step="0.5" />
+        <div class="hint">Filters outliers above cutoff (0 = no limit). Default: 10 B / orig doc token.</div>
       </div>
 
       <div class="control-group">
@@ -432,11 +465,40 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
       step2_per_word_gamma: "Step 2 (Per-Word+γ)"
     }};
 
-    const VARIANT_META = {{
-      unordered_bae:     {{ label: "Unordered BAE",     color: "#38bdf8", symbol: "circle" }},
-      rank_weighted_bae: {{ label: "Rank-Weighted BAE", color: "#f97316", symbol: "diamond" }},
-      adaptive_l0_bae:   {{ label: "Adaptive L0 BAE",   color: "#22c55e", symbol: "star" }}
-    }};
+    // Color encodes Rank Weights (RW = orange, No-RW = blue);
+    // Shape encodes Architecture (circle = topK-BAE, square = topK-RQ-BAE, diamond = Ada-BAE, star = Ada-RQ-BAE).
+    const COLOR_RW = "#f97316";
+    const COLOR_NO_RW = "#38bdf8";
+
+    function modelHasRW(model) {{
+      return model.variant === "rank_weighted_bae" || Boolean(model.use_rank_weights);
+    }}
+
+    function modelGroup(model) {{
+      const rw = modelHasRW(model);
+      const color = rw ? COLOR_RW : COLOR_NO_RW;
+      const rwSuffix = rw ? " (RW)" : "";
+      if (model.variant === "unordered_bae" || model.variant === "rank_weighted_bae") {{
+        return {{ key: "topk_" + (rw ? "rw" : "norw"), label: "topK-BAE" + rwSuffix, color, symbol: "circle" }};
+      }}
+      if (model.variant === "rq_bae") {{
+        return {{ key: "rq_" + (rw ? "rw" : "norw"), label: "topK-RQ-BAE" + rwSuffix, color, symbol: "square" }};
+      }}
+      if (model.variant === "adaptive_l0_bae") {{
+        if ((model.n_stages || 1) > 1) {{
+          return {{ key: "adarq_" + (rw ? "rw" : "norw"), label: "Ada-RQ-BAE" + rwSuffix, color, symbol: "star" }};
+        }}
+        return {{ key: "ada_" + (rw ? "rw" : "norw"), label: "Ada-BAE" + rwSuffix, color, symbol: "diamond" }};
+      }}
+      return {{ key: model.variant, label: model.variant, color, symbol: "circle" }};
+    }}
+
+    const GROUP_ORDER = [
+      "topk_norw", "topk_rw",
+      "rq_norw", "rq_rw",
+      "ada_norw", "ada_rw",
+      "adarq_norw", "adarq_rw"
+    ];
 
     // Lanczos approximation for ln(Gamma(z)) so fractional avg_k matches Python math.lgamma
     function lgamma(z) {{
@@ -531,7 +593,61 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
       const gbPer1MDocs = (bytesPerDoc * 1e6) / (1024 ** 3);
       return {{
         model, scheme, fid, ord, lenH, mag, tok, tbl, totalBits,
-        bytesPerOrigTok, bytesPerDoc, gbPer1MDocs, ndcg10
+        bytesPerOrigTok, bytesPerDoc, gbPer1MDocs, ndcg10, isPlaid: false
+      }};
+    }}
+
+    function computePlaidNumCentroids(totalIndexedTokens) {{
+      const raw = Math.pow(2, Math.floor(Math.log2(16.0 * Math.sqrt(totalIndexedTokens))));
+      return Math.max(1, Math.min(Math.trunc(raw), totalIndexedTokens));
+    }}
+
+    function computePlaidRow(ref, state) {{
+      const ds = getDataset(state.dataset);
+      const effSparsity = (ref.pruning_sparsity === null || ref.pruning_sparsity === undefined)
+        ? state.sparsity
+        : ref.pruning_sparsity;
+      const effDocLen = (ref.max_doc_len !== null && ref.max_doc_len !== undefined)
+        ? Math.min(state.docLen, ref.max_doc_len)
+        : state.docLen;
+
+      const indexedTokens = Math.max(
+        1,
+        Math.round(ds.tokens * (1.0 - effSparsity) / (1.0 - CONFIG.defaults.pruning_sparsity))
+      );
+      const numCentroids = computePlaidNumCentroids(indexedTokens);
+
+      const resBits = ref.dim * ref.n_bits;
+      const cidBits = numCentroids > 1 ? Math.log2(numCentroids) : 0.0;
+      const bucketMetaBits = (2 * Math.pow(2, ref.n_bits) - 1) * 16;
+      const cbBits = (numCentroids * ref.dim * ref.centroid_dtype_bits + bucketMetaBits) / indexedTokens;
+
+      let ivfBits = 0.0;
+      if (!ref.compress_only) {{
+        const indexedToksPerDoc = Math.max(1.0, (1.0 - effSparsity) * effDocLen);
+        const numDocs = Math.max(1.0, indexedTokens / indexedToksPerDoc);
+        const gapBitsPerPosting = Math.max(
+          1.0,
+          Math.log2(Math.max(1.0, (numCentroids * numDocs) / indexedTokens)) + 2.0
+        );
+        const doclensBits = 32.0 / indexedToksPerDoc;
+        const ivfLengthsBits = (32.0 * numCentroids) / indexedTokens;
+        ivfBits = gapBitsPerPosting + doclensBits + ivfLengthsBits;
+      }}
+
+      const totalIndexedBits = resBits + cidBits + cbBits + ivfBits;
+      const bytesPerDoc = (1.0 - effSparsity) * totalIndexedBits * effDocLen / 8.0;
+      const bytesPerOrigTok = bytesPerDoc / state.docLen;
+      const gbPer1MDocs = (bytesPerDoc * 1e6) / (1024 ** 3);
+      // Equivalent bits per kept MICE token for apples-to-apples comparison on bits_per_kept_token axis
+      const totalBits = (bytesPerOrigTok * 8.0) / (1.0 - state.sparsity);
+
+      return {{
+        ref, isPlaid: true, numCentroids,
+        resBits, cidBits, cbBits, ivfBits, totalIndexedBits,
+        effSparsity, effDocLen,
+        bytesPerDoc, bytesPerOrigTok, gbPer1MDocs, totalBits,
+        ndcg10: ref.ndcg10
       }};
     }}
 
@@ -599,8 +715,11 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
         standalone: document.getElementById("cb-standalone").checked,
         alwaysStore: document.getElementById("cb-always-token-id").checked,
         showRawText: document.getElementById("cb-show-raw-text").checked,
+        showPlaid: document.getElementById("cb-show-plaid").checked,
+        logX: document.getElementById("cb-log-x").checked,
         sparsity: parseFloat(document.getElementById("slider-sparsity").value),
         docLen: parseInt(document.getElementById("slider-doclen").value, 10),
+        maxBytes: parseFloat(document.getElementById("slider-max-bytes").value),
         permFactor: parseFloat(document.getElementById("slider-perm").value),
       }};
     }}
@@ -618,6 +737,8 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
     function updateReadouts(state) {{
       document.getElementById("val-sparsity").textContent = (state.sparsity * 100).toFixed(1) + "%";
       document.getElementById("val-doclen").textContent = state.docLen + " tok";
+      document.getElementById("val-max-bytes").textContent =
+        state.maxBytes > 0 ? state.maxBytes.toFixed(1) + " B/tok" : "No limit";
       document.getElementById("val-perm").textContent = state.permFactor.toFixed(2);
     }}
 
@@ -641,8 +762,22 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
         for (const m of activeModels) rows.push(computeRow(m, state.schemeMode, state));
       }}
 
+      if (state.maxBytes > 0 && !state.logX) {{
+        rows = rows.filter(r => r.bytesPerOrigTok <= state.maxBytes);
+      }}
+
+      const activePlaidRefs = state.showPlaid
+        ? (CONFIG.plaid_references || []).filter(p => p.status === "measured")
+        : [];
+      const plaidRows = activePlaidRefs.map(p => computePlaidRow(p, state));
+      const inRangePlaid = (state.maxBytes > 0 && !state.logX)
+        ? plaidRows.filter(r => r.bytesPerOrigTok <= state.maxBytes)
+        : plaidRows;
+      const offScalePlaid = (state.maxBytes > 0 && !state.logX)
+        ? plaidRows.filter(r => r.bytesPerOrigTok > state.maxBytes)
+        : [];
+
       const frontier = computePareto(rows, state.unit);
-      const frontierIds = new Set(frontier.map(r => r.model.id + "::" + r.scheme));
       const ds = getDataset(state.dataset);
       const rawTextX = textSizeInUnit(CONFIG.defaults.raw_text_bytes_per_orig_token, state);
       const zstdTextX = textSizeInUnit(CONFIG.defaults.compressed_text_bytes_per_orig_token, state);
@@ -650,21 +785,14 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
       document.getElementById("summary-banner").textContent =
         `Dataset: ${{ds.name}} (${{(ds.tokens/1e6).toFixed(2)}}M tok) · Raw text: ${{rawTextX.toFixed(1)}} ${{uSuffix}} (zstd: ${{zstdTextX.toFixed(1)}} ${{uSuffix}}) · Pareto: ${{frontier.length}}`;
 
-      function wrapPlotLabel(name, scheme, schemeMode) {{
-        let label = name
-          .replace("Unordered ", "")
-          .replace("Adaptive L0 Token-Gate ", "L0 ")
-          .replace("40-ep Warm-Start ", "40ep ")
-          .replace("1-ep ", "1ep ")
-          .replace("Rank-Weighted BAE ", "Rank-W ")
-          .replace("Continuous SAE ", "Cont ")
-          .replace(" [proj]", "");
+      function shortPlotLabel(model, scheme, schemeMode) {{
+        const isAda = model.variant === "adaptive_l0_bae";
+        const kStr = isAda ? `k̄=${{model.k.toFixed(1)}}` : `k=${{Math.round(model.k)}}`;
+        const epTag = model.name.includes("1-ep") ? " (1ep)" : "";
         if (schemeMode === "compare_all") {{
-          label += "<br>[" + SCHEME_LABELS[scheme] + "]";
-        }} else if (label.length > 16 && label.includes(" (")) {{
-          label = label.replace(" (", "<br>(");
+          return `${{kStr}}${{epTag}}<br>[${{SCHEME_LABELS[scheme]}}]`;
         }}
-        return label;
+        return `${{kStr}}${{epTag}}`;
       }}
 
       // 1. Pareto Plot — push Pareto Frontier line FIRST so it renders behind markers
@@ -677,60 +805,132 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
         line: {{ color: "#22c55e", width: 2.5, dash: "solid" }},
         hoverinfo: "skip"
       }}];
-      for (const [variant, meta] of Object.entries(VARIANT_META)) {{
-        const vRows = rows.filter(r => r.model.variant === variant);
-        if (vRows.length === 0) continue;
+      const groupedRows = new Map();
+      for (const r of rows) {{
+        const g = modelGroup(r.model);
+        if (!groupedRows.has(g.key)) groupedRows.set(g.key, {{ meta: g, rows: [] }});
+        groupedRows.get(g.key).rows.push(r);
+      }}
+      const orderedKeys = [
+        ...GROUP_ORDER.filter(k => groupedRows.has(k)),
+        ...[...groupedRows.keys()].filter(k => !GROUP_ORDER.includes(k))
+      ];
+      for (const key of orderedKeys) {{
+        const {{ meta, rows: vRows }} = groupedRows.get(key);
         traces.push({{
           type: "scatter",
           mode: "markers+text",
           name: meta.label,
           x: vRows.map(r => getX(r, state.unit)),
           y: vRows.map(r => r.ndcg10),
-          text: vRows.map(r => wrapPlotLabel(r.model.name, r.scheme, state.schemeMode)),
+          text: vRows.map(r => shortPlotLabel(r.model, r.scheme, state.schemeMode)),
           textposition: "top center",
           textfont: {{
             size: 10,
             color: "#cbd5e1"
           }},
           marker: {{
-            size: 12,
+            size: meta.symbol === "star" ? 14 : 11,
             color: meta.color,
             symbol: meta.symbol,
-            line: {{
-              width: vRows.map(r => frontierIds.has(r.model.id + "::" + r.scheme) ? 2.5 : 1),
-              color: vRows.map(r => frontierIds.has(r.model.id + "::" + r.scheme) ? "#ffffff" : "#0f172a")
-            }}
+            line: {{ width: 1, color: "#0f172a" }}
           }},
           hovertemplate: vRows.map(r =>
-            `<b>${{r.model.name}}</b> [${{r.model.status}}]<br>` +
+            `<b>${{r.model.name}}</b> [${{meta.label}}]<br>` +
             `Codec: ${{SCHEME_LABELS[r.scheme]}}<br>` +
             `nDCG@10: <b>${{r.ndcg10.toFixed(4)}}</b><br>` +
-            `Total: <b>${{r.totalBits.toFixed(1)}}</b> bits/kept tok (${{r.gbPer1MDocs.toFixed(2)}} GB/1M docs)<br>` +
+            `Total: <b>${{r.totalBits.toFixed(1)}}</b> bits/kept tok (${{r.bytesPerOrigTok.toFixed(2)}} B/orig tok · ${{r.gbPer1MDocs.toFixed(2)}} GB/1M docs)<br>` +
             `Breakdown: IDs ${{r.fid.toFixed(1)}} + Ord ${{r.ord.toFixed(1)}} + Len ${{r.lenH.toFixed(1)}} + Mag ${{r.mag.toFixed(1)}} + TokID ${{r.tok.toFixed(1)}} + Tbl ${{r.tbl.toFixed(1)}}<br>` +
             `<extra></extra>`
           )
         }});
       }}
 
+      if (inRangePlaid.length > 0) {{
+        traces.push({{
+          type: "scatter",
+          mode: "markers+text",
+          name: "PLAID References (Theoretical)",
+          x: inRangePlaid.map(r => getX(r, state.unit)),
+          y: inRangePlaid.map(r => r.ndcg10),
+          text: inRangePlaid.map(r => r.ref.name),
+          textposition: "top center",
+          textfont: {{ size: 10, color: "#f0abfc" }},
+          marker: {{
+            size: 13,
+            color: "#e879f9",
+            symbol: "triangle-up",
+            line: {{ width: 1, color: "#0f172a" }}
+          }},
+          hovertemplate: inRangePlaid.map(r => {{
+            const truncNote = r.effDocLen < state.docLen
+              ? ` (capped ${{r.effDocLen}}/${{state.docLen}} tok)`
+              : "";
+            return (
+              `<b>${{r.ref.name}}</b> [Theoretical PLAID]<br>` +
+              `Config: dim=${{r.ref.dim}}, n_bits=${{r.ref.n_bits}}, C=${{r.numCentroids.toLocaleString()}}, ` +
+              `pruning=${{(r.effSparsity * 100).toFixed(1)}}%${{truncNote}}<br>` +
+              `nDCG@10: <b>${{r.ndcg10.toFixed(4)}}</b><br>` +
+              `Storage: <b>${{r.totalIndexedBits.toFixed(1)}}</b> b/idx tok ` +
+              `(${{r.bytesPerOrigTok.toFixed(2)}} B/orig tok · ${{r.gbPer1MDocs.toFixed(2)}} GB/1M docs)<br>` +
+              `Breakdown (b/idx tok): Res ${{r.resBits.toFixed(1)}} + CID ${{r.cidBits.toFixed(1)}} + ` +
+              `CB ${{r.cbBits.toFixed(1)}} + IVF ${{r.ivfBits.toFixed(1)}}<br>` +
+              `<extra></extra>`
+            );
+          }})
+        }});
+      }}
+
       const ub = CONFIG.defaults.uncompressed_baseline;
-      const allXs = rows.map(r => getX(r, state.unit));
+      const allXs = [
+        ...rows.map(r => getX(r, state.unit)),
+        ...inRangePlaid.map(r => getX(r, state.unit))
+      ];
       if (state.showRawText) allXs.push(rawTextX, zstdTextX);
-      const maxX = Math.max(...allXs) * 1.10;
-      const minX = Math.max(0, Math.min(...allXs) * 0.80);
-      const minY = Math.min(...rows.map(r => r.ndcg10)) - 0.004;
-      const maxY = Math.max(ub.ndcg10, ...rows.map(r => r.ndcg10)) + 0.004;
+      const rawMaxX = allXs.length > 0 ? Math.max(...allXs) * 1.10 : 10.0;
+      const maxX = (state.maxBytes > 0 && !state.logX)
+        ? Math.min(rawMaxX, textSizeInUnit(state.maxBytes, state))
+        : rawMaxX;
+      const positiveXs = allXs.filter(x => x > 0);
+      const minX = state.logX
+        ? (positiveXs.length > 0 ? Math.min(...positiveXs) * 0.75 : 0.1)
+        : (allXs.length > 0 ? Math.max(0, Math.min(...allXs) * 0.80) : 0);
+      const logMaxX = state.logX ? Math.max(maxX * 1.25, minX * 10) : maxX;
+      const allYs = [
+        ...rows.map(r => r.ndcg10),
+        ...plaidRows.map(r => r.ndcg10)
+      ];
+      const minY = allYs.length > 0 ? Math.min(...allYs) - 0.004 : 0.56;
+      const maxY = Math.max(ub.ndcg10, ...(allYs.length > 0 ? allYs : [ub.ndcg10])) + 0.004;
+
+      const annX = val => state.logX ? Math.log10(Math.max(val, 1e-6)) : val;
 
       const shapes = [{{
         type: "line",
-        x0: minX, x1: maxX, y0: ub.ndcg10, y1: ub.ndcg10,
+        x0: minX, x1: state.logX ? logMaxX : maxX, y0: ub.ndcg10, y1: ub.ndcg10,
         line: {{ color: "#94a3b8", width: 1.5, dash: "dash" }}
       }}];
       const annotations = [{{
-        x: maxX * 0.99, y: ub.ndcg10,
+        x: annX((state.logX ? logMaxX : maxX) * 0.99), y: ub.ndcg10,
         xanchor: "right", yanchor: "bottom",
         text: `${{ub.name}} (${{ub.ndcg10.toFixed(4)}})`,
         showarrow: false, font: {{ size: 11, color: "#94a3b8" }}
       }}];
+
+      for (const r of offScalePlaid) {{
+        shapes.push({{
+          type: "line",
+          x0: minX, x1: maxX, y0: r.ndcg10, y1: r.ndcg10,
+          line: {{ color: "#e879f9", width: 1.4, dash: "longdash" }},
+          opacity: 0.65
+        }});
+        annotations.push({{
+          x: maxX * 0.99, y: r.ndcg10,
+          xanchor: "right", yanchor: "bottom",
+          text: `${{r.ref.name}}: ${{getX(r, state.unit).toFixed(1)}} ${{uSuffix}} → (enable Log X or raise cutoff)`,
+          showarrow: false, font: {{ size: 11, color: "#f0abfc" }}
+        }});
+      }}
 
       if (state.showRawText) {{
         shapes.push(
@@ -747,13 +947,13 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
         );
         annotations.push(
           {{
-            x: rawTextX, y: minY + 0.001,
+            x: annX(rawTextX), y: minY + 0.001,
             xanchor: "left", yanchor: "bottom", xshift: 4,
             text: `Raw UTF-8 Text (${{rawTextX.toFixed(1)}})`,
             showarrow: false, font: {{ size: 11, color: "#facc15" }}
           }},
           {{
-            x: zstdTextX, y: minY + 0.001,
+            x: annX(zstdTextX), y: minY + 0.001,
             xanchor: "left", yanchor: "bottom", xshift: 4,
             text: `zstd Text ~3× (${{zstdTextX.toFixed(1)}})`,
             showarrow: false, font: {{ size: 11, color: "#2dd4bf" }}
@@ -766,10 +966,19 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
         paper_bgcolor: "rgba(0,0,0,0)",
         plot_bgcolor: "#0f172a",
         font: {{ color: "#e2e8f0" }},
-        margin: {{ l: 64, r: 24, t: 28, b: 56 }},
-        xaxis: {{ title: unitLabel(state.unit), gridcolor: "#1e293b", range: [minX, maxX] }},
-        yaxis: {{ title: "BEIR13 Decontaminated nDCG@10", gridcolor: "#1e293b", range: [minY, maxY] }},
-        legend: {{ orientation: "h", y: -0.18 }},
+        margin: {{ l: 76, r: 24, t: 28, b: 80 }},
+        xaxis: {{
+          title: {{ text: unitLabel(state.unit) + (state.logX ? " (log scale)" : ""), font: {{ size: 13, color: "#e2e8f0" }}, standoff: 12 }},
+          type: state.logX ? "log" : "linear",
+          gridcolor: "#1e293b",
+          range: state.logX ? [Math.log10(minX), Math.log10(logMaxX)] : [minX, maxX]
+        }},
+        yaxis: {{
+          title: {{ text: "BEIR13 Decontaminated nDCG@10", font: {{ size: 13, color: "#e2e8f0" }}, standoff: 10 }},
+          gridcolor: "#1e293b",
+          range: [minY, maxY]
+        }},
+        legend: {{ orientation: "h", y: -0.20 }},
         shapes,
         annotations
       }}, {{ responsive: true }});
@@ -785,18 +994,30 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
             return cands[0];
           }})
         : rows;
-      const sortedBar = [...barRows].sort((a, b) => b.totalBits - a.totalBits);
+      const sortedBar = [...barRows, ...inRangePlaid].sort((a, b) => getX(b, state.unit) - getX(a, state.unit));
       const barSchemeLabel = sc => SCHEME_LABELS[sc].replace(/^Step [0-9]+ /, "").replace(/^[(](.*)[)]$/, "$1");
-      const yLabels = sortedBar.map(r => `${{r.model.name}} [${{barSchemeLabel(r.scheme)}}]`);
+      const yLabels = sortedBar.map(r => r.isPlaid
+        ? `${{r.ref.name}} [PLAID ${{r.ref.n_bits}}b]`
+        : `${{r.model.name}} [${{barSchemeLabel(r.scheme)}}]`
+      );
+      const plaidUnitScale = r => r.totalIndexedBits > 0 ? getX(r, state.unit) / r.totalIndexedBits : 0.0;
 
       const stackDefs = [
-        ["Feature IDs", r => r.fid * scale, "#38bdf8"],
-        ["Ordering / Rank", r => r.ord * scale, "#f97316"],
-        ["Length Header", r => r.lenH * scale, "#22c55e"],
-        ["Magnitudes", r => r.mag * scale, "#ef4444"],
-        ["Token ID", r => r.tok * scale, "#94a3b8"],
-        ["Per Token Table", r => r.tbl * scale, "#eab308"]
+        ["Feature IDs", r => r.isPlaid ? 0 : r.fid * scale, "#38bdf8"],
+        ["Ordering / Rank", r => r.isPlaid ? 0 : r.ord * scale, "#f97316"],
+        ["Length Header", r => r.isPlaid ? 0 : r.lenH * scale, "#22c55e"],
+        ["Magnitudes", r => r.isPlaid ? 0 : r.mag * scale, "#ef4444"],
+        ["Token ID", r => r.isPlaid ? 0 : r.tok * scale, "#94a3b8"],
+        ["Per Token Table", r => r.isPlaid ? 0 : r.tbl * scale, "#eab308"]
       ];
+      if (inRangePlaid.length > 0) {{
+        stackDefs.push(
+          ["PLAID Residuals", r => r.isPlaid ? r.resBits * plaidUnitScale(r) : 0, "#e879f9"],
+          ["PLAID Centroid ID", r => r.isPlaid ? r.cidBits * plaidUnitScale(r) : 0, "#a855f7"],
+          ["PLAID Codebook", r => r.isPlaid ? r.cbBits * plaidUnitScale(r) : 0, "#c084fc"],
+          ["PLAID IVF / Doclens", r => r.isPlaid ? r.ivfBits * plaidUnitScale(r) : 0, "#f472b6"]
+        );
+      }}
       const barTraces = stackDefs.map(([name, fn, color]) => ({{
         type: "bar",
         orientation: "h",
@@ -808,10 +1029,19 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
       }}));
 
       const maxBarX = Math.max(
-        ...sortedBar.map(r => r.totalBits * scale),
+        ...sortedBar.map(r => getX(r, state.unit)),
         state.showRawText ? rawTextX : 0
       );
-      const markerX = -maxBarX * 0.018;
+      const posBarXs = [
+        ...sortedBar.map(r => getX(r, state.unit)),
+        ...(state.showRawText ? [rawTextX, zstdTextX] : [])
+      ].filter(x => x > 0);
+      const minBarPos = posBarXs.length > 0 ? Math.min(...posBarXs) : 0.1;
+      const barLogMin = minBarPos * 0.5;
+      const barLogMax = Math.max(maxBarX * 1.25, barLogMin * 10);
+      const markerX = state.logX
+        ? Math.pow(10, Math.log10(barLogMin) + 0.018 * (Math.log10(barLogMax) - Math.log10(barLogMin)))
+        : -maxBarX * 0.018;
       barTraces.push({{
         type: "scatter",
         mode: "markers",
@@ -821,18 +1051,23 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
         y: yLabels,
         marker: {{
           size: 11,
-          color: sortedBar.map(r => VARIANT_META[r.model.variant].color),
-          symbol: sortedBar.map(r => VARIANT_META[r.model.variant].symbol),
-          line: {{
-            width: sortedBar.map(r => frontierIds.has(r.model.id + "::" + r.scheme) ? 2.2 : 1),
-            color: sortedBar.map(r => frontierIds.has(r.model.id + "::" + r.scheme) ? "#ffffff" : "#0f172a")
-          }}
+          color: sortedBar.map(r => r.isPlaid ? "#e879f9" : modelGroup(r.model).color),
+          symbol: sortedBar.map(r => r.isPlaid ? "triangle-up" : modelGroup(r.model).symbol),
+          line: {{ width: 1, color: "#0f172a" }}
         }},
-        hovertemplate: sortedBar.map(r =>
-          `<b>${{r.model.name}}</b> (${{VARIANT_META[r.model.variant].label}})<br>` +
-          `Codec: ${{SCHEME_LABELS[r.scheme]}}<br>` +
-          `Total: <b>${{(r.totalBits * scale).toFixed(2)}}</b> ${{uSuffix}}<br>` +
-          `nDCG@10: <b>${{r.ndcg10.toFixed(4)}}</b><extra></extra>`
+        hovertemplate: sortedBar.map(r => r.isPlaid
+          ? (
+            `<b>${{r.ref.name}}</b> (Theoretical PLAID)<br>` +
+            `dim=${{r.ref.dim}}, n_bits=${{r.ref.n_bits}}, C=${{r.numCentroids.toLocaleString()}}<br>` +
+            `Total: <b>${{getX(r, state.unit).toFixed(2)}}</b> ${{uSuffix}}<br>` +
+            `nDCG@10: <b>${{r.ndcg10.toFixed(4)}}</b><extra></extra>`
+          )
+          : (
+            `<b>${{r.model.name}}</b> (${{modelGroup(r.model).label}})<br>` +
+            `Codec: ${{SCHEME_LABELS[r.scheme]}}<br>` +
+            `Total: <b>${{(r.totalBits * scale).toFixed(2)}}</b> ${{uSuffix}}<br>` +
+            `nDCG@10: <b>${{r.ndcg10.toFixed(4)}}</b><extra></extra>`
+          )
         )
       }});
 
@@ -851,12 +1086,12 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
         );
         barAnnotations.push(
           {{
-            x: rawTextX, y: yLabels.length - 0.5, yanchor: "bottom",
+            x: annX(rawTextX), y: yLabels.length - 0.5, yanchor: "bottom",
             text: `Raw UTF-8 (${{rawTextX.toFixed(1)}} ${{uSuffix}})`,
             showarrow: false, font: {{ size: 10, color: "#facc15" }}
           }},
           {{
-            x: zstdTextX, y: yLabels.length - 0.5, yanchor: "bottom",
+            x: annX(zstdTextX), y: yLabels.length - 0.5, yanchor: "bottom",
             text: `zstd Text (${{zstdTextX.toFixed(1)}} ${{uSuffix}})`,
             showarrow: false, font: {{ size: 10, color: "#2dd4bf" }}
           }}
@@ -869,7 +1104,15 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
         plot_bgcolor: "#0f172a",
         font: {{ color: "#e2e8f0" }},
         margin: {{ l: 255, r: 24, t: 28, b: 48 }},
-        xaxis: {{ title: unitLabel(state.unit), gridcolor: "#1e293b", zeroline: false, range: [-maxBarX * 0.036, maxBarX * 1.04] }},
+        xaxis: {{
+          title: unitLabel(state.unit) + (state.logX ? " (log scale)" : ""),
+          type: state.logX ? "log" : "linear",
+          gridcolor: "#1e293b",
+          zeroline: false,
+          range: state.logX
+            ? [Math.log10(barLogMin), Math.log10(barLogMax)]
+            : [-maxBarX * 0.036, maxBarX * 1.04]
+        }},
         yaxis: {{ automargin: true }},
         legend: {{ orientation: "h", y: -0.22 }},
         shapes: barShapes,
@@ -880,8 +1123,24 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
       const baeRows = barRows.filter(r => r.model.variant === "unordered_bae");
       const tbody = document.querySelector("#breakeven-table tbody");
       tbody.innerHTML = "";
-      const tableRows = [...barRows].sort((a, b) => a.totalBits - b.totalBits);
+      const tableRows = [...barRows, ...plaidRows].sort((a, b) => a.totalBits - b.totalBits);
       for (const r of tableRows) {{
+        const tr = document.createElement("tr");
+        if (r.isPlaid) {{
+          const refNdcg = interpUnorderedBae(r.totalBits, baeRows);
+          tr.innerHTML = `
+            <td>${{r.ref.name}}</td>
+            <td>PLAID ${{r.ref.n_bits}}b (D=${{r.ref.dim}})</td>
+            <td>${{r.totalBits.toFixed(1)}} <span style="color:var(--muted);font-size:0.75rem;">(${{r.totalIndexedBits.toFixed(0)}}b/idx)</span></td>
+            <td>${{r.gbPer1MDocs.toFixed(2)}}</td>
+            <td><b>${{r.ndcg10.toFixed(4)}}</b></td>
+            <td>${{refNdcg !== null ? refNdcg.toFixed(4) : "—"}}</td>
+            <td>—</td>
+            <td><span class="badge badge-plaid">PLAID Ref</span></td>
+          `;
+          tbody.appendChild(tr);
+          continue;
+        }}
         const refNdcg = interpUnorderedBae(r.totalBits, baeRows);
         const isRef = r.model.variant === "unordered_bae";
         const baseNdcg = r.model.base_ndcg10 ?? r.model.ndcg10;
@@ -893,7 +1152,6 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
             ? '<span class="badge badge-win">Wins Pareto</span>'
             : '<span class="badge badge-lose">Below Unordered BAE</span>';
         }}
-        const tr = document.createElement("tr");
         tr.innerHTML = `
           <td>${{r.model.name}}</td>
           <td>${{SCHEME_LABELS[r.scheme]}}</td>
@@ -923,8 +1181,11 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
       document.getElementById("cb-standalone").checked = true;
       document.getElementById("cb-always-token-id").checked = false;
       document.getElementById("cb-show-raw-text").checked = true;
+      document.getElementById("cb-show-plaid").checked = true;
+      document.getElementById("cb-log-x").checked = false;
       document.getElementById("slider-sparsity").value = CONFIG.defaults.pruning_sparsity;
       document.getElementById("slider-doclen").value = CONFIG.defaults.avg_doc_len;
+      document.getElementById("slider-max-bytes").value = 10.0;
       document.getElementById("slider-perm").value = CONFIG.defaults.perm_entropy_factor;
     }}
 
@@ -932,7 +1193,8 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
     for (const id of [
       "scheme-select", "dataset-select", "unit-select",
       "cb-standalone", "cb-always-token-id", "cb-show-raw-text",
-      "slider-sparsity", "slider-doclen", "slider-perm"
+      "cb-show-plaid", "cb-log-x",
+      "slider-sparsity", "slider-doclen", "slider-max-bytes", "slider-perm"
     ]) {{
       document.getElementById(id).addEventListener("input", render);
       document.getElementById(id).addEventListener("change", render);
@@ -995,6 +1257,30 @@ def export_static_pngs(config: BenchmarkConfig, png_dir: Path) -> list[Path]:
     fx = [points[i][0] for i in frontier_idx]
     fy = [points[i][1] for i in frontier_idx]
     ax.plot(fx, fy, color="#16a34a", linewidth=2.0, label="Pareto Frontier", zorder=2)
+
+    for p in config.plaid_references:
+        if p.status != "measured":
+            continue
+        p_bd = compute_plaid_bit_cost(p, config)
+        p_bits = p_bd.equiv_bits_per_kept_token(config.pruning_sparsity)
+        ax.scatter(
+            p_bits,
+            p.ndcg10,
+            color="#c026d3",
+            s=90,
+            marker="^",
+            zorder=4,
+            label=f"{p.name} ({p_bd.bytes_per_orig_token:.1f} B/tok)",
+        )
+        ax.annotate(
+            p.name,
+            (p_bits, p.ndcg10),
+            textcoords="offset points",
+            xytext=(5, 4),
+            fontsize=8,
+            color="#a21caf",
+        )
+
     ax.axhline(
         config.uncompressed_baseline.ndcg10,
         color="#64748b",

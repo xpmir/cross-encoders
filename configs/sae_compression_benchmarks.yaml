@@ -6,6 +6,7 @@
 #   - ablation_micev2_ettin150m_l0_bae_token_gate_pareto (20261208_095657, 32k, token L0 gate)
 #   - ablation_micev2_ettin150m_l0_bae_token_gate_anneal (20261208_202338, 65k, 40-ep L0 warm-start)
 #   - ablation_micev2_ettin150m_l0_bae_token_gate_anneal_v2 (20261209_205812, 65k, 20-ep 2-stage RQ-L0)
+#   - ablation_micev2_ettin150m_l0_bae_token_gate_anneal_v3 (20261210_084013, 65k, K=128 S=2 RQ-L0 hinged budget)
 #
 # Regenerate the interactive dashboard in the Obsidian Vault:
 #   uv run python scripts/sae_compression_tradeoff.py \
@@ -236,3 +237,80 @@ models:
     ndcg10: 0.5920
     status: "measured"
     notes: "anneal_v2 (20261209_205812, 20-ep S=2 RQ-L0, M=65k, rw=False unordered-per-stage; BEIR13 avg_k=4.31 best / 3.97 last, val=6.64; nano-beir=0.5920, last=0.5879)."
+
+  # --- Measured 2-Stage RQ-L0 K=128 Hinged-Budget & Gentle-L0 (`anneal_v3`, 20261210_084013) ---
+  - id: "rq_l0_v3_k128_budget8_rw_t"
+    name: "RQ-L0 S=2 K=128 budget<=8 rw=T (BEIR13 avg k=5.80)"
+    variant: "adaptive_l0_bae"
+    k: 5.80
+    n_stages: 2
+    length_header_bits: 4.5
+    use_rank_weights: true
+    base_ndcg10: 0.5721
+    ndcg10: 0.5963
+    status: "measured"
+    notes: "anneal_v3 (20261210_084013, K=128 S=2 rw=True, budget=0.0551; BEIR13 avg_k=5.80 best / 5.57 last, val=9.83; nano-beir=0.5963, last=0.5959)."
+
+  - id: "rq_l0_v3_k128_budget16_150k_rw_t"
+    name: "RQ-L0 S=2 K=128 budget<=16 150k rw=T (BEIR13 avg k=6.61)"
+    variant: "adaptive_l0_bae"
+    k: 6.61
+    n_stages: 2
+    length_header_bits: 4.5
+    use_rank_weights: true
+    base_ndcg10: 0.5721
+    ndcg10: 0.5968
+    status: "measured"
+    notes: "anneal_v3 (20261210_084013, K=128 S=2 rw=True, budget=0.1181, anneal=150k; BEIR13 avg_k=6.61 best / 6.58 last, val=11.75; nano-beir=0.5968, last=0.5976)."
+
+  - id: "rq_l0_v3_k128_budget24_rw_f"
+    name: "RQ-L0 S=2 K=128 budget<=24 rw=F (BEIR13 avg k=10.77)"
+    variant: "adaptive_l0_bae"
+    k: 10.77
+    n_stages: 2
+    length_header_bits: 4.8
+    use_rank_weights: false
+    base_ndcg10: 0.5721
+    ndcg10: 0.5961
+    status: "measured"
+    notes: "anneal_v3 (20261210_084013, K=128 S=2 rw=False unordered-per-stage, budget=0.1811; BEIR13 avg_k=10.77 best / 10.63 last, val=18.59; nano-beir=0.5961, last=0.5980, RR@10=0.6579)."
+
+  - id: "rq_l0_v3_k128_l005_rw_t"
+    name: "RQ-L0 S=2 K=128 l=0.05 rw=T (BEIR13 avg k=17.83)"
+    variant: "adaptive_l0_bae"
+    k: 17.83
+    n_stages: 2
+    length_header_bits: 5.2
+    use_rank_weights: true
+    base_ndcg10: 0.5721
+    ndcg10: 0.6011
+    status: "measured"
+    notes: "anneal_v3 (20261210_084013, K=128 S=2 rw=True, lambda_reg_sae=0.05; BEIR13 avg_k=17.83 best / 15.81 last, val=29.16; nano-beir=0.6011, last=0.5984, best RR@10=0.6602)."
+
+  - id: "rq_l0_v3_k128_l0005_rw_t"
+    name: "RQ-L0 S=2 K=128 l=0.005 rw=T (BEIR13 avg k=66.67)"
+    variant: "adaptive_l0_bae"
+    k: 66.67
+    n_stages: 2
+    length_header_bits: 6.0
+    use_rank_weights: true
+    base_ndcg10: 0.5721
+    ndcg10: 0.5998
+    status: "measured"
+    notes: "anneal_v3 (20261210_084013, K=128 S=2 rw=True, lambda_reg_sae=0.005 uncapped IR ceiling; BEIR13 avg_k=66.67 best / 66.88 last, val=124.08; nano-beir=0.5998, last=0.5998)."
+
+# Theoretical PLAID multi-vector reference points (e.g., ColBERT / LateOn).
+# Storage is computed analytically from dim, n_bits, pruning_sparsity (0.0 = unpruned),
+# max_doc_len truncation cap, centroid codebook amortization, and optional IVF overhead.
+plaid_references:
+  - id: "lateon_plaid_4bit"
+    name: "LateOn (PLAID 4-bit)"
+    dim: 128
+    n_bits: 4
+    ndcg10: 0.5775
+    pruning_sparsity: 0.0
+    max_doc_len: 300
+    compress_only: false
+    centroid_dtype_bits: 16
+    status: "measured"
+    notes: "lightonai/LateOn (dim=128, n_bits=4, unpruned, max_doc_len=300) from experiments/mice_v2/evals/lateon_plaid_4bits.yaml (12/13 BEIR13 decont + fever_decontaminated=0.9250 from eval_lateon_plaid_index_speed; exact-float SPLADE top-100 rerank = 0.5843)."

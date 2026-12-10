@@ -11,9 +11,12 @@ import pytest
 
 from MICE.sae.compression_model import (
     ModelEntry,
+    PlaidReferenceEntry,
     compute_bit_cost,
     compute_ordering_bits,
     compute_pareto_frontier,
+    compute_plaid_bit_cost,
+    compute_plaid_num_centroids,
     load_benchmark_config,
 )
 
@@ -129,6 +132,9 @@ def test_cli_generates_self_contained_html(tmp_path: Path) -> None:
     assert "SAE Feature Compression" in content
     assert "step2_per_word_gamma" in content
     assert "Plotly.react" in content
+    assert "lateon_plaid_4bit" in content
+    assert "cb-show-plaid" in content
+    assert "cb-log-x" in content
 
 
 def test_adaptive_l0_ordering_bits() -> None:
@@ -151,3 +157,77 @@ def test_adaptive_l0_ordering_bits() -> None:
     # Fixed uint16 preserves order for free
     bd_fixed = compute_bit_cost(rw_t, "fixed_uint16", cfg, token_id_mode="standalone")
     assert bd_fixed.ordering_bits == pytest.approx(0.0)
+
+
+def test_plaid_num_centroids_matches_fast_plaid_formula() -> None:
+    # 16 * sqrt(6_500_000) ~= 40792 -> 2^15 = 32768
+    assert compute_plaid_num_centroids(6_500_000) == 32_768
+    # 16 * sqrt(20_000_000) ~= 71554 -> 2^16 = 65536
+    assert compute_plaid_num_centroids(20_000_000) == 65_536
+    # Small corpus clamp: cannot exceed total_indexed_tokens
+    assert compute_plaid_num_centroids(10) == 10
+    with pytest.raises(ValueError):
+        compute_plaid_num_centroids(0)
+
+
+def test_lateon_plaid_4bit_theoretical_storage() -> None:
+    cfg = load_benchmark_config(DEFAULT_YAML)
+    lateon = next(p for p in cfg.plaid_references if p.id == "lateon_plaid_4bit")
+    assert lateon.dim == 128
+    assert lateon.n_bits == 4
+    assert lateon.pruning_sparsity == 0.0
+    assert lateon.max_doc_len == 300
+    assert lateon.compress_only is False
+
+    bd_quora = compute_plaid_bit_cost(lateon, cfg, dataset_name="Quora")
+    assert bd_quora.residual_bits == pytest.approx(512.0)
+    assert bd_quora.num_centroids == 65_536
+    assert bd_quora.centroid_id_bits == pytest.approx(16.0)
+    assert bd_quora.codebook_bits > 0.0
+    assert bd_quora.ivf_bits > 0.0
+    assert bd_quora.effective_doc_len == 200
+    assert bd_quora.bytes_per_orig_token == pytest.approx(
+        bd_quora.total_bits_per_indexed_token / 8.0
+    )
+
+    # Small corpus (SciFact) has much higher codebook amortization per token than Quora
+    bd_scifact = compute_plaid_bit_cost(lateon, cfg, dataset_name="SciFact")
+    assert bd_scifact.codebook_bits > bd_quora.codebook_bits
+
+    # max_doc_len=300 caps per-document storage when avg_doc_len > 300
+    bd_len300 = compute_plaid_bit_cost(lateon, cfg, dataset_name="Quora", avg_doc_len=300)
+    bd_len600 = compute_plaid_bit_cost(lateon, cfg, dataset_name="Quora", avg_doc_len=600)
+    assert bd_len300.effective_doc_len == 300
+    assert bd_len600.effective_doc_len == 300
+    assert bd_len600.bytes_per_doc == pytest.approx(bd_len300.bytes_per_doc)
+    assert bd_len600.bytes_per_orig_token == pytest.approx(bd_len300.bytes_per_orig_token / 2.0)
+
+    # compress_only=True zeroes IVF overhead and pruning_sparsity=None inherits global sparsity
+    mice_plaid = PlaidReferenceEntry(
+        id="mice_plaid_4bit",
+        name="MICE PLAID 4-bit",
+        dim=768,
+        n_bits=4,
+        ndcg10=0.60,
+        pruning_sparsity=None,
+        compress_only=True,
+    )
+    bd_mice = compute_plaid_bit_cost(mice_plaid, cfg, dataset_name="Quora")
+    assert bd_mice.ivf_bits == 0.0
+    assert bd_mice.pruning_sparsity == pytest.approx(cfg.pruning_sparsity)
+    assert bd_mice.equiv_bits_per_kept_token(cfg.pruning_sparsity) == pytest.approx(
+        bd_mice.total_bits_per_indexed_token
+    )
+
+
+def test_plaid_reference_validation() -> None:
+    with pytest.raises(ValueError):
+        PlaidReferenceEntry(id="bad", name="bad", dim=0, n_bits=4, ndcg10=0.5)
+    with pytest.raises(ValueError):
+        PlaidReferenceEntry(id="bad", name="bad", dim=128, n_bits=0, ndcg10=0.5)
+    with pytest.raises(ValueError):
+        PlaidReferenceEntry(
+            id="bad", name="bad", dim=128, n_bits=4, ndcg10=0.5, pruning_sparsity=1.0
+        )
+    with pytest.raises(ValueError):
+        PlaidReferenceEntry(id="bad", name="bad", dim=128, n_bits=4, ndcg10=0.5, max_doc_len=0)
