@@ -7,6 +7,7 @@
 #   - ablation_micev2_ettin150m_l0_bae_token_gate_anneal (20261208_202338, 65k, 40-ep L0 warm-start)
 #   - ablation_micev2_ettin150m_l0_bae_token_gate_anneal_v2 (20261209_205812, 65k, 20-ep 2-stage RQ-L0)
 #   - ablation_micev2_ettin150m_l0_bae_token_gate_anneal_v3 (20261210_084013, 65k, K=128 S=2 RQ-L0 hinged budget)
+#   - ablation_micev2_ettin150m_l0_bae_unfreeze_qat (20261211_215937, 65k, unfrozen bottom QAT + commitment loss)
 #
 # Regenerate the interactive dashboard in the Obsidian Vault:
 #   uv run python scripts/sae_compression_tradeoff.py \
@@ -26,10 +27,10 @@ defaults:
   # Typical English BPE token ~= 4.5 UTF-8 bytes (~36 bits/orig tok); zstd/gzip (~3x) ~= 1.5 B/orig tok.
   raw_text_bytes_per_orig_token: 4.5
   compressed_text_bytes_per_orig_token: 1.5
-  # Uncompressed MICE V2 parent reference (BEIR13 Decontaminated, ettin-150m InfoNCE+KL dense = 0.6058, MSE = 0.6015).
+  # Uncompressed MICE V2 parent reference (`train_micev2_ettin150m_l0_v2`, BEIR13 Decontaminated, 67.46% sparsity = 0.6020; unpruned dense KL = 0.6058).
   uncompressed_baseline:
-    name: "Uncompressed MICE V2 (ettin-150m KL)"
-    ndcg10: 0.6058
+    name: "Uncompressed MICE V2 L0 (ettin-150m, 67.5% pruned)"
+    ndcg10: 0.6020
     # Hidden dim 768 in fp16 = 12,288 bits/kept token (1,536 B/kept token).
     bits_per_kept_token: 12288.0
 
@@ -299,18 +300,55 @@ models:
     status: "measured"
     notes: "anneal_v3 (20261210_084013, K=128 S=2 rw=True, lambda_reg_sae=0.005 uncapped IR ceiling; BEIR13 avg_k=66.67 best / 66.88 last, val=124.08; nano-beir=0.5998, last=0.5998)."
 
+  # --- Measured Unfrozen-Bottom QAT RQ-L0 (`ablation_micev2_ettin150m_l0_bae_unfreeze_qat`, 20261211_215937) ---
+  - id: "rq_l0_qat_k128_budget16_commit02_rw_t"
+    name: "QAT RQ-L0 S=2 K=128 k<=16 commit=0.2 rw=T (BEIR13 avg k=6.87)"
+    variant: "adaptive_l0_bae"
+    k: 6.87
+    n_stages: 2
+    length_header_bits: 4.5
+    use_rank_weights: true
+    base_ndcg10: 0.5721
+    ndcg10: 0.6010
+    status: "measured"
+    notes: "unfreeze_qat (20261211_215937, unfrozen bottom + tok_sparsity_budget=0.67 [68.8% BEIR13], commit=0.2; BEIR13 avg_k=6.87 best / 6.82 last; nano-beir=0.6010, last=0.5988, best RR@10=0.6602, cos_sim=0.933)."
+
+  - id: "rq_l0_qat_k128_budget32_rw_t"
+    name: "QAT RQ-L0 S=2 K=128 k<=32 rw=T (BEIR13 avg k=12.59)"
+    variant: "adaptive_l0_bae"
+    k: 12.59
+    n_stages: 2
+    length_header_bits: 4.9
+    use_rank_weights: true
+    base_ndcg10: 0.5721
+    ndcg10: 0.6012
+    status: "measured"
+    notes: "unfreeze_qat (20261211_215937, unfrozen bottom + tok_sparsity_budget=0.67 [71.1% BEIR13], commit=0.0; BEIR13 avg_k=12.59 best / 12.64 last; nano-beir=0.6012, last=0.5995, best nDCG@20=0.6049)."
+
+  - id: "rq_l0_qat_k128_budget32_commit02_rw_f"
+    name: "QAT RQ-L0 S=2 K=128 k<=32 commit=0.2 rw=F [last] (BEIR13 avg k=14.52)"
+    variant: "adaptive_l0_bae"
+    k: 14.52
+    n_stages: 2
+    length_header_bits: 5.0
+    use_rank_weights: false
+    base_ndcg10: 0.5721
+    ndcg10: 0.6000
+    status: "measured"
+    notes: "unfreeze_qat (20261211_215937, unfrozen bottom + tok_sparsity_budget=0.67 [70.4% BEIR13], commit=0.2, g_ste=True, rw=False unordered-per-stage; BEIR13 avg_k=14.52 last / 14.59 best; last=0.6000, nano-beir=0.5972, cos_sim=0.942)."
+
 # Theoretical PLAID multi-vector reference points (e.g., ColBERT / LateOn).
 # Storage is computed analytically from dim, n_bits, pruning_sparsity (0.0 = unpruned),
 # max_doc_len truncation cap, centroid codebook amortization, and optional IVF overhead.
 plaid_references:
-  - id: "lateon_plaid_4bit"
-    name: "LateOn (PLAID 4-bit)"
+  - id: "lateon_plaid_2bit"
+    name: "LateOn (PLAID 2-bit)"
     dim: 128
-    n_bits: 4
+    n_bits: 2
     ndcg10: 0.5775
     pruning_sparsity: 0.0
     max_doc_len: 300
     compress_only: false
     centroid_dtype_bits: 16
     status: "measured"
-    notes: "lightonai/LateOn (dim=128, n_bits=4, unpruned, max_doc_len=300) from experiments/mice_v2/evals/lateon_plaid_4bits.yaml (12/13 BEIR13 decont + fever_decontaminated=0.9250 from eval_lateon_plaid_index_speed; exact-float SPLADE top-100 rerank = 0.5843)."
+    notes: "lightonai/LateOn (dim=128, n_bits=2, unpruned, max_doc_len=300); nDCG@10 from lateon_plaid_4bits.yaml (12/13 BEIR13 decont + fever_decontaminated=0.9250 from eval_lateon_plaid_index_speed; exact-float SPLADE top-100 rerank = 0.5843)."

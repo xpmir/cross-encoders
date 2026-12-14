@@ -132,7 +132,7 @@ def test_cli_generates_self_contained_html(tmp_path: Path) -> None:
     assert "SAE Feature Compression" in content
     assert "step2_per_word_gamma" in content
     assert "Plotly.react" in content
-    assert "lateon_plaid_4bit" in content
+    assert "lateon_plaid_2bit" in content
     assert "cb-show-plaid" in content
     assert "cb-log-x" in content
 
@@ -170,17 +170,17 @@ def test_plaid_num_centroids_matches_fast_plaid_formula() -> None:
         compute_plaid_num_centroids(0)
 
 
-def test_lateon_plaid_4bit_theoretical_storage() -> None:
+def test_lateon_plaid_2bit_theoretical_storage() -> None:
     cfg = load_benchmark_config(DEFAULT_YAML)
-    lateon = next(p for p in cfg.plaid_references if p.id == "lateon_plaid_4bit")
+    lateon = next(p for p in cfg.plaid_references if p.id == "lateon_plaid_2bit")
     assert lateon.dim == 128
-    assert lateon.n_bits == 4
+    assert lateon.n_bits == 2
     assert lateon.pruning_sparsity == 0.0
     assert lateon.max_doc_len == 300
     assert lateon.compress_only is False
 
     bd_quora = compute_plaid_bit_cost(lateon, cfg, dataset_name="Quora")
-    assert bd_quora.residual_bits == pytest.approx(512.0)
+    assert bd_quora.residual_bits == pytest.approx(256.0)
     assert bd_quora.num_centroids == 65_536
     assert bd_quora.centroid_id_bits == pytest.approx(16.0)
     assert bd_quora.codebook_bits > 0.0

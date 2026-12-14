@@ -905,17 +905,21 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
 
       const annX = val => state.logX ? Math.log10(Math.max(val, 1e-6)) : val;
 
-      const shapes = [{{
-        type: "line",
-        x0: minX, x1: state.logX ? logMaxX : maxX, y0: ub.ndcg10, y1: ub.ndcg10,
-        line: {{ color: "#94a3b8", width: 1.5, dash: "dash" }}
-      }}];
-      const annotations = [{{
-        x: annX((state.logX ? logMaxX : maxX) * 0.99), y: ub.ndcg10,
-        xanchor: "right", yanchor: "bottom",
-        text: `${{ub.name}} (${{ub.ndcg10.toFixed(4)}})`,
-        showarrow: false, font: {{ size: 11, color: "#94a3b8" }}
-      }}];
+      const shapes = [
+        {{
+          type: "line",
+          x0: minX, x1: state.logX ? logMaxX : maxX, y0: ub.ndcg10, y1: ub.ndcg10,
+          line: {{ color: "#94a3b8", width: 1.5, dash: "dash" }}
+        }}
+      ];
+      const annotations = [
+        {{
+          x: annX((state.logX ? logMaxX : maxX) * 0.99), y: ub.ndcg10,
+          xanchor: "right", yanchor: "bottom",
+          text: `${{ub.name}} (${{ub.ndcg10.toFixed(4)}})`,
+          showarrow: false, font: {{ size: 11, color: "#94a3b8" }}
+        }}
+      ];
 
       for (const r of offScalePlaid) {{
         shapes.push({{

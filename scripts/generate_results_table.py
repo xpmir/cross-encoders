@@ -70,8 +70,8 @@ def add_table_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--format",
         choices=["md", "latex"],
-        default="md",
-        help="Output table format (default: md).",
+        default=None,
+        help="Output table format (default: inferred from --out .tex suffix, otherwise md).",
     )
     parser.add_argument(
         "--exclude-first-stage",
@@ -96,6 +96,26 @@ def add_table_arguments(parser: argparse.ArgumentParser) -> None:
         type=Path,
         default=None,
         help="Optional file path to write the rendered table (prints to stdout otherwise).",
+    )
+    parser.add_argument(
+        "--latex",
+        action="store_true",
+        help="Write a sibling .tex file next to --out (using --out with a .tex suffix).",
+    )
+    parser.add_argument(
+        "--caption",
+        default=None,
+        help="LaTeX table caption (default: config caption or 'Results').",
+    )
+    parser.add_argument(
+        "--label",
+        default=None,
+        help="LaTeX table label (default: config label or 'tab:results').",
+    )
+    parser.add_argument(
+        "--standalone",
+        action="store_true",
+        help="Wrap LaTeX output in a standalone compilable document.",
     )
     parser.add_argument(
         "--remote-build",
@@ -138,7 +158,7 @@ def run_table_command(args: argparse.Namespace) -> None:
         cfg = TableConfig(experiments=parse_xp_specs(args.xp_ids))
     else:
         logger.info("Using DEFAULT_XPS: %s", list(DEFAULT_XPS.keys()))
-        cfg = TableConfig(experiments=dict(DEFAULT_XPS))
+        cfg = TableConfig(experiments=dict(DEFAULT_XPS), include_varying_params=False)
 
     if args.datasets is not None:
         cfg.datasets = list(args.datasets)
@@ -168,22 +188,57 @@ def run_table_command(args: argparse.Namespace) -> None:
 
     display_df, _ = build_results_table(cfg, db_dir=db_dir)
 
-    if args.format == "md":
-        rendered = render_markdown(display_df)
-    elif args.format == "latex":
-        rendered = render_latex(display_df)
+    caption = args.caption if args.caption is not None else cfg.caption
+    label = args.label if args.label is not None else cfg.label
+
+    if args.format is not None:
+        fmt = args.format
+    elif args.out is not None and args.out.suffix.lower() == ".tex":
+        fmt = "latex"
+        logger.info("Inferred --format latex from output path %s", args.out)
     else:
-        raise ValueError(f"Unsupported format: {args.format!r}")
+        fmt = "md"
+
+    if fmt == "md":
+        rendered = render_markdown(display_df)
+    elif fmt == "latex":
+        rendered = render_latex(
+            display_df,
+            caption=caption,
+            label=label,
+            standalone=args.standalone,
+        )
+    else:
+        raise ValueError(f"Unsupported format: {fmt!r}")
 
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(rendered + "\n", encoding="utf-8")
-        logger.info("Wrote %s table (%d rows) to %s", args.format, len(display_df), args.out)
+        logger.info("Wrote %s table (%d rows) to %s", fmt, len(display_df), args.out)
     else:
         print(rendered)
 
+    if args.latex:
+        if fmt == "latex":
+            logger.debug("--latex ignored because output format is already 'latex'")
+        else:
+            if args.out is None:
+                raise ValueError("--latex requires --out to determine the sibling .tex path")
+            latex_path = args.out.with_suffix(".tex")
+            if latex_path == args.out:
+                raise ValueError(f"--out {args.out} already has a .tex suffix; use --format latex instead")
+            latex_rendered = render_latex(
+                display_df,
+                caption=caption,
+                label=label,
+                standalone=args.standalone,
+            )
+            latex_path.parent.mkdir(parents=True, exist_ok=True)
+            latex_path.write_text(latex_rendered + "\n", encoding="utf-8")
+            logger.info("Wrote latex table (%d rows) to %s", len(display_df), latex_path)
+
     if args.update_wiki:
-        if args.format != "md":
+        if fmt != "md":
             raise ValueError("--update-wiki requires --format md")
         update_wiki_results_section(args.wiki_path, rendered, metric=cfg.metric)
 

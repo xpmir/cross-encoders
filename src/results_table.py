@@ -21,9 +21,10 @@ logger = logging.getLogger("results_table")
 DEFAULT_DATASETS: tuple[str, ...] = ("beir13_decontaminated", "lotte_search")
 
 DEFAULT_XPS = {
-    "train_micev2_ettin150m_l0_v2" : "MICE-S-130m",
-    "baseline_ettin150m_infonce_kl" : "FT Ettin 150M",
-    "eval_scorer_top100" : "Cross-Encoder Ettin 150M",
+    "train_micev2_ettin150m_l0_v2": "MICE-S-130m",
+    "train_micev2_ettin150m_l0_ada_rq_bae": "MICE-150m Ada-RQ-BAE",
+    "baseline_ettin150m_infonce_kl": "FT Ettin 150M",
+    "eval_scorer_top100": "Cross-Encoder Ettin 150M",
 }
 
 
@@ -78,6 +79,9 @@ class TableConfig:
     exclude_first_stage: bool = False
     full_names: bool = False
     bold_best: bool = False
+    include_varying_params: bool = True
+    caption: str = "Results"
+    label: str = "tab:results"
 
 
 def parse_xp_specs(specs: Sequence[str]) -> dict[str, str | None]:
@@ -137,6 +141,9 @@ def load_table_config(config_path: Path) -> TableConfig:
         exclude_first_stage=bool(raw.get("exclude_first_stage", False)),
         full_names=bool(raw.get("full_names", False)),
         bold_best=bool(raw.get("bold_best", False)),
+        include_varying_params=bool(raw.get("include_varying_params", True)),
+        caption=str(raw.get("caption", "Results")),
+        label=str(raw.get("label", "tab:results")),
     )
 
 
@@ -292,7 +299,7 @@ def build_results_table(
         fs_df = xp_df[fs_mask].copy()
 
         # Check if this xp_id has multiple distinct non-baseline models -> compute diff columns
-        if not model_df.empty:
+        if config.include_varying_params and not model_df.empty:
             n_models = model_df.groupby(["config_key", "eval_key"], dropna=False).ngroups
             if n_models > 1:
                 per_model_meta = model_df.groupby(["config_key", "eval_key"], as_index=False, dropna=False).first()
@@ -342,6 +349,9 @@ def build_results_table(
 
     # Build one summary row per (config_key, eval_key) preserving ordered_rows sequence
     has_sparsity = "sparsity" in combined.columns and combined["sparsity"].notna().any()
+    has_avg_k = "avg_k" in combined.columns and combined["avg_k"].notna().any()
+    if not has_avg_k:
+        logger.debug("No non-null 'avg_k' column in results; omitting avg_k column.")
     display_rows: list[dict[str, Any]] = []
     numeric_rows: list[dict[str, Any]] = []
 
@@ -352,16 +362,23 @@ def build_results_table(
         disp_row: dict[str, Any] = {"Model": model_label}
         num_row: dict[str, Any] = {"Model": model_label}
 
-        for col in xp_varying_cols:
-            val_str = _format_param_value(first.get(col))
-            disp_row[col] = val_str
-            num_row[col] = first.get(col)
+        if config.include_varying_params:
+            for col in xp_varying_cols:
+                val_str = _format_param_value(first.get(col))
+                disp_row[col] = val_str
+                num_row[col] = first.get(col)
 
         if has_sparsity:
             sp_vals = grp["sparsity"].dropna()
             sp_mean = float(sp_vals.mean()) if not sp_vals.empty else None
             disp_row["Sparsity"] = f"{sp_mean:.3f}" if sp_mean is not None else "-"
             num_row["Sparsity"] = sp_mean
+
+        if has_avg_k:
+            ak_vals = grp["avg_k"].dropna()
+            ak_mean = float(ak_vals.mean()) if not ak_vals.empty else None
+            disp_row["avg_k"] = f"{ak_mean:.2f}" if ak_mean is not None else "-"
+            num_row["avg_k"] = ak_mean
 
         ds_to_val = grp.set_index("dataset")[config.metric].to_dict()
         for ds in dataset_cols:
@@ -436,17 +453,29 @@ def update_wiki_results_section(
     logger.info("Updated Results section in %s", path)
 
 
-def render_latex(display_df: pd.DataFrame, *, caption: str = "Results", label: str = "tab:results") -> str:
+def _format_latex_cell(val: Any) -> Any:
+    if not isinstance(val, str):
+        return val
+    if len(val) > 4 and val.startswith("**") and val.endswith("**"):
+        return f"\\textbf{{{escape_latex(val[2:-2])}}}"
+    return escape_latex(val)
+
+
+def render_latex(
+    display_df: pd.DataFrame,
+    *,
+    caption: str = "Results",
+    label: str = "tab:results",
+    standalone: bool = False,
+) -> str:
     """Render a formatted results DataFrame as a LaTeX booktabs table."""
     latex_df = display_df.copy()
     latex_df.columns = [escape_latex(str(c)) for c in latex_df.columns]
     for col in latex_df.columns:
-        latex_df[col] = latex_df[col].apply(
-            lambda v: escape_latex(str(v).replace("**", "")) if isinstance(v, str) else v
-        )
+        latex_df[col] = latex_df[col].apply(_format_latex_cell)
     col_fmt = "l" + "c" * (len(latex_df.columns) - 1)
     body = latex_df.to_latex(index=False, column_format=col_fmt, escape=False)
-    return "\n".join(
+    table = "\n".join(
         [
             "\\begin{table*}[t]",
             "\\centering",
@@ -454,5 +483,16 @@ def render_latex(display_df: pd.DataFrame, *, caption: str = "Results", label: s
             f"\\label{{{label}}}",
             body.rstrip(),
             "\\end{table*}",
+        ]
+    )
+    if not standalone:
+        return table
+    return "\n".join(
+        [
+            "\\documentclass{article}",
+            "\\usepackage{booktabs}",
+            "\\begin{document}",
+            table,
+            "\\end{document}",
         ]
     )
