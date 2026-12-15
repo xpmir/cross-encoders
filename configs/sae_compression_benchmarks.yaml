@@ -7,6 +7,8 @@
 #   - ablation_micev2_ettin150m_l0_bae_token_gate_anneal (20261208_202338, 65k, 40-ep L0 warm-start)
 #   - ablation_micev2_ettin150m_l0_bae_token_gate_anneal_v2 (20261209_205812, 65k, 20-ep 2-stage RQ-L0)
 #   - ablation_micev2_ettin150m_l0_bae_token_gate_anneal_v3 (20261210_084013, 65k, K=128 S=2 RQ-L0 hinged budget)
+#   - ablation_micev2_ettin150m_l0_bae_unfreeze_qat (20261211_215937, 65k, unfrozen bottom QAT + commit=0.2)
+#   - ablation_micev2_ettin150m_l0_bae_unfreeze_qat_v2 (20261214_214019, 65k, joint tok_sparsity x k + sub-zstd QAT)
 #   - ablation_micev2_ettin150m_l0_bae_unfreeze_qat (20261211_215937, 65k, unfrozen bottom QAT + commitment loss)
 #
 # Regenerate the interactive dashboard in the Obsidian Vault:
@@ -306,36 +308,118 @@ models:
     variant: "adaptive_l0_bae"
     k: 6.87
     n_stages: 2
+    pruning_sparsity: 0.6878
     length_header_bits: 4.5
     use_rank_weights: true
     base_ndcg10: 0.5721
     ndcg10: 0.6010
     status: "measured"
-    notes: "unfreeze_qat (20261211_215937, unfrozen bottom + tok_sparsity_budget=0.67 [68.8% BEIR13], commit=0.2; BEIR13 avg_k=6.87 best / 6.82 last; nano-beir=0.6010, last=0.5988, best RR@10=0.6602, cos_sim=0.933)."
+    notes: "unfreeze_qat (20261211_215937, unfrozen bottom + tok_sparsity_budget=0.67 [68.78% BEIR13], commit=0.2; BEIR13 avg_k=6.87 best / 6.82 last; nano-beir=0.6010, last=0.5988, best RR@10=0.6602, cos_sim=0.933)."
 
   - id: "rq_l0_qat_k128_budget32_rw_t"
     name: "QAT RQ-L0 S=2 K=128 k<=32 rw=T (BEIR13 avg k=12.59)"
     variant: "adaptive_l0_bae"
     k: 12.59
     n_stages: 2
+    pruning_sparsity: 0.7114
     length_header_bits: 4.9
     use_rank_weights: true
     base_ndcg10: 0.5721
     ndcg10: 0.6012
     status: "measured"
-    notes: "unfreeze_qat (20261211_215937, unfrozen bottom + tok_sparsity_budget=0.67 [71.1% BEIR13], commit=0.0; BEIR13 avg_k=12.59 best / 12.64 last; nano-beir=0.6012, last=0.5995, best nDCG@20=0.6049)."
+    notes: "unfreeze_qat (20261211_215937, unfrozen bottom + tok_sparsity_budget=0.67 [71.14% BEIR13], commit=0.0; BEIR13 avg_k=12.59 best / 12.64 last; nano-beir=0.6012, last=0.5995, best nDCG@20=0.6049)."
 
   - id: "rq_l0_qat_k128_budget32_commit02_rw_f"
     name: "QAT RQ-L0 S=2 K=128 k<=32 commit=0.2 rw=F [last] (BEIR13 avg k=14.52)"
     variant: "adaptive_l0_bae"
     k: 14.52
     n_stages: 2
+    pruning_sparsity: 0.7044
     length_header_bits: 5.0
     use_rank_weights: false
     base_ndcg10: 0.5721
     ndcg10: 0.6000
     status: "measured"
-    notes: "unfreeze_qat (20261211_215937, unfrozen bottom + tok_sparsity_budget=0.67 [70.4% BEIR13], commit=0.2, g_ste=True, rw=False unordered-per-stage; BEIR13 avg_k=14.52 last / 14.59 best; last=0.6000, nano-beir=0.5972, cos_sim=0.942)."
+    notes: "unfreeze_qat (20261211_215937, unfrozen bottom + tok_sparsity_budget=0.67 [70.44% BEIR13], commit=0.2, g_ste=True, rw=False unordered-per-stage; BEIR13 avg_k=14.52 last / 14.59 best; last=0.6000, nano-beir=0.5972, cos_sim=0.942)."
+
+  # --- Measured Joint (Token Sparsity x Atom k) & Sub-zstd QAT v2 (`ablation_micev2_ettin150m_l0_bae_unfreeze_qat_v2`, 20261214_214019) ---
+  - id: "rq_l0_qat_v2_k32_budget4_commit02_rw_t"
+    name: "QAT v2 RQ-L0 S=2 K=32 k<=4 commit=0.2 rw=T (BEIR13 avg k=2.32)"
+    variant: "adaptive_l0_bae"
+    k: 2.32
+    n_stages: 2
+    pruning_sparsity: 0.6745
+    length_header_bits: 3.3
+    use_rank_weights: true
+    base_ndcg10: 0.5721
+    ndcg10: 0.5900
+    status: "measured"
+    notes: "unfreeze_qat_v2 (20261214_214019, K=32 k<=4 ep=20 commit=0.2 rw=True, tok_sparsity_budget=0.67 [67.45% best / 70.80% last]; BEIR13 avg_k=2.32 best / 2.34 last; nano-beir=0.5900, last=0.5884, best RR@10=0.6500)."
+
+  - id: "rq_l0_qat_v2_k64_budget8_commit02_rw_t"
+    name: "QAT v2 RQ-L0 S=2 K=64 k<=8 commit=0.2 rw=T (BEIR13 avg k=3.88)"
+    variant: "adaptive_l0_bae"
+    k: 3.88
+    n_stages: 2
+    pruning_sparsity: 0.6954
+    length_header_bits: 3.8
+    use_rank_weights: true
+    base_ndcg10: 0.5721
+    ndcg10: 0.5955
+    status: "measured"
+    notes: "unfreeze_qat_v2 (20261214_214019, K=64 k<=8 ep=20 commit=0.2 rw=True, tok_sparsity_budget=0.67 [69.54% best / 69.49% last]; BEIR13 avg_k=3.88 best / 3.87 last; nano-beir=0.5955, last=0.5953, best RR@10=0.6544)."
+
+  - id: "rq_l0_qat_v2_k128_budget16_commit02_rw_f"
+    name: "QAT v2 RQ-L0 S=2 K=128 k<=16 commit=0.2 rw=F (BEIR13 avg k=7.44)"
+    variant: "adaptive_l0_bae"
+    k: 7.44
+    n_stages: 2
+    pruning_sparsity: 0.6740
+    length_header_bits: 4.5
+    use_rank_weights: false
+    base_ndcg10: 0.5721
+    ndcg10: 0.6017
+    status: "measured"
+    notes: "unfreeze_qat_v2 (20261214_214019, K=128 k<=16 ep=20 commit=0.2 rw=False unordered-per-stage, tok_sparsity_budget=0.67 [67.40% best / 70.06% last]; BEIR13 avg_k=7.44 best / 7.66 last; nano-beir=0.6017, last=0.5971, best nDCG@20=0.6051, best RR@10=0.6601)."
+
+  - id: "rq_l0_qat_v2_tok50_k128_budget16_commit02_rw_t"
+    name: "QAT v2 RQ-L0 S=2 K=128 tok=50% k<=16 commit=0.2 rw=T [last] (BEIR13 avg k=5.80)"
+    variant: "adaptive_l0_bae"
+    k: 5.80
+    n_stages: 2
+    pruning_sparsity: 0.5303
+    length_header_bits: 4.4
+    use_rank_weights: true
+    base_ndcg10: 0.5721
+    ndcg10: 0.6045
+    status: "measured"
+    notes: "unfreeze_qat_v2 (20261215_112203, tok_sparsity_budget=0.50 [53.03% last / 53.96% best BEIR13 pruning], K=128 k<=16 ep=40 commit=0.2 rw=True; BEIR13 avg_k=5.80 last / 5.81 best; last=0.6045, nano-beir=0.6039, last RR@10=0.6637)."
+
+  - id: "rq_l0_qat_v2_tok50_k128_budget32_commit02_rw_t"
+    name: "QAT v2 RQ-L0 S=2 K=128 tok=50% k<=32 commit=0.2 rw=T (BEIR13 avg k=11.47)"
+    variant: "adaptive_l0_bae"
+    k: 11.47
+    n_stages: 2
+    pruning_sparsity: 0.5401
+    length_header_bits: 4.9
+    use_rank_weights: true
+    base_ndcg10: 0.5721
+    ndcg10: 0.6014
+    status: "measured"
+    notes: "unfreeze_qat_v2 (20261215_112203, tok_sparsity_budget=0.50 [54.01% best / 54.31% last BEIR13 pruning], K=128 k<=32 ep=40 commit=0.2 rw=True; BEIR13 avg_k=11.47 best / 11.71 last; nano-beir=0.6014, last=0.6004, cos_sim=0.949)."
+
+  - id: "rq_l0_qat_v2_tok30_k128_budget16_commit02_rw_t"
+    name: "QAT v2 RQ-L0 S=2 K=128 tok=30% k<=16 commit=0.2 rw=T (BEIR13 avg k=5.45)"
+    variant: "adaptive_l0_bae"
+    k: 5.45
+    n_stages: 2
+    pruning_sparsity: 0.3726
+    length_header_bits: 4.3
+    use_rank_weights: true
+    base_ndcg10: 0.5721
+    ndcg10: 0.6016
+    status: "measured"
+    notes: "unfreeze_qat_v2 (20261215_112203, tok_sparsity_budget=0.30 [37.26% best / 35.61% last BEIR13 pruning], K=128 k<=16 ep=40 commit=0.2 rw=True; BEIR13 avg_k=5.45 best / 5.22 last; nano-beir=0.6016, last=0.6005)."
 
 # Theoretical PLAID multi-vector reference points (e.g., ColBERT / LateOn).
 # Storage is computed analytically from dim, n_bits, pruning_sparsity (0.0 = unpruned),

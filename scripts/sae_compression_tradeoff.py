@@ -94,6 +94,7 @@ def serialize_config_for_js(config: BenchmarkConfig) -> dict[str, Any]:
                 "mag_bits": m.mag_bits,
                 "length_header_bits": m.length_header_bits,
                 "use_rank_weights": m.use_rank_weights,
+                "pruning_sparsity": m.pruning_sparsity,
                 "measured_feature_bits": dict(m.measured_feature_bits),
                 "notes": m.notes,
             }
@@ -585,14 +586,20 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
       const mag = model.variant === "continuous_sae" ? model.k * model.mag_bits : 0.0;
       const tok = tokenIdBits(scheme, state.standalone, state.alwaysStore);
       const tbl = scheme === "step2_per_word_gamma" ? (ds.final_bits - quora.final_bits) : 0.0;
-      const totalBits = fid + ord + lenH + mag + tok + tbl;
+      const effSparsity = (model.pruning_sparsity === null || model.pruning_sparsity === undefined)
+        ? state.sparsity
+        : model.pruning_sparsity;
+      const sparsityRatio = (1.0 - effSparsity) / (1.0 - state.sparsity);
+      const rawTotalBits = fid + ord + lenH + mag + tok + tbl;
+      const totalBits = rawTotalBits * sparsityRatio;
       const ndcg10 = model.ndcg10;
 
-      const bytesPerOrigTok = (1.0 - state.sparsity) * totalBits / 8.0;
+      const bytesPerOrigTok = (1.0 - effSparsity) * rawTotalBits / 8.0;
       const bytesPerDoc = bytesPerOrigTok * state.docLen;
       const gbPer1MDocs = (bytesPerDoc * 1e6) / (1024 ** 3);
       return {{
-        model, scheme, fid, ord, lenH, mag, tok, tbl, totalBits,
+        model, scheme, fid, ord, lenH, mag, tok, tbl,
+        rawTotalBits, totalBits, effSparsity, sparsityRatio,
         bytesPerOrigTok, bytesPerDoc, gbPer1MDocs, ndcg10, isPlaid: false
       }};
     }}
@@ -789,10 +796,13 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
         const isAda = model.variant === "adaptive_l0_bae";
         const kStr = isAda ? `k̄=${{model.k.toFixed(1)}}` : `k=${{Math.round(model.k)}}`;
         const epTag = model.name.includes("1-ep") ? " (1ep)" : "";
+        const hasCustomPr = model.pruning_sparsity !== null && model.pruning_sparsity !== undefined
+          && Math.abs(model.pruning_sparsity - CONFIG.defaults.pruning_sparsity) > 0.05;
+        const prTag = hasCustomPr ? ` (${{Math.round(model.pruning_sparsity * 100)}}% pr)` : "";
         if (schemeMode === "compare_all") {{
-          return `${{kStr}}${{epTag}}<br>[${{SCHEME_LABELS[scheme]}}]`;
+          return `${{kStr}}${{epTag}}${{prTag}}<br>[${{SCHEME_LABELS[scheme]}}]`;
         }}
-        return `${{kStr}}${{epTag}}`;
+        return `${{kStr}}${{epTag}}${{prTag}}`;
       }}
 
       // 1. Pareto Plot — push Pareto Frontier line FIRST so it renders behind markers
@@ -835,14 +845,22 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
             symbol: meta.symbol,
             line: {{ width: 1, color: "#0f172a" }}
           }},
-          hovertemplate: vRows.map(r =>
-            `<b>${{r.model.name}}</b> [${{meta.label}}]<br>` +
-            `Codec: ${{SCHEME_LABELS[r.scheme]}}<br>` +
-            `nDCG@10: <b>${{r.ndcg10.toFixed(4)}}</b><br>` +
-            `Total: <b>${{r.totalBits.toFixed(1)}}</b> bits/kept tok (${{r.bytesPerOrigTok.toFixed(2)}} B/orig tok · ${{r.gbPer1MDocs.toFixed(2)}} GB/1M docs)<br>` +
-            `Breakdown: IDs ${{r.fid.toFixed(1)}} + Ord ${{r.ord.toFixed(1)}} + Len ${{r.lenH.toFixed(1)}} + Mag ${{r.mag.toFixed(1)}} + TokID ${{r.tok.toFixed(1)}} + Tbl ${{r.tbl.toFixed(1)}}<br>` +
-            `<extra></extra>`
-          )
+          hovertemplate: vRows.map(r => {{
+            const prNote = (r.model.pruning_sparsity !== null && r.model.pruning_sparsity !== undefined)
+              ? ` · pruning=${{(r.effSparsity * 100).toFixed(1)}}%`
+              : "";
+            const totalBitsStr = Math.abs(r.sparsityRatio - 1.0) > 1e-4
+              ? `<b>${{r.rawTotalBits.toFixed(1)}}</b> b/kept tok (equiv <b>${{r.totalBits.toFixed(1)}}</b> @ ${{(state.sparsity * 100).toFixed(1)}}% pr)`
+              : `<b>${{r.totalBits.toFixed(1)}}</b> bits/kept tok`;
+            return (
+              `<b>${{r.model.name}}</b> [${{meta.label}}]<br>` +
+              `Codec: ${{SCHEME_LABELS[r.scheme]}}${{prNote}}<br>` +
+              `nDCG@10: <b>${{r.ndcg10.toFixed(4)}}</b><br>` +
+              `Total: ${{totalBitsStr}} (${{r.bytesPerOrigTok.toFixed(2)}} B/orig tok · ${{r.gbPer1MDocs.toFixed(2)}} GB/1M docs)<br>` +
+              `Breakdown: IDs ${{r.fid.toFixed(1)}} + Ord ${{r.ord.toFixed(1)}} + Len ${{r.lenH.toFixed(1)}} + Mag ${{r.mag.toFixed(1)}} + TokID ${{r.tok.toFixed(1)}} + Tbl ${{r.tbl.toFixed(1)}}<br>` +
+              `<extra></extra>`
+            );
+          }})
         }});
       }}
 
@@ -1007,12 +1025,12 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
       const plaidUnitScale = r => r.totalIndexedBits > 0 ? getX(r, state.unit) / r.totalIndexedBits : 0.0;
 
       const stackDefs = [
-        ["Feature IDs", r => r.isPlaid ? 0 : r.fid * scale, "#38bdf8"],
-        ["Ordering / Rank", r => r.isPlaid ? 0 : r.ord * scale, "#f97316"],
-        ["Length Header", r => r.isPlaid ? 0 : r.lenH * scale, "#22c55e"],
-        ["Magnitudes", r => r.isPlaid ? 0 : r.mag * scale, "#ef4444"],
-        ["Token ID", r => r.isPlaid ? 0 : r.tok * scale, "#94a3b8"],
-        ["Per Token Table", r => r.isPlaid ? 0 : r.tbl * scale, "#eab308"]
+        ["Feature IDs", r => r.isPlaid ? 0 : r.fid * r.sparsityRatio * scale, "#38bdf8"],
+        ["Ordering / Rank", r => r.isPlaid ? 0 : r.ord * r.sparsityRatio * scale, "#f97316"],
+        ["Length Header", r => r.isPlaid ? 0 : r.lenH * r.sparsityRatio * scale, "#22c55e"],
+        ["Magnitudes", r => r.isPlaid ? 0 : r.mag * r.sparsityRatio * scale, "#ef4444"],
+        ["Token ID", r => r.isPlaid ? 0 : r.tok * r.sparsityRatio * scale, "#94a3b8"],
+        ["Per Token Table", r => r.isPlaid ? 0 : r.tbl * r.sparsityRatio * scale, "#eab308"]
       ];
       if (inRangePlaid.length > 0) {{
         stackDefs.push(
@@ -1156,10 +1174,13 @@ def build_html_dashboard(config: BenchmarkConfig, use_cdn: bool = False) -> str:
             ? '<span class="badge badge-win">Wins Pareto</span>'
             : '<span class="badge badge-lose">Below Unordered BAE</span>';
         }}
+        const bitsCell = Math.abs(r.sparsityRatio - 1.0) > 1e-4
+          ? `${{r.totalBits.toFixed(1)}} <span style="color:var(--muted);font-size:0.75rem;">(${{r.rawTotalBits.toFixed(0)}}b @ ${{(r.effSparsity * 100).toFixed(0)}}% pr)</span>`
+          : `${{r.totalBits.toFixed(1)}}`;
         tr.innerHTML = `
           <td>${{r.model.name}}</td>
           <td>${{SCHEME_LABELS[r.scheme]}}</td>
-          <td>${{r.totalBits.toFixed(1)}}</td>
+          <td>${{bitsCell}}</td>
           <td>${{r.gbPer1MDocs.toFixed(2)}}</td>
           <td><b>${{r.ndcg10.toFixed(4)}}</b></td>
           <td>${{refNdcg !== null ? refNdcg.toFixed(4) : "—"}}</td>
@@ -1226,7 +1247,10 @@ def export_static_pngs(config: BenchmarkConfig, png_dir: Path) -> list[Path]:
         candidates = [
             compute_bit_cost(m, sc, config, token_id_mode="standalone") for sc in ALL_SCHEMES
         ]
-        best = min(candidates, key=lambda b: b.total_bits_per_kept_token)
+        best = min(
+            candidates,
+            key=lambda b: b.equiv_bits_per_kept_token(config.pruning_sparsity),
+        )
         rows.append((m, best))
 
     # 1. Pareto figure
@@ -1238,12 +1262,16 @@ def export_static_pngs(config: BenchmarkConfig, png_dir: Path) -> list[Path]:
         "adaptive_l0_bae": "#16a34a",
         "continuous_sae": "#dc2626",
     }
-    points = [(b.total_bits_per_kept_token, m.ndcg10) for m, b in rows]
+    points = [
+        (b.equiv_bits_per_kept_token(config.pruning_sparsity), m.ndcg10)
+        for m, b in rows
+    ]
     frontier_idx = compute_pareto_frontier(points)
 
     for m, b in rows:
+        eq_bits = b.equiv_bits_per_kept_token(config.pruning_sparsity)
         ax.scatter(
-            b.total_bits_per_kept_token,
+            eq_bits,
             m.ndcg10,
             color=colors[m.variant],
             s=75 if m.status == "measured" else 55,
@@ -1252,7 +1280,7 @@ def export_static_pngs(config: BenchmarkConfig, png_dir: Path) -> list[Path]:
         )
         ax.annotate(
             m.name,
-            (b.total_bits_per_kept_token, m.ndcg10),
+            (eq_bits, m.ndcg10),
             textcoords="offset points",
             xytext=(5, 4),
             fontsize=8,

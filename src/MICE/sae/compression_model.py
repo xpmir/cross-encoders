@@ -117,6 +117,7 @@ class ModelEntry:
     mag_bits: int = 0
     length_header_bits: float = 0.0
     use_rank_weights: bool = False
+    pruning_sparsity: float | None = None
     measured_feature_bits: dict[CodecScheme, float] = field(default_factory=dict)
     notes: str = ""
 
@@ -139,6 +140,11 @@ class ModelEntry:
         if self.length_header_bits < 0:
             raise ValueError(
                 f"Model {self.id}: length_header_bits must be >= 0, got {self.length_header_bits}"
+            )
+        if self.pruning_sparsity is not None and not (0.0 <= self.pruning_sparsity < 1.0):
+            raise ValueError(
+                f"Model {self.id}: pruning_sparsity must be in [0, 1) or None, "
+                f"got {self.pruning_sparsity}"
             )
         for scheme in self.measured_feature_bits:
             if scheme not in ALL_SCHEMES:
@@ -262,6 +268,7 @@ class BitCostBreakdown:
     token_id_bits: float
     table_amortization_bits: float
     source: Literal["measured", "modeled"]
+    pruning_sparsity: float | None = None
 
     @property
     def total_bits_per_kept_token(self) -> float:
@@ -273,6 +280,15 @@ class BitCostBreakdown:
             + self.token_id_bits
             + self.table_amortization_bits
         )
+
+    def equiv_bits_per_kept_token(self, global_pruning_sparsity: float) -> float:
+        """Equivalent bits per kept token at `global_pruning_sparsity` when model pruning differs."""
+        if not (0.0 <= global_pruning_sparsity < 1.0):
+            raise ValueError(
+                f"global_pruning_sparsity must be in [0, 1), got {global_pruning_sparsity}"
+            )
+        eff_sp = global_pruning_sparsity if self.pruning_sparsity is None else self.pruning_sparsity
+        return self.total_bits_per_kept_token * (1.0 - eff_sp) / (1.0 - global_pruning_sparsity)
 
     def bytes_per_orig_token(self, pruning_sparsity: float) -> float:
         if not (0.0 <= pruning_sparsity < 1.0):
@@ -601,6 +617,7 @@ def compute_bit_cost(
         token_id_bits=token_id_bits,
         table_amortization_bits=table_amortization_bits,
         source=source,
+        pruning_sparsity=model.pruning_sparsity,
     )
 
 
@@ -682,6 +699,7 @@ def load_benchmark_config(path: str | Path) -> BenchmarkConfig:
         measured_feature_bits: dict[CodecScheme, float] = {
             k: float(v) for k, v in measured_bits_raw.items()
         }
+        sp_raw = m.get("pruning_sparsity", None)
         models.append(
             ModelEntry(
                 id=str(m["id"]),
@@ -696,6 +714,7 @@ def load_benchmark_config(path: str | Path) -> BenchmarkConfig:
                 mag_bits=int(m.get("mag_bits", 0)),
                 length_header_bits=float(m.get("length_header_bits", 0.0)),
                 use_rank_weights=bool(m.get("use_rank_weights", False)),
+                pruning_sparsity=None if sp_raw is None else float(sp_raw),
                 measured_feature_bits=measured_feature_bits,
                 notes=str(m.get("notes", "")),
             )

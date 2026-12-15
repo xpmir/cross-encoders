@@ -91,6 +91,32 @@ def test_validation_raises_on_invalid_inputs() -> None:
         ModelEntry(id="bad_mag", name="bad", variant="continuous_sae", k=8, mag_bits=0, status="projected", ndcg10=0.5)
     with pytest.raises(ValueError):
         compute_ordering_bits("rank_weighted_bae", 8, perm_entropy_factor=1.5)
+    with pytest.raises(ValueError):
+        ModelEntry(id="bad_sp", name="bad", variant="unordered_bae", k=8, status="measured", ndcg10=0.5, pruning_sparsity=1.0)
+
+
+def test_model_entry_custom_pruning_sparsity() -> None:
+    cfg = load_benchmark_config(DEFAULT_YAML)
+    m_default = ModelEntry(
+        id="default_pr", name="default", variant="adaptive_l0_bae", k=5.8,
+        n_stages=2, length_header_bits=4.4, use_rank_weights=True,
+        status="measured", ndcg10=0.60,
+    )
+    m_custom = ModelEntry(
+        id="custom_pr", name="custom", variant="adaptive_l0_bae", k=5.8,
+        n_stages=2, length_header_bits=4.4, use_rank_weights=True,
+        pruning_sparsity=0.5303, status="measured", ndcg10=0.6045,
+    )
+    bd_def = compute_bit_cost(m_default, "step2_per_word_gamma", cfg, token_id_mode="standalone")
+    bd_cus = compute_bit_cost(m_custom, "step2_per_word_gamma", cfg, token_id_mode="standalone")
+    assert bd_def.equiv_bits_per_kept_token(cfg.pruning_sparsity) == pytest.approx(bd_def.total_bits_per_kept_token)
+    expected_ratio = (1.0 - 0.5303) / (1.0 - cfg.pruning_sparsity)
+    assert bd_cus.equiv_bits_per_kept_token(cfg.pruning_sparsity) == pytest.approx(
+        bd_cus.total_bits_per_kept_token * expected_ratio
+    )
+    assert bd_cus.bytes_per_orig_token(0.5303) == pytest.approx(
+        (1.0 - cfg.pruning_sparsity) * bd_cus.equiv_bits_per_kept_token(cfg.pruning_sparsity) / 8.0
+    )
 
 
 def test_raw_text_and_fractional_avg_k() -> None:
